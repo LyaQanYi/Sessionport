@@ -75,6 +75,41 @@ export interface SyncInfo {
   stateFile: string;
 }
 
+export type DriftStatus = 'match' | 'newer' | 'older' | 'unknown' | 'not-installed';
+
+export interface VersionDriftInfo {
+  installedVersion?: string;
+  verifiedVersion?: string;
+  verifiedLabel: string;
+  status: DriftStatus;
+  warning?: string;
+}
+
+export interface HarnessDoctorEntry {
+  agent: AgentId;
+  displayName: string;
+  dataDir: string;
+  dataDirExists: boolean;
+  installedVersion?: string;
+  probeSource?: string;
+  verifiedVersion?: string;
+  verifiedLabel: string;
+  verifiedAt: string;
+  verificationScope: 'resume' | 'structural' | 'handoff' | 'read-only';
+  status: DriftStatus;
+  warning?: string;
+}
+
+export interface DoctorReport {
+  sessionportVersion?: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  generatedAt: string;
+  entries: HarnessDoctorEntry[];
+  warnings: string[];
+}
+
 export interface MigrationPreview {
   source: { agent: AgentId; sessionId: string; title?: string; events: number };
   target: AgentId;
@@ -82,6 +117,7 @@ export interface MigrationPreview {
   caps: Record<string, unknown>;
   warnings: string[];
   sync: SyncInfo;
+  versionDrift?: VersionDriftInfo;
 }
 
 export interface AntigravityHandoffInfo {
@@ -296,6 +332,7 @@ export const api = {
     invoke<UndoResult>('history:undo', { opId, ...options }),
   capabilities: () => invoke<Capabilities>('app:capabilities'),
   paths: () => invoke<PathsInfo>('app:paths'),
+  doctor: (refresh?: boolean) => invoke<DoctorReport>('app:doctor', refresh ? { refresh: true } : {}),
   openPath: (key: string) => invoke<{ opened: string }>('app:openPath', { key }),
   officialList: () => invoke<OfficialSupportRow[]>('official:list'),
   officialVerify: (target: OfficialTarget, options: { cwd?: string; title?: string } = {}) =>

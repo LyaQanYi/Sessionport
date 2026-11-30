@@ -186,6 +186,15 @@ export const zhCN = {
   'agents.viewSessions': '查看会话',
   'agents.emptyTitle': '还没有扫描到会话',
   'agents.emptyHint': '检查各 agent 的数据目录，或先在本机使用一段时间对应的 CLI',
+  'agents.versionInstalled': '本机 {version}',
+  'agents.versionVerified': '已验证 {version}',
+  'agents.versionMatch': '版本匹配',
+  'agents.versionNewer': '新版未验证',
+  'agents.versionOlder': '低于基线',
+  'agents.versionUnknown': '版本未知',
+  'agents.versionHintMatch': '本机版本（{installed}）与已验证基线一致',
+  'agents.versionHintNewer': '已验证至 {verified}，本机为 {installed}，私有格式可能已发生变化',
+  'agents.versionHintOlder': '已验证基线为 {verified}，本机为 {installed}，部分字段可能存在差异',
 
   // 迁移
   'migrate.title': '迁移',
@@ -338,6 +347,8 @@ export const zhCN = {
   'migrate.losses.groupWarning': '需要注意的损失（{count}）',
   'migrate.losses.groupInfo': '常规兼容性说明（{count}）',
   'migrate.history.caveats': '回滚注意事项',
+  'migrate.versionDrift.newer': '{target} 本机版本（{installed}）高于已验证基线（{verified}），目标格式可能已有变化（仍可预览并写入，建议先备份或只写入测试会话）',
+  'migrate.versionDrift.older': '{target} 本机版本（{installed}）低于已验证基线（{verified}），部分较新的格式特性可能不兼容',
 
   // 官方导入步骤（core 里的步骤/说明在 renderer 侧按目标重写，保证可翻译）
   'official.zcode.step1': '打开 ZCode',
@@ -592,6 +603,15 @@ export const enUS: Record<MessageKey, string> = {
   'agents.viewSessions': 'View sessions',
   'agents.emptyTitle': 'No sessions found yet',
   'agents.emptyHint': "Check each agent's data directory, or use the corresponding CLI on this machine first",
+  'agents.versionInstalled': 'Local {version}',
+  'agents.versionVerified': 'Verified {version}',
+  'agents.versionMatch': 'Match',
+  'agents.versionNewer': 'Newer (unverified)',
+  'agents.versionOlder': 'Older than baseline',
+  'agents.versionUnknown': 'Version unknown',
+  'agents.versionHintMatch': 'Installed version ({installed}) matches the verified baseline',
+  'agents.versionHintNewer': 'Verified against {verified}, local is {installed}; private session format may have drifted',
+  'agents.versionHintOlder': 'Verified baseline is {verified}, local is {installed}; newer fields may differ',
 
   // Migrate
   'migrate.title': 'Migrate',
@@ -744,6 +764,8 @@ export const enUS: Record<MessageKey, string> = {
   'migrate.losses.groupWarning': 'Warnings ({count})',
   'migrate.losses.groupInfo': 'Compatibility notes ({count})',
   'migrate.history.caveats': 'Rollback caveats',
+  'migrate.versionDrift.newer': 'Local {target} ({installed}) is newer than the verified baseline ({verified}); target session format may have drifted',
+  'migrate.versionDrift.older': 'Local {target} ({installed}) is older than the verified baseline ({verified}); some fields may behave differently',
 
   // Official import steps
   'official.zcode.step1': 'Open ZCode',

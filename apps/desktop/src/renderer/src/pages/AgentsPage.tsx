@@ -1,7 +1,7 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Blocks, Check, Eye, EyeOff, FolderOpen, MessageSquare, RefreshCw, X } from 'lucide-react';
 
-import { api } from '../api.ts';
+import { api, type HarnessDoctorEntry } from '../api.ts';
 import { AgentGlyph, AGENT_META, agentLabel } from '../agents.tsx';
 import type { AgentPreferences } from '../preferences.ts';
 import { countRootSessionsByAgent } from '../sessionTree.ts';
@@ -36,9 +36,11 @@ function Capability(props: { ok: boolean; label: string }) {
 
 export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs: AgentPreferences }) {
   const { t } = useT();
+  const queryClient = useQueryClient();
   const sessionsQuery = useQuery({ queryKey: ['sessions'], queryFn: api.listSessions });
   const capsQuery = useQuery({ queryKey: ['capabilities'], queryFn: api.capabilities });
   const pathsQuery = useQuery({ queryKey: ['paths'], queryFn: api.paths });
+  const doctorQuery = useQuery({ queryKey: ['doctor'], queryFn: () => api.doctor() });
 
   const sessions = sessionsQuery.data?.sessions ?? [];
   const counts = countRootSessionsByAgent(sessions);
@@ -46,7 +48,10 @@ export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs:
   const writable = new Set<string>(capsQuery.data?.writable ?? []);
   const antigravityApiAvailable = Boolean(capsQuery.data?.antigravityApiAvailable);
   const homes = pathsQuery.data?.homes ?? {};
-  const redetecting = pathsQuery.isFetching || capsQuery.isFetching;
+  const doctorByAgent = new Map<string, HarnessDoctorEntry>(
+    (doctorQuery.data?.entries ?? []).map((entry) => [entry.agent, entry]),
+  );
+  const redetecting = pathsQuery.isFetching || capsQuery.isFetching || doctorQuery.isFetching;
 
   const agents = Object.keys(AGENT_META);
 
@@ -64,6 +69,7 @@ export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs:
             onClick={() => {
               void pathsQuery.refetch();
               void capsQuery.refetch();
+              void queryClient.fetchQuery({ queryKey: ['doctor'], queryFn: () => api.doctor(true) });
             }}
           >
             <RefreshCw className={cn('h-3.5 w-3.5', redetecting && 'animate-spin')} />
@@ -87,6 +93,21 @@ export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs:
                 const isAntigravity = agent === 'antigravity';
                 const canWrite = writable.has(agent);
                 const enabledInSidebar = props.prefs.enabled.includes(agent);
+                const doctorEntry = doctorByAgent.get(agent);
+                const versionHint =
+                  doctorEntry?.status === 'match'
+                    ? t('agents.versionHintMatch', { installed: doctorEntry.installedVersion ?? '' })
+                    : doctorEntry?.status === 'newer'
+                      ? t('agents.versionHintNewer', {
+                          verified: doctorEntry.verifiedLabel,
+                          installed: doctorEntry.installedVersion ?? '',
+                        })
+                      : doctorEntry?.status === 'older'
+                        ? t('agents.versionHintOlder', {
+                            verified: doctorEntry.verifiedLabel,
+                            installed: doctorEntry.installedVersion ?? '',
+                          })
+                        : undefined;
                 return (
                   <div key={agent} className="flex flex-col gap-3 rounded-panel border border-border bg-card p-4">
                     <div className="flex items-start gap-3">
@@ -127,6 +148,39 @@ export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs:
                         <Badge variant={antigravityApiAvailable ? 'success' : 'outline'}>
                           {antigravityApiAvailable ? t('agents.antigravityApiReady') : t('agents.antigravityFileOnly')}
                         </Badge>
+                      </div>
+                    ) : null}
+
+                    {doctorEntry ? (
+                      <div className="flex flex-wrap items-center gap-1.5 text-3xs text-fg-3" title={versionHint}>
+                        {doctorEntry.installedVersion ? (
+                          <>
+                            <span className="font-mono text-fg-2">
+                              {t('agents.versionInstalled', { version: doctorEntry.installedVersion })}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        ) : null}
+                        <span className="truncate font-mono">
+                          {t('agents.versionVerified', { version: doctorEntry.verifiedLabel })}
+                        </span>
+                        {doctorEntry.status === 'match' ? (
+                          <Badge variant="success" className="ml-auto shrink-0 whitespace-nowrap">
+                            {t('agents.versionMatch')}
+                          </Badge>
+                        ) : doctorEntry.status === 'newer' ? (
+                          <Badge variant="warning" className="ml-auto shrink-0 whitespace-nowrap">
+                            {t('agents.versionNewer')}
+                          </Badge>
+                        ) : doctorEntry.status === 'older' ? (
+                          <Badge variant="warning" className="ml-auto shrink-0 whitespace-nowrap">
+                            {t('agents.versionOlder')}
+                          </Badge>
+                        ) : doctorEntry.installedVersion || home?.exists ? (
+                          <Badge variant="outline" className="ml-auto shrink-0 whitespace-nowrap">
+                            {t('agents.versionUnknown')}
+                          </Badge>
+                        ) : null}
                       </div>
                     ) : null}
 

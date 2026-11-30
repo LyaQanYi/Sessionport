@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  getDoctorReport,
   listBackups,
   listSessions,
   previewMergeBack,
@@ -474,4 +475,16 @@ test('antigravity：桌面端 claude-code -> antigravity handoffOnly 迁移与 u
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('getDoctorReport：返回全部 11 个 harness 的基线状态并支持缓存刷新', () => {
+  const report = getDoctorReport({ sessionportVersion: '0.1.15', refresh: true });
+  assert.equal(report.sessionportVersion, '0.1.15');
+  assert.equal(report.entries.length, 11);
+  for (const entry of report.entries) {
+    assert.ok(entry.verifiedLabel.length > 0);
+    assert.ok(['match', 'newer', 'older', 'unknown', 'not-installed'].includes(entry.status));
+  }
+  const cached = getDoctorReport({ sessionportVersion: '0.1.15' });
+  assert.equal(cached.generatedAt, report.generatedAt);
 });

@@ -7,6 +7,7 @@ import { officialAppLaunchTarget } from '@sessionport/core';
 import { AppError } from './errors.ts';
 import {
   detectHomes,
+  getDoctorReport,
   listBackups,
   listSessions,
   officialImports,
@@ -130,6 +131,7 @@ const channelSchemas = {
   }).default({}),
   'app:capabilities': z.object({}).default({}),
   'app:paths': z.object({}).default({}),
+  'app:doctor': z.object({ refresh: z.boolean().optional() }).default({}),
   'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'workbuddy', 'antigravity', 'registry']) }),
   'official:list': z.object({}).default({}),
   'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
@@ -236,6 +238,10 @@ export function registerIpc(): void {
   ipcMain.handle('app:paths', async () => wrap(() => {
     const info = pathsInfo();
     return { ...info, version: app.getVersion(), electron: process.versions.electron ?? '' };
+  }));
+  ipcMain.handle('app:doctor', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['app:doctor'].parse(payload ?? {});
+    return getDoctorReport({ refresh: input.refresh, sessionportVersion: app.getVersion() });
   }));
   ipcMain.handle('app:openPath', async (_event, payload: unknown) => wrap(async () => {
     const input = channelSchemas['app:openPath'].parse(payload);

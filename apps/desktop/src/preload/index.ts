@@ -12,6 +12,7 @@ const CHANNELS = new Set([
   'history:undo',
   'app:capabilities',
   'app:paths',
+  'app:doctor',
   'app:openPath',
   'official:list',
   'official:verify',

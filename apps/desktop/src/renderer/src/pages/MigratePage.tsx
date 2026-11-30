@@ -1077,6 +1077,25 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
                 </Card>
               ) : null}
 
+              {activePreview.versionDrift &&
+              (activePreview.versionDrift.status === 'newer' || activePreview.versionDrift.status === 'older') ? (
+                <Card className="flex items-start gap-2 border-warning/30 bg-warning/10 p-3 text-caption text-warning">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span title={activePreview.versionDrift.warning}>
+                    {t(
+                      activePreview.versionDrift.status === 'newer'
+                        ? 'migrate.versionDrift.newer'
+                        : 'migrate.versionDrift.older',
+                      {
+                        target: agentLabel(activePreview.target),
+                        installed: activePreview.versionDrift.installedVersion ?? '—',
+                        verified: activePreview.versionDrift.verifiedLabel,
+                      },
+                    )}
+                  </span>
+                </Card>
+              ) : null}
+
               <LossesCard losses={activePreview.losses} />
 
               <div className="flex flex-wrap items-center gap-3">

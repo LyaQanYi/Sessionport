@@ -1,0 +1,670 @@
+/**
+ * 格式漂移检测与环境诊断（只读）：
+ * 探测本机各 harness 已安装版本，对比 Sessionport 已知验证基线，
+ * 并在 CLI / 桌面端提前告警潜在私有格式漂移；同时可导出不含隐私路径的 Markdown 诊断摘要。
+ */
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { posix, resolve, win32 } from 'node:path';
+
+import type { AgentId } from './ir.ts';
+import { expandHome } from './paths.ts';
+import { SESSION_AGENTS } from './sessions.ts';
+
+function joinFor(platform: NodeJS.Platform, ...parts: string[]): string {
+  return platform === 'win32' ? win32.join(...parts) : posix.join(...parts);
+}
+
+export type VerificationScope = 'resume' | 'structural' | 'handoff' | 'read-only';
+
+export type DriftStatus = 'match' | 'newer' | 'older' | 'unknown' | 'not-installed';
+
+export interface HarnessBaseline {
+  agent: AgentId;
+  displayName: string;
+  /** 可参与 semver 比较的基准版本号；桌面只读或无单一版本号时可省略 */
+  verifiedVersion?: string;
+  /** 面向用户展示的已验证基线标签（与 README 对齐） */
+  verifiedLabel: string;
+  verifiedAt: string;
+  verificationScope: VerificationScope;
+}
+
+export interface HarnessDoctorEntry {
+  agent: AgentId;
+  displayName: string;
+  dataDir: string;
+  dataDirExists: boolean;
+  installedVersion?: string;
+  /** 探测来源描述，如 cli:claude / app:Cursor.app */
+  probeSource?: string;
+  verifiedVersion?: string;
+  verifiedLabel: string;
+  verifiedAt: string;
+  verificationScope: VerificationScope;
+  status: DriftStatus;
+  warning?: string;
+}
+
+export interface DoctorReport {
+  sessionportVersion?: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  generatedAt: string;
+  entries: HarnessDoctorEntry[];
+  warnings: string[];
+}
+
+export interface DoctorProbeDeps {
+  exec: (command: string, args: string[]) => { code: number; stdout: string; stderr: string };
+  readText: (filePath: string) => string | undefined;
+  exists: (filePath: string) => boolean;
+  platform: NodeJS.Platform;
+  homeDir: string;
+  env: Record<string, string | undefined>;
+}
+
+export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
+  'claude-code': {
+    agent: 'claude-code',
+    displayName: 'Claude Code',
+    verifiedVersion: '2.1.312',
+    verifiedLabel: 'CLI 2.1.312',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'resume',
+  },
+  'claude-desktop': {
+    agent: 'claude-desktop',
+    displayName: 'Claude Desktop',
+    verifiedLabel: 'Desktop (read-only)',
+    verifiedAt: '2026-11-28',
+    verificationScope: 'read-only',
+  },
+  codex: {
+    agent: 'codex',
+    displayName: 'Codex',
+    verifiedVersion: '0.167.0',
+    verifiedLabel: '0.167.0',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'resume',
+  },
+  opencode: {
+    agent: 'opencode',
+    displayName: 'opencode',
+    verifiedVersion: '1.19.5',
+    verifiedLabel: '1.19.5',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'resume',
+  },
+  'kimi-code': {
+    agent: 'kimi-code',
+    displayName: 'Kimi Code',
+    verifiedVersion: '2.4.0',
+    verifiedLabel: 'CLI 2.4.0 / format v2',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'read-only',
+  },
+  'command-code': {
+    agent: 'command-code',
+    displayName: 'Command Code',
+    verifiedVersion: '1.86.1',
+    verifiedLabel: '1.86.1',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'resume',
+  },
+  dsh: {
+    agent: 'dsh',
+    displayName: 'DeepSeek Harness',
+    verifiedVersion: '0.2.2-rc.1',
+    verifiedLabel: '0.2.2-rc.1 (format v4)',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'resume',
+  },
+  cursor: {
+    agent: 'cursor',
+    displayName: 'Cursor',
+    verifiedVersion: '3.27.22',
+    verifiedLabel: '3.27.22',
+    verifiedAt: '2026-10-30',
+    verificationScope: 'resume',
+  },
+  qoder: {
+    agent: 'qoder',
+    displayName: 'Qoder',
+    verifiedVersion: '1.1.75-hotfix.1',
+    verifiedLabel: '1.1.75-hotfix.1',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'structural',
+  },
+  workbuddy: {
+    agent: 'workbuddy',
+    displayName: 'WorkBuddy',
+    verifiedVersion: '5.9.3',
+    verifiedLabel: '5.9.3',
+    verifiedAt: '2026-11-09',
+    verificationScope: 'read-only',
+  },
+  antigravity: {
+    agent: 'antigravity',
+    displayName: 'Antigravity',
+    verifiedVersion: '2.35.2',
+    verifiedLabel: 'App 2.35.2 / CLI',
+    verifiedAt: '2026-11-26',
+    verificationScope: 'handoff',
+  },
+};
+
+function createDefaultDeps(overrides: Partial<DoctorProbeDeps> = {}): DoctorProbeDeps {
+  return {
+    exec: (command, args) => {
+      try {
+        const res = spawnSync(command, args, {
+          encoding: 'utf8',
+          timeout: 2500,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return {
+          code: res.status ?? -1,
+          stdout: res.stdout ?? '',
+          stderr: res.stderr ?? '',
+        };
+      } catch {
+        return { code: -1, stdout: '', stderr: '' };
+      }
+    },
+    readText: (filePath) => {
+      try {
+        return readFileSync(filePath, 'utf8');
+      } catch {
+        return undefined;
+      }
+    },
+    exists: (filePath) => {
+      try {
+        return existsSync(filePath);
+      } catch {
+        return false;
+      }
+    },
+    platform: process.platform,
+    homeDir: homedir(),
+    env: process.env,
+    ...overrides,
+  };
+}
+
+/** 从 CLI 输出或 manifest 字符串中提取 semver 风格版本号（含可选 prerelease 后缀） */
+export function extractVersionString(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const lines = raw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/WARNING/iu.test(line));
+  for (const line of lines) {
+    const match = line.match(/(?:^|[^\d.])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=$|[^\dA-Za-z.-])/u);
+    if (match?.[1] !== undefined) return match[1];
+  }
+  return undefined;
+}
+
+interface ParsedSemver {
+  core: [number, number, number];
+  pre: Array<number | string>;
+}
+
+function parseSemver(raw: string): ParsedSemver | undefined {
+  const normalized = extractVersionString(raw);
+  if (normalized === undefined) return undefined;
+  const dashIdx = normalized.indexOf('-');
+  const coreStr = dashIdx >= 0 ? normalized.slice(0, dashIdx) : normalized;
+  const preStr = dashIdx >= 0 ? normalized.slice(dashIdx + 1) : '';
+  const parts = coreStr.split('.');
+  if (parts.length !== 3) return undefined;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return undefined;
+  const pre =
+    preStr.length === 0
+      ? []
+      : preStr.split('.').map((token) => (/^\d+$/u.test(token) ? Number(token) : token.toLowerCase()));
+  return { core: [nums[0]!, nums[1]!, nums[2]!], pre };
+}
+
+/** 比较版本号：返回 -1（a < b）、0（相等）、1（a > b）；任一无法解析返回 undefined */
+export function compareVersions(a: string, b: string): -1 | 0 | 1 | undefined {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa === undefined || pb === undefined) return undefined;
+
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i]! > pb.core[i]!) return 1;
+    if (pa.core[i]! < pb.core[i]!) return -1;
+  }
+
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+
+  const maxLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    if (typeof ai === 'number' && typeof bi === 'number') return ai > bi ? 1 : -1;
+    if (typeof ai === 'number') return -1;
+    if (typeof bi === 'number') return 1;
+    return ai > bi ? 1 : -1;
+  }
+  return 0;
+}
+
+export function classifyVersionDrift(
+  installed: string | undefined,
+  verified: string | undefined,
+  dataDirExists: boolean,
+): DriftStatus {
+  if (installed === undefined && !dataDirExists) return 'not-installed';
+  if (installed === undefined || verified === undefined) return 'unknown';
+  const cmp = compareVersions(installed, verified);
+  if (cmp === undefined) return 'unknown';
+  if (cmp === 0) return 'match';
+  return cmp > 0 ? 'newer' : 'older';
+}
+
+function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+  }
+  return undefined;
+}
+
+/** 各 harness 的默认本机数据根目录（只读判断是否存在，按平台兼容 macOS/Windows/Linux） */
+export function defaultDataDirForAgent(
+  agent: AgentId,
+  deps: Pick<DoctorProbeDeps, 'platform' | 'homeDir' | 'env' | 'exists'> = createDefaultDeps(),
+): string {
+  const { platform, homeDir: home, env, exists } = deps;
+  const pickExisting = (candidates: string[]): string =>
+    candidates.find((dir) => exists(dir)) ?? candidates[0]!;
+
+  switch (agent) {
+    case 'kimi-code': {
+      const explicit = firstNonEmpty(env.KIMI_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.kimi-code');
+    }
+    case 'claude-code': {
+      const explicit = firstNonEmpty(env.CLAUDE_CONFIG_DIR);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.claude');
+    }
+    case 'claude-desktop': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_CLAUDE_DESKTOP_HOME);
+      if (explicit) return resolve(expandHome(explicit));
+      const base =
+        platform === 'darwin'
+          ? joinFor(platform, home, 'Library', 'Application Support')
+          : platform === 'win32'
+            ? firstNonEmpty(env.APPDATA) ?? joinFor(platform, home, 'AppData', 'Roaming')
+            : firstNonEmpty(env.XDG_CONFIG_HOME) ?? joinFor(platform, home, '.config');
+      const candidates = [joinFor(platform, base, 'Claude-3p'), joinFor(platform, base, 'Claude')];
+      return (
+        candidates.find(
+          (dir) =>
+            exists(joinFor(platform, dir, 'claude-code-sessions')) ||
+            exists(joinFor(platform, dir, 'local-agent-mode-sessions')),
+        ) ?? pickExisting(candidates)
+      );
+    }
+    case 'command-code': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_COMMAND_CODE_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.commandcode');
+    }
+    case 'dsh': {
+      const explicit = firstNonEmpty(env.DSH_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.dsh');
+    }
+    case 'codex': {
+      const explicit = firstNonEmpty(env.CODEX_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.codex');
+    }
+    case 'opencode': {
+      const explicit = firstNonEmpty(env.OPENCODE_DATA_DIR);
+      if (explicit) return resolve(expandHome(explicit));
+      const xdg = firstNonEmpty(env.XDG_DATA_HOME);
+      if (xdg) return joinFor(platform, xdg, 'opencode');
+      if (platform === 'win32') {
+        return pickExisting([
+          joinFor(platform, home, '.local', 'share', 'opencode'),
+          joinFor(platform, firstNonEmpty(env.LOCALAPPDATA) ?? joinFor(platform, home, 'AppData', 'Local'), 'opencode'),
+          joinFor(platform, firstNonEmpty(env.APPDATA) ?? joinFor(platform, home, 'AppData', 'Roaming'), 'opencode'),
+        ]);
+      }
+      return joinFor(platform, home, '.local', 'share', 'opencode');
+    }
+    case 'cursor': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_CURSOR_HOME);
+      if (explicit) return resolve(expandHome(explicit));
+      const base =
+        platform === 'darwin'
+          ? joinFor(platform, home, 'Library', 'Application Support')
+          : platform === 'win32'
+            ? firstNonEmpty(env.APPDATA) ?? joinFor(platform, home, 'AppData', 'Roaming')
+            : firstNonEmpty(env.XDG_CONFIG_HOME) ?? joinFor(platform, home, '.config');
+      return joinFor(platform, base, 'Cursor');
+    }
+    case 'qoder': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_QODER_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.qoder-cn');
+    }
+    case 'workbuddy': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_WORKBUDDY_HOME);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.workbuddy');
+    }
+    case 'antigravity': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_ANTIGRAVITY_HOME, env.ANTIGRAVITY_HOME);
+      if (explicit) return resolve(expandHome(explicit));
+      const appDir = joinFor(platform, home, '.gemini', 'antigravity');
+      const cliDir = joinFor(platform, home, '.gemini', 'antigravity-cli');
+      return !exists(appDir) && exists(cliDir) ? cliDir : appDir;
+    }
+  }
+}
+
+interface ProbeResult {
+  version: string;
+  source: string;
+}
+
+function probeMacAppBundle(appNames: readonly string[], deps: DoctorProbeDeps): ProbeResult | undefined {
+  if (deps.platform !== 'darwin') return undefined;
+  const bases = ['/Applications', joinFor(deps.platform, deps.homeDir, 'Applications')];
+  for (const base of bases) {
+    for (const appName of appNames) {
+      const plistPath = joinFor(deps.platform, base, appName, 'Contents', 'Info.plist');
+      if (!deps.exists(plistPath)) continue;
+      const xml = deps.readText(plistPath);
+      if (xml !== undefined) {
+        const match = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/u);
+        const extracted = extractVersionString(match?.[1]);
+        if (extracted !== undefined) return { version: extracted, source: 'app:' + appName };
+      }
+      const fallback = deps.exec('defaults', ['read', plistPath, 'CFBundleShortVersionString']);
+      const extracted = fallback.code === 0 ? extractVersionString(fallback.stdout) : undefined;
+      if (extracted !== undefined) return { version: extracted, source: 'app:' + appName };
+    }
+  }
+  return undefined;
+}
+
+function probePackageJson(candidates: readonly { path: string; label: string }[], deps: DoctorProbeDeps): ProbeResult | undefined {
+  for (const item of candidates) {
+    if (!deps.exists(item.path)) continue;
+    const raw = deps.readText(item.path);
+    if (raw === undefined) continue;
+    try {
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === 'string') {
+        const version = extractVersionString(parsed.version);
+        if (version !== undefined) return { version, source: item.label };
+      }
+    } catch {
+      // 忽略坏 package.json
+    }
+  }
+  return undefined;
+}
+
+function probeCliCandidates(commands: readonly string[], deps: DoctorProbeDeps, labelName: string): ProbeResult | undefined {
+  const seen = new Set<string>();
+  for (const cmd of commands) {
+    if (!cmd || seen.has(cmd)) continue;
+    seen.add(cmd);
+    const isBareName = !cmd.includes('/') && !cmd.includes('\\');
+    if (!isBareName && !deps.exists(cmd)) continue;
+    const res = deps.exec(cmd, ['--version']);
+    const version = extractVersionString(res.stdout + '\n' + res.stderr);
+    if (version !== undefined) return { version, source: 'cli:' + labelName };
+  }
+  return undefined;
+}
+
+function winProgramPkgCandidates(deps: DoctorProbeDeps, folderNames: readonly string[], subPath: readonly string[] = ['resources', 'app', 'package.json']): Array<{ path: string; label: string }> {
+  if (deps.platform !== 'win32') return [];
+  const localAppData = firstNonEmpty(deps.env.LOCALAPPDATA) ?? joinFor('win32', deps.homeDir, 'AppData', 'Local');
+  const programFiles = firstNonEmpty(deps.env.ProgramFiles) ?? 'C:\\Program Files';
+  const out: Array<{ path: string; label: string }> = [];
+  for (const name of folderNames) {
+    out.push({ path: joinFor('win32', localAppData, 'Programs', name, ...subPath), label: 'app:' + name });
+    out.push({ path: joinFor('win32', programFiles, name, ...subPath), label: 'app:' + name });
+  }
+  return out;
+}
+
+function posixAndWinCliPaths(deps: DoctorProbeDeps, binName: string): string[] {
+  const out: string[] = [];
+  if (deps.platform === 'win32') {
+    const appData = firstNonEmpty(deps.env.APPDATA) ?? joinFor('win32', deps.homeDir, 'AppData', 'Roaming');
+    const localAppData = firstNonEmpty(deps.env.LOCALAPPDATA) ?? joinFor('win32', deps.homeDir, 'AppData', 'Local');
+    out.push(
+      joinFor('win32', appData, 'npm', binName + '.cmd'),
+      joinFor('win32', deps.homeDir, '.local', 'bin', binName + '.exe'),
+      joinFor('win32', localAppData, 'Programs', binName, binName + '.exe'),
+      binName,
+    );
+  } else {
+    // 桌面端 GUI 进程 PATH 往往极简，补上常见用户级 bin 目录以免探测漏报
+    out.push(
+      joinFor(deps.platform, deps.homeDir, '.local', 'bin', binName),
+      joinFor(deps.platform, deps.homeDir, '.npm-global', 'bin', binName),
+      '/opt/homebrew/bin/' + binName,
+      '/usr/local/bin/' + binName,
+      binName,
+    );
+  }
+  return out;
+}
+
+function probeRawHarness(agent: AgentId, deps: DoctorProbeDeps): ProbeResult | undefined {
+  switch (agent) {
+    case 'claude-code':
+      return probeCliCandidates(posixAndWinCliPaths(deps, 'claude'), deps, 'claude');
+
+    case 'claude-desktop':
+      return (
+        probeMacAppBundle(['Claude.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['claude', 'AnthropicClaude']), deps)
+      );
+
+    case 'codex':
+      return (
+        probeCliCandidates(posixAndWinCliPaths(deps, 'codex'), deps, 'codex') ??
+        probeMacAppBundle(['Codex.app'], deps)
+      );
+
+    case 'opencode': {
+      const candidates = [
+        firstNonEmpty(deps.env.OPENCODE_BIN),
+        joinFor(deps.platform, deps.homeDir, '.opencode', 'bin', deps.platform === 'win32' ? 'opencode.exe' : 'opencode'),
+        ...(deps.platform === 'darwin' ? ['/Applications/OpenCode.app/Contents/Resources/opencode-cli'] : []),
+        ...posixAndWinCliPaths(deps, 'opencode'),
+      ].filter((item): item is string => item !== undefined);
+      return probeCliCandidates(candidates, deps, 'opencode');
+    }
+
+    case 'kimi-code': {
+      const candidates = [
+        joinFor(deps.platform, deps.homeDir, '.kimi-code', 'bin', deps.platform === 'win32' ? 'kimi.exe' : 'kimi'),
+        ...posixAndWinCliPaths(deps, 'kimi'),
+      ];
+      return probeCliCandidates(candidates, deps, 'kimi');
+    }
+
+    case 'command-code': {
+      // Command Code.app 自身壳版本（0.1.x）与内置 command-code CLI（1.8x.x）版本体系不同，优先读内置 CLI 包版本
+      const macBundledCli =
+        deps.platform === 'darwin'
+          ? [
+              {
+                path: '/Applications/Command Code.app/Contents/Resources/app/node_modules/command-code/package.json',
+                label: 'app:Command Code.app(cli)',
+              },
+              {
+                path: joinFor('darwin', deps.homeDir, 'Applications', 'Command Code.app', 'Contents', 'Resources', 'app', 'node_modules', 'command-code', 'package.json'),
+                label: 'app:Command Code.app(cli)',
+              },
+            ]
+          : [];
+      const winBundledCli = winProgramPkgCandidates(
+        deps,
+        ['Command Code', 'command-code'],
+        ['resources', 'app', 'node_modules', 'command-code', 'package.json'],
+      );
+      const cliBins =
+        deps.platform === 'win32'
+          ? posixAndWinCliPaths(deps, 'command-code')
+          : [
+              ...posixAndWinCliPaths(deps, 'cmd'),
+              ...posixAndWinCliPaths(deps, 'command-code'),
+            ];
+      return (
+        probeCliCandidates(cliBins, deps, 'cmd') ??
+        probePackageJson([...macBundledCli, ...winBundledCli], deps)
+      );
+    }
+
+    case 'dsh':
+      return (
+        probeCliCandidates(posixAndWinCliPaths(deps, 'dsh'), deps, 'dsh') ??
+        probeMacAppBundle(['DeepSeek Harness.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['DeepSeek Harness', 'deepseek-harness']), deps)
+      );
+
+    case 'cursor':
+      return (
+        probeMacAppBundle(['Cursor.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['cursor', 'Cursor']), deps)
+      );
+
+    case 'qoder':
+      return (
+        probeMacAppBundle(['Qoder CN.app', 'Qoder.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['Qoder CN', 'Qoder']), deps)
+      );
+
+    case 'workbuddy':
+      return (
+        probeMacAppBundle(['WorkBuddy.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['WorkBuddy']), deps)
+      );
+
+    case 'antigravity': {
+      const cliBins = [
+        joinFor(deps.platform, deps.homeDir, '.gemini', 'bin', deps.platform === 'win32' ? 'agy.cmd' : 'agy'),
+        ...posixAndWinCliPaths(deps, 'agy'),
+      ];
+      return (
+        probeMacAppBundle(['Antigravity.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['Antigravity']), deps) ??
+        probeCliCandidates(cliBins, deps, 'agy')
+      );
+    }
+  }
+}
+
+export function formatDriftWarning(entry: Pick<HarnessDoctorEntry, 'displayName' | 'installedVersion' | 'verifiedVersion' | 'verifiedLabel' | 'status'>): string | undefined {
+  if (entry.installedVersion === undefined) return undefined;
+  if (entry.status === 'newer' && entry.verifiedVersion !== undefined) {
+    return `${entry.displayName} 已验证至 ${entry.verifiedLabel}，当前本机为 ${entry.installedVersion}（较新），私有格式可能已有变化`;
+  }
+  if (entry.status === 'older' && entry.verifiedVersion !== undefined) {
+    return `${entry.displayName} 已验证基线为 ${entry.verifiedLabel}，当前本机为 ${entry.installedVersion}（较旧），部分字段或行为可能存在差异`;
+  }
+  return undefined;
+}
+
+export function probeHarnessVersion(
+  agent: AgentId,
+  depsOverrides: Partial<DoctorProbeDeps> = {},
+): HarnessDoctorEntry {
+  const deps = createDefaultDeps(depsOverrides);
+  const baseline = HARNESS_BASELINES[agent];
+  const dataDir = defaultDataDirForAgent(agent, deps);
+  const dataDirExists = deps.exists(dataDir);
+  const probed = probeRawHarness(agent, deps);
+  const status = classifyVersionDrift(probed?.version, baseline.verifiedVersion, dataDirExists);
+
+  const entry: HarnessDoctorEntry = {
+    agent,
+    displayName: baseline.displayName,
+    dataDir,
+    dataDirExists,
+    ...(probed !== undefined ? { installedVersion: probed.version, probeSource: probed.source } : {}),
+    ...(baseline.verifiedVersion !== undefined ? { verifiedVersion: baseline.verifiedVersion } : {}),
+    verifiedLabel: baseline.verifiedLabel,
+    verifiedAt: baseline.verifiedAt,
+    verificationScope: baseline.verificationScope,
+    status,
+  };
+  const warning = formatDriftWarning(entry);
+  if (warning !== undefined) entry.warning = warning;
+  return entry;
+}
+
+export function runDoctor(options: {
+  agents?: readonly AgentId[];
+  sessionportVersion?: string;
+  deps?: Partial<DoctorProbeDeps>;
+} = {}): DoctorReport {
+  const deps = createDefaultDeps(options.deps);
+  const targetAgents = options.agents ?? SESSION_AGENTS;
+  const entries = targetAgents.map((agent) => probeHarnessVersion(agent, deps));
+  const warnings = entries.map((entry) => entry.warning).filter((item): item is string => item !== undefined);
+
+  return {
+    ...(options.sessionportVersion !== undefined ? { sessionportVersion: options.sessionportVersion } : {}),
+    nodeVersion: process.version,
+    platform: deps.platform,
+    arch: process.arch,
+    generatedAt: new Date().toISOString(),
+    entries,
+    warnings,
+  };
+}
+
+/** 生成用于 GitHub Issue 的脱敏 Markdown 诊断块（绝不包含本机路径、会话 id 或对话正文） */
+export function formatDoctorMarkdownReport(report: DoctorReport): string {
+  const statusLabel: Record<DriftStatus, string> = {
+    match: 'match',
+    newer: 'newer (unverified)',
+    older: 'older',
+    unknown: 'unknown',
+    'not-installed': 'not-installed',
+  };
+  const lines: string[] = [
+    '### Environment',
+    '- Sessionport: ' + (report.sessionportVersion ?? 'dev'),
+    '- Node: ' + report.nodeVersion,
+    '- Platform: ' + report.platform + '/' + report.arch,
+    '',
+    '### Harnesses',
+    '| Agent | Data dir | Installed | Verified | Status |',
+    '|---|---|---|---|---|',
+  ];
+  for (const entry of report.entries) {
+    lines.push(
+      '| ' +
+        [
+          entry.agent,
+          entry.dataDirExists ? 'present' : 'missing',
+          entry.installedVersion ?? '-',
+          entry.verifiedLabel + ' (' + entry.verifiedAt + ')',
+          statusLabel[entry.status],
+        ].join(' | ') +
+        ' |',
+    );
+  }
+  return lines.join('\n');
+}

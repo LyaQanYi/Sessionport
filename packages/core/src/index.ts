@@ -10,3 +10,4 @@ export * from './tools.ts';
 export * from './adapter.ts';
 export * from './history.ts';
 export * from './merge.ts';
+export * from './doctor.ts';

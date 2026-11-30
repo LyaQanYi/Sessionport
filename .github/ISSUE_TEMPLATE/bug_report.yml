@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a bug in Sessionport CLI or Desktop (includes environment diagnostics checklist)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!CAUTION]
+        > **Privacy notice:** Session logs often contain private prompts, source code, file paths, or API tokens.
+        > Do **NOT** paste raw conversation transcripts (`.jsonl`, `state.vscdb`, etc.) or unredacted local home paths.
+        > Use `sessionport doctor --report` — it strips user home paths and session content automatically.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did this happen?
+      options:
+        - CLI (sesport / sessionport)
+        - Desktop app (macOS)
+        - Desktop app (Windows)
+        - Desktop app (from source)
+    validations:
+      required: true
+
+  - type: input
+    id: harness_pair
+    attributes:
+      label: Source -> Target harness
+      description: Which harness(es) were involved (e.g. claude-code -> codex, or inspector/reader only)?
+      placeholder: "claude-code -> codex"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_report
+    attributes:
+      label: Output of `sesport doctor --report`
+      description: Run `npx sesport doctor --report` (or `sessionport doctor --report`) and paste the Markdown output below.
+      placeholder: |
+        ### Environment
+        - Sessionport: 0.1.15
+        - Node: v24.x.x
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. what you expected?
+      description: Describe the issue, reproduction steps, and the error message or target app symptom.
+    validations:
+      required: true
+
+  - type: textarea
+    id: redacted_details
+    attributes:
+      label: Redacted notices / losses / inspect summary (optional)
+      description: Paste `notices` or `losses` codes/messages if relevant (redact any private repo or user paths first).
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirm I removed all raw conversation transcripts, credentials, and private paths.
+          required: true

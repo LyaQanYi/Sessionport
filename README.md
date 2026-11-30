@@ -10,9 +10,9 @@
 A conversation started in Kimi Code becomes a Claude Code session you can `/resume`.
 Not a pasted transcript, not a summarized context blob: a native session the target CLI loads by itself.
 
-> **Status: alpha.** Ten adapters: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`,
+> **Status: alpha.** Eleven adapters: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`,
 > `cursor`, `qoder` (read/write), `antigravity` (native read + official degraded context handoff write),
-> and `kimi-code`, `workbuddy` (source). Every export prints exactly what it lost.
+> and `kimi-code`, `workbuddy`, `claude-desktop` (source). Every export prints exactly what it lost.
 > Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/).
 
 ## Why
@@ -40,7 +40,7 @@ The desktop app is distributed separately as an unsigned macOS `.dmg`/`.zip` or 
 
 ## Quick start
 
-Requires Node >= 22.18 (TypeScript runs directly via built-in type stripping; no build step).
+Requires **Node.js >= 24** (TypeScript sources run directly via built-in type stripping; no build step).
 
 ```bash
 # from a checkout (development / hacking on adapters):
@@ -88,10 +88,15 @@ State lives in `~/.sessionport/registry.json` (`--state <dir>` to override).
 | WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | — | source only | 5.9.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ degraded context handoff (`.md` + `.ir.json` + optional `CreateConversation` API) | ⚠️ official starter handoff (`App/IDE` + `agy` CLI; no `merge-back`) | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL session files | ✅ `claude --resume` TUI (matrix) | CLI 2.1.312 |
+| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | — | source only (Desktop Code / Cowork) | Desktop (read-only) |
 | Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + desktop registration | ✅ `cmd -p --session` (matrix, opt-in smoke) | 1.86.1 |
 | DeepSeek Harness | ✅ multi-frame zstd event log | ✅ native workspace layout | ✅ headless load (matrix) | 0.2.2-rc.1 (format v4) |
 | Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index registration | ✅ `codex exec resume` | 0.167.0 |
 | opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+
+> **Platform status:** Core, adapter, CLI, and Desktop unit tests plus Windows NSIS `.exe` packaging pass on
+> `windows-latest` CI; live native `--resume` checks against installed Windows harnesses remain to be
+> verified in real Windows environments.
 
 Sub-agent sessions: pass `--include-children`. DSH and Claude Code keep the native parent/child tree
 (Claude Code writes `<sessionId>/subagents/agent-<id>.jsonl` + `meta.json`); Command Code has no parent
@@ -147,12 +152,13 @@ sessionport sync  <source> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
 sessionport undo  [<opId>] [--list] [--dry-run]
 sessionport status [--state <dir>] [--json]
+sessionport doctor [--agent <agent>] [--json] [--report]
 sessionport verify --agent <agent> [options]
 ```
 
-Sources: `kimi:<dir>`, `claude:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
+Sources: `kimi:<dir>`, `claude:<path|id>`, `claude-desktop:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
 `opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, or an IR `.json`.
-Targets: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`, `cursor` (needs `--confirm-real`), `qoder`.
+Targets: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`, `cursor` (needs `--confirm-real`), `qoder`, `antigravity` (context handoff).
 
 Registers into the target app instead of just writing files: `--register` (Command Code desktop list / DSH workspace /
 Codex `threads` + `session_index.jsonl`). Pass `--raw-tools` on `push`/`sync`/`merge-back` to disable cross-agent
@@ -266,7 +272,7 @@ packages/
 ├── core/                 # IR schema, loss collector, sync registry, sync planning
 ├── adapters/
 │   ├── kimi-code/        # read
-│   ├── claude-code/      # write + verify
+│   ├── claude-code/      # read/write/verify + claude-desktop read
 │   ├── command-code/     # read/write/verify + desktop registration
 │   ├── dsh/              # read/write/verify + workspace registration
 │   ├── codex/            # read/write/verify + threads registration
@@ -275,7 +281,7 @@ packages/
 │   ├── qoder/            # read/write/verify (projects/<slug>/<uuid>.jsonl)
 │   ├── workbuddy/        # read/verify (projects/<slug>/<sessionId>.jsonl)
 │   └── antigravity/      # read/write-handoff/verify (transcript_full.jsonl + handoff/API)
-├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / verify
+├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / doctor / verify
 └── e2e fixtures live in each adapter’s test/ folder
 
 apps/

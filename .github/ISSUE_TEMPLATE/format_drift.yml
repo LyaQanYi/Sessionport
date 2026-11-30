@@ -1,0 +1,54 @@
+name: Format drift / New harness
+description: Report a harness format change after an upstream update, or request a new harness adapter
+title: "[Adapter]: "
+labels: ["adapter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!CAUTION]
+        > **Privacy notice:** Never upload real user sessions or credentials. Provide anonymized synthetic/minimal schema samples only.
+
+  - type: dropdown
+    id: request_kind
+    attributes:
+      label: Request type
+      options:
+        - Upstream format drift (existing harness stopped loading/reading)
+        - New harness adapter request
+        - Windows / Linux path discovery mismatch
+    validations:
+      required: true
+
+  - type: input
+    id: harness_version
+    attributes:
+      label: Harness name & exact version
+      description: Include the harness name and its version (`--version` or App About dialog).
+      placeholder: "Codex 0.172.0 / Cursor 3.32.10"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_report
+    attributes:
+      label: Output of `sesport doctor --report`
+      description: Helps us compare your local version against the last verified baseline.
+    validations:
+      required: true
+
+  - type: textarea
+    id: schema_sample
+    attributes:
+      label: Observed format change / minimal redacted structure
+      description: What file path layout, JSON keys, sqlite schema, or CLI behavior changed? Paste only synthetic/redacted structure samples.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirm this report contains no personal data, tokens, or real conversation contents.
+          required: true

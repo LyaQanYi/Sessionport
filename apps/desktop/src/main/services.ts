@@ -23,6 +23,8 @@ import {
   officialSupport,
   planMergeBack,
   planSync,
+  probeHarnessVersion,
+  runDoctor,
   saveRegistry,
   sessionportHome,
   sourceKeyOf,
@@ -37,6 +39,8 @@ import type {
   AgentAdapter,
   AgentId,
   CursorUndoInfo,
+  DoctorReport,
+  DriftStatus,
   ExternalRef,
   HistoryRecord,
   IrBundle,
@@ -127,6 +131,14 @@ export interface SyncInfo {
   stateFile: string;
 }
 
+export interface VersionDriftInfo {
+  installedVersion?: string;
+  verifiedVersion?: string;
+  verifiedLabel: string;
+  status: DriftStatus;
+  warning?: string;
+}
+
 export interface MigrationPreview {
   source: { agent: AgentId; sessionId: string; title?: string; events: number };
   target: AgentId;
@@ -134,6 +146,7 @@ export interface MigrationPreview {
   caps: Record<string, unknown>;
   warnings: string[];
   sync: SyncInfo;
+  versionDrift?: VersionDriftInfo;
 }
 
 export interface MigrationOptions {
@@ -584,6 +597,45 @@ async function prepareMigration(agent: AgentId, ref: SessionRefInput, target: Ag
   };
 }
 
+let cachedDoctorReport: DoctorReport | undefined;
+let cachedDoctorAgentsKey = '';
+
+/** 探测本机各 harness 已安装版本并与基线对比（带内存缓存，refresh=true 时强制重扫） */
+export function getDoctorReport(options: {
+  refresh?: boolean;
+  agents?: AgentId[];
+  sessionportVersion?: string;
+} = {}): DoctorReport {
+  const agentsKey = options.agents ? options.agents.join(',') : '*';
+  if (
+    options.refresh !== true &&
+    cachedDoctorReport !== undefined &&
+    cachedDoctorAgentsKey === agentsKey &&
+    (options.sessionportVersion === undefined || cachedDoctorReport.sessionportVersion === options.sessionportVersion)
+  ) {
+    return cachedDoctorReport;
+  }
+  const report = runDoctor({
+    ...(options.agents !== undefined ? { agents: options.agents } : {}),
+    ...(options.sessionportVersion !== undefined ? { sessionportVersion: options.sessionportVersion } : {}),
+  });
+  cachedDoctorReport = report;
+  cachedDoctorAgentsKey = agentsKey;
+  return report;
+}
+
+function targetVersionDrift(target: AgentId): VersionDriftInfo {
+  const cached = cachedDoctorReport?.entries.find((entry) => entry.agent === target);
+  const entry = cached ?? probeHarnessVersion(target);
+  return {
+    ...(entry.installedVersion !== undefined ? { installedVersion: entry.installedVersion } : {}),
+    ...(entry.verifiedVersion !== undefined ? { verifiedVersion: entry.verifiedVersion } : {}),
+    verifiedLabel: entry.verifiedLabel,
+    status: entry.status,
+    ...(entry.warning !== undefined ? { warning: entry.warning } : {}),
+  };
+}
+
 export async function previewMigration(agent: AgentId, ref: SessionRefInput, target: AgentId, options: MigrationOptions = {}): Promise<MigrationPreview> {
   const prepared = await prepareMigration(agent, ref, target, options);
   return {
@@ -598,6 +650,7 @@ export async function previewMigration(agent: AgentId, ref: SessionRefInput, tar
     caps: prepared.caps,
     warnings: prepared.bundle.root.notices.map((notice) => notice.code + (notice.count === undefined ? '' : ' x' + notice.count)),
     sync: prepared.sync,
+    versionDrift: targetVersionDrift(target),
   };
 }
 

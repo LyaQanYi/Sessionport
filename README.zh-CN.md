@@ -10,9 +10,9 @@
 在 Kimi Code 里开始的对话，可以变成 Claude Code 里能用 `/resume` 接着聊的原生会话。
 不是粘贴转录，也不是注入一段摘要：目标 CLI 会像对待自己的会话一样把它加载起来。
 
-> **状态：alpha。** 十个适配器：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、
+> **状态：alpha。** 十一个适配器：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、
 > `cursor`、`qoder`（读写），`antigravity`（原生读取 + 官方安全上下文交接写入），以及
-> `kimi-code`、`workbuddy`（只读源）。每次导出都会明确列出丢了什么。
+> `kimi-code`、`workbuddy`、`claude-desktop`（只读源）。每次导出都会明确列出丢了什么。
 > 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。
 
 ## 为什么
@@ -39,7 +39,7 @@ sesport inspect "kimi:./session_.../"
 
 ## 快速开始
 
-需要 Node >= 22.18（TypeScript 由内置类型擦除直接运行，无需构建步骤）。
+需要 **Node.js >= 24**（TypeScript 由内置类型擦除直接运行，无需构建步骤）。
 
 ```bash
 # 从仓库源码使用（开发 / 改适配器）：
@@ -81,16 +81,20 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 
 | Agent | 读 | 写 | Resume 验证 | 验证版本 |
 |---|---|---|---|---|
-| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | — | 仅作源 | CLI 2.1.1 / format v2 |
-| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ 新建 composer + headers | ✅ app 内可见；原生工具卡片（含 read）+ 编辑 diff（人工确认） | 3.25.9 |
-| Qoder | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ 新建 transcript 文件 | ✅ Qoder SDK `listSessions/listSubagents`（桌面任务列表由服务端驱动） | 1.1.69 |
-| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | — | 仅作源 | 5.8.3 |
+| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | — | 仅作源（已在 2.4.0 会话验证 reader） | CLI 2.4.0 / format v2 |
+| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ 新建 composer + headers | ✅ app 内可见；原生工具卡片（含 read）+ 编辑 diff（2026-10-30 CDP 验证） | 3.27.22 |
+| Qoder | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ 新建 transcript 文件 | ✅ Qoder SDK `listSessions/listSubagents`（矩阵；桌面任务列表由服务端驱动） | 1.1.75-hotfix.1 |
+| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | — | 仅作源 | 5.9.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ 降级上下文交接（`.md` + `.ir.json` + 可选 `CreateConversation` API） | ⚠️ 官方安全交接入口（App/IDE + `agy` CLI；不支持 `merge-back`） | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL 会话文件 | ✅ `claude --resume` TUI（矩阵） | CLI 2.1.312 |
-| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session` | 1.82.3 |
-| DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 5.8.3（format v4） |
-| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` | 0.163.0 |
-| opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.3 |
+| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | — | 仅作源（Desktop Code / Cowork） | Desktop（只读） |
+| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session`（矩阵，可选冒烟） | 1.86.1 |
+| DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 0.2.2-rc.1（format v4） |
+| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` | 0.167.0 |
+| opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+
+> **平台支持状态**：Core、各适配器、CLI 与桌面端单测以及 Windows NSIS `.exe` 打包已在
+> `windows-latest` CI 通过；在真实 Windows 环境下对应客户端的实机 `--resume` 验证仍有待补充。
 
 子代理会话：加 `--include-children`。DSH 和 Claude Code 保留原生父子树（Claude Code 写成
 `<sessionId>/subagents/agent-<id>.jsonl` + `meta.json`）；Command Code 没有父子概念，子代理会被写成
@@ -98,7 +102,8 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 
 验证可复现：`pnpm matrix` 会把每对迁移写进隔离目标目录，再尽量用目标端自己的入口加载
 （`claude --resume` TUI、DSH headless、Cursor/Qoder 结构 + SDK）。最近一次结果：
-[research/verification-matrix-2026-10-29.md](research/verification-matrix-2026-10-29.md)。
+[research/verification-matrix-2026-11-09.md](research/verification-matrix-2026-11-09.md)
+（2026-10-30 基线：[verification-matrix-2026-10-30.md](research/verification-matrix-2026-10-30.md)）。
 
 ## 保真度是怎么算的
 
@@ -126,12 +131,13 @@ sessionport sync  <source> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
 sessionport undo  [<opId>] [--list] [--dry-run]
 sessionport status [--state <dir>] [--json]
+sessionport doctor [--agent <agent>] [--json] [--report]
 sessionport verify --agent <agent> [options]
 ```
 
-源：`kimi:<dir>`、`claude:<path|id>`、`commandcode:<path|id>`、`dsh:<dir>`、`codex:<path|id>`、
+源：`kimi:<dir>`、`claude:<path|id>`、`claude-desktop:<path|id>`、`commandcode:<path|id>`、`dsh:<dir>`、`codex:<path|id>`、
 `opencode:<path|id>`、`cursor:<composerId>`、`qoder:<path|id>`、`workbuddy:<path|id>`、`antigravity:<路径|id>`，或 IR `.json` 文件。
-目标：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、`cursor`（写真实库需 `--confirm-real`）、`qoder`。
+目标：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`antigravity`（上下文交接）。
 
 不只写文件，还注册进目标 app：`--register`（Command Code 桌面列表 / DSH workspace /
 Codex `threads` + `session_index.jsonl`）。在 `push`/`sync`/`merge-back` 时传 `--raw-tools` 可关闭工具语义归一。
@@ -235,16 +241,16 @@ packages/
 ├── core/                 # IR schema、损失收集、sync registry、sync 规划
 ├── adapters/
 │   ├── kimi-code/        # 读
-│   ├── claude-code/      # 读/写 + verify
+│   ├── claude-code/      # 读/写/verify + claude-desktop 只读
 │   ├── command-code/     # 读/写/verify + 桌面端注册
 │   ├── dsh/              # 读/写/verify + workspace 注册
 │   ├── codex/            # 读/写/verify + threads 注册
 │   ├── opencode/         # 读/写/verify + import/export
 │   ├── cursor/           # 读/写/verify（state.vscdb composerData/bubbleId）
 │   ├── qoder/            # 读/写/verify（projects/<slug>/<uuid>.jsonl）
-│   ├── workbuddy/        # 读/写/verify（projects/<slug>/<sessionId>.jsonl）
+│   ├── workbuddy/        # 读/verify（projects/<slug>/<sessionId>.jsonl）
 │   └── antigravity/      # 读/交接写/verify（transcript_full.jsonl + handoff/API）
-├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / verify
+├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / doctor / verify
 └── e2e fixtures 放在各 adapter 的 test/ 下
 
 apps/

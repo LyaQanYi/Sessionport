@@ -14,6 +14,7 @@ import {
   eventFingerprint,
   eventKindCounts,
   findRef,
+  formatDoctorMarkdownReport,
   latestUndoableRecord,
   listAllSessions,
   listHistory,
@@ -21,6 +22,8 @@ import {
   loadRegistry,
   planMergeBack,
   planSync,
+  probeHarnessVersion,
+  runDoctor,
   saveRegistry,
   sessionportHome,
   SESSION_AGENTS,
@@ -49,6 +52,8 @@ const USAGE = [
   '                        查看所有已登记会话的同步状态与建议操作',
   '  sessionport verify --agent <agent> [options]',
   '  sessionport list [--agent <agent>] [--limit <n>] [--json]',
+  '  sessionport doctor [--agent <agent>] [--json] [--report]',
+  '                        探测本机各 harness 版本、检查与已验证基线的漂移（--report 输出脱敏 Markdown）',
   '  sessionport import --into <zcode|qoder> <source> [--open] [--verify]',
   '                        复用目标 app 自带的官方会话导入（准备源 + 引导 + 事后验证）',
   '',
@@ -108,6 +113,8 @@ const USAGE = [
   '  --list                 undo: 列出可撤销的操作历史',
   '  --state <dir>          registry 与 history 目录（默认 $SESSIONPORT_HOME 或 ~/.sessionport）',
   '  --limit <n>            list: 最多显示多少条（默认 200；0 表示不截断）',
+  '  --no-version-check     push/sync: 跳过写入前目标端版本漂移检测',
+  '  --report               doctor: 输出不含隐私路径的 GitHub Issue 诊断 Markdown 块',
   '',
   'claude-code 专属:',
   '  --config-dir <dir>     --home 的别名；--version <ver>；--keep-thinking（thinking 降级为 text）',
@@ -431,11 +438,43 @@ async function writeWithBackup(input: {
   }
 }
 
+function readCliVersion(): string | undefined {
+  try {
+    const pkgPath = join(import.meta.dirname, '..', 'package.json');
+    if (!existsSync(pkgPath)) return undefined;
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    return typeof parsed.version === 'string' && parsed.version.trim().length > 0 ? parsed.version.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function checkTargetVersionDrift(
+  target: AgentId,
+  values: Record<string, string | boolean | undefined>,
+): { installedVersion?: string; verifiedVersion?: string; status: string; warning?: string } | undefined {
+  if (values['no-version-check'] === true) return undefined;
+  const entry = probeHarnessVersion(target);
+  if ((entry.status !== 'newer' && entry.status !== 'older') || entry.warning === undefined) return undefined;
+  if (values.json !== true) {
+    process.stderr.write(
+      '警告: ' + entry.warning + '（可用 --no-version-check 跳过，或运行 sessionport doctor）\n',
+    );
+  }
+  return {
+    ...(entry.installedVersion !== undefined ? { installedVersion: entry.installedVersion } : {}),
+    ...(entry.verifiedVersion !== undefined ? { verifiedVersion: entry.verifiedVersion } : {}),
+    status: entry.status,
+    warning: entry.warning,
+  };
+}
+
 async function cmdPush(source: string, values: Record<string, string | boolean | undefined>): Promise<void> {
   const to = typeof values.to === 'string' ? values.to : '';
   if (!to) fail('push 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
   const adapter = await getAdapter(to);
   if (!adapter?.write) fail('不支持的目标 agent: ' + to);
+  const versionDrift = checkTargetVersionDrift(to as AgentId, values);
   const bundle = await loadBundle(source);
   const totalEvents = bundle.root.events.length + bundle.children.reduce((sum, child) => sum + child.session.events.length, 0);
   if (to === 'dsh' && values.slim !== true && values.compact !== true && totalEvents > 400) {
@@ -467,7 +506,15 @@ async function cmdPush(source: string, values: Record<string, string | boolean |
 
   if (values.json) {
     process.stdout.write(
-      JSON.stringify({ ...outcome.report, ...(backupRecord ? { backupId: backupRecord.id } : {}) }, null, 2) + '\n',
+      JSON.stringify(
+        {
+          ...outcome.report,
+          ...(backupRecord ? { backupId: backupRecord.id } : {}),
+          ...(versionDrift ? { versionDrift } : {}),
+        },
+        null,
+        2,
+      ) + '\n',
     );
     return;
   }
@@ -545,6 +592,7 @@ async function cmdSync(source: string, values: Record<string, string | boolean |
   }
   const adapter = await getAdapter(to);
   if (!adapter?.write) fail('不支持的目标 agent: ' + to);
+  checkTargetVersionDrift(to as AgentId, values);
   const detected = detectSource(source);
   const bundle = await loadBundle(source);
   const sourceAdapter = await getAdapter(bundle.root.source.agent);
@@ -1203,6 +1251,60 @@ async function cmdOfficialImport(
     if (!verify.ok) process.exitCode = 2;
   }
 }
+async function cmdDoctor(values: Record<string, string | boolean | undefined>): Promise<void> {
+  const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
+  const report = runDoctor({
+    ...(agentFilter !== undefined ? { agents: [agentFilter] } : {}),
+    sessionportVersion: readCliVersion(),
+  });
+  if (values.json === true) {
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return;
+  }
+  if (values.report === true) {
+    process.stdout.write('<!-- 请先检查确认未附带会话正文后，再粘贴到 GitHub Issue -->\n');
+    process.stdout.write(formatDoctorMarkdownReport(report) + '\n');
+    return;
+  }
+  process.stdout.write(
+    'Sessionport ' + (report.sessionportVersion ?? 'dev') +
+      '  ·  Node ' + report.nodeVersion +
+      '  ·  ' + report.platform + '/' + report.arch + '\n\n',
+  );
+  const statusText: Record<string, string> = {
+    match: 'match',
+    newer: 'newer (unverified)',
+    older: 'older',
+    unknown: 'unknown',
+    'not-installed': 'not-installed',
+  };
+  process.stdout.write(
+    'Agent'.padEnd(15) +
+      'Data Dir'.padEnd(10) +
+      'Installed'.padEnd(18) +
+      'Verified'.padEnd(26) +
+      'Status\n',
+  );
+  process.stdout.write('-'.repeat(85) + '\n');
+  for (const entry of report.entries) {
+    process.stdout.write(
+      entry.agent.padEnd(15) +
+        (entry.dataDirExists ? 'present' : 'missing').padEnd(10) +
+        (entry.installedVersion ?? '-').padEnd(18) +
+        entry.verifiedLabel.padEnd(26) +
+        (statusText[entry.status] ?? entry.status) +
+        '\n',
+    );
+  }
+  if (report.warnings.length > 0) {
+    process.stdout.write('\n漂移告警:\n');
+    for (const warning of report.warnings) {
+      process.stdout.write('  ! ' + warning + '\n');
+    }
+  }
+  process.stdout.write('\n提示: 提交 bug 时可运行 `sessionport doctor --report` 生成脱敏环境诊断块。\n');
+}
+
 async function cmdList(values: Record<string, string | boolean | undefined>): Promise<void> {
   const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
   let limit: number | undefined;
@@ -1463,6 +1565,8 @@ async function main(): Promise<void> {
       state: { type: 'string' },
       limit: { type: 'string' },
       json: { type: 'boolean' },
+      report: { type: 'boolean' },
+      'no-version-check': { type: 'boolean' },
     },
   });
   const values = parsed.values as Record<string, string | boolean | undefined>;
@@ -1526,6 +1630,10 @@ async function main(): Promise<void> {
   }
   if (command === 'list') {
     await cmdList(values);
+    return;
+  }
+  if (command === 'doctor') {
+    await cmdDoctor(values);
     return;
   }
   process.stdout.write(USAGE + '\n');
