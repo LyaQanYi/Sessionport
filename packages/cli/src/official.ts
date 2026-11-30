@@ -1,5 +1,7 @@
 /** 薄封装：核心逻辑在 @sessionport/core 的 official.ts，这里补 CLI 特有的「打开 app」 */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+
+import { officialAppLaunchTarget } from '@sessionport/core';
 
 export {
   OFFICIAL_IMPORTS,
@@ -17,14 +19,23 @@ export type {
 
 /** 打开目标 app（仅 CLI 使用；桌面端走自己的 shell.openPath） */
 export function openTargetApp(target: 'zcode' | 'qoder' | 'cursor' | 'antigravity'): boolean {
-  const appName =
-    target === 'zcode'
-      ? 'ZCode'
-      : target === 'qoder'
-        ? 'Qoder CN'
-        : target === 'antigravity'
-          ? 'Antigravity'
-          : 'Cursor';
-  const result = spawnSync('open', ['-a', appName], { stdio: 'ignore' });
+  const launch = officialAppLaunchTarget(target);
+  if (process.platform === 'darwin') {
+    const result = spawnSync('open', ['-a', launch.darwinAppName], { stdio: 'ignore' });
+    return result.status === 0;
+  }
+  if (process.platform === 'win32') {
+    if (launch.windowsExePath) {
+      const child = spawn(launch.windowsExePath, [], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return true;
+    }
+    const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'start', '', launch.windowsCommand], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    return result.status === 0;
+  }
+  const result = spawnSync(launch.linuxCommand, [], { stdio: 'ignore' });
   return result.status === 0;
 }

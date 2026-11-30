@@ -1,3 +1,5 @@
+import { pathBaseName } from './paths.ts';
+
 export type CanonicalTool =
   | { kind: 'shell'; command: string; cwd?: string; timeoutMs?: number; description?: string }
   | { kind: 'read'; path: string; offset?: number; limit?: number }
@@ -168,14 +170,13 @@ function parseInput(input: unknown): { record?: Record<string, unknown>; rawStri
 function extractShellCommand(raw: unknown): string | undefined {
   if (typeof raw === 'string') return raw;
   if (Array.isArray(raw) && raw.length > 0) {
-    if (
-      raw.length === 3 &&
-      typeof raw[0] === 'string' &&
-      ['bash', 'sh', 'zsh'].includes((raw[0].split('/').pop() ?? '').toLowerCase()) &&
-      (raw[1] === '-c' || raw[1] === '-lc') &&
-      typeof raw[2] === 'string'
-    ) {
-      return raw[2];
+    if (raw.length === 3 && typeof raw[0] === 'string' && typeof raw[1] === 'string' && typeof raw[2] === 'string') {
+      const exe = pathBaseName(raw[0]).toLowerCase().replace(/\.exe$/, '');
+      const flag = raw[1].toLowerCase();
+      const isUnixShell = ['bash', 'sh', 'zsh'].includes(exe) && (flag === '-c' || flag === '-lc');
+      const isCmd = exe === 'cmd' && flag === '/c';
+      const isPwsh = (exe === 'powershell' || exe === 'pwsh') && (flag === '-c' || flag === '-command');
+      if (isUnixShell || isCmd || isPwsh) return raw[2];
     }
     return raw.map((part) => (typeof part === 'string' ? part : safeStringify(part))).join(' ');
   }

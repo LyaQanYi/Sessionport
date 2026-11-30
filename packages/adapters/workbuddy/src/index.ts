@@ -7,7 +7,7 @@
  */
 import { statSync } from 'node:fs';
 
-import { finalizeSessionList } from '@sessionport/core';
+import { finalizeSessionList, pathBaseName } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
 import type { WorkBuddyHeadMetadata } from './wire.ts';
@@ -104,7 +104,7 @@ export async function listWorkBuddySessions(options: ListSessionsOptions = {}): 
 /** 只统计（不做 IO 校验）的轻量信息，CLI/桌面端可用 */
 export function workBuddyTranscriptInfo(path: string): { sessionId: string; size: number; mtimeMs: number } {
   const info = statSync(path);
-  const base = path.split('/').pop() ?? path;
+  const base = pathBaseName(path);
   return { sessionId: base.replace(/\.jsonl$/, ''), size: info.size, mtimeMs: info.mtimeMs };
 }
 export { workbuddyAdapter } from './adapter.ts';

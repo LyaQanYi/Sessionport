@@ -1108,6 +1108,40 @@ function claudeDesktopDataPath(): string {
   );
 }
 
+function cursorDataPath(): string {
+  const explicit = process.env['SESSIONPORT_CURSOR_HOME'];
+  if (explicit && explicit.length > 0) return resolve(explicit);
+  const home = homedir();
+  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'Cursor');
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA;
+    return join(appData && appData.length > 0 ? appData : join(home, 'AppData', 'Roaming'), 'Cursor');
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  return join(xdg && xdg.length > 0 ? xdg : join(home, '.config'), 'Cursor');
+}
+
+function opencodeDataPath(): string {
+  const explicit = process.env['OPENCODE_DATA_DIR'];
+  if (explicit && explicit.length > 0) return explicit;
+  const xdg = process.env.XDG_DATA_HOME;
+  if (xdg && xdg.length > 0) return join(xdg, 'opencode');
+  const home = homedir();
+  if (process.platform === 'win32') {
+    const candidates = [
+      join(home, '.local', 'share', 'opencode'),
+      join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'opencode'),
+      join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'opencode'),
+    ];
+    return (
+      candidates.find((dir) => existsSync(join(dir, 'opencode.db'))) ??
+      candidates.find((dir) => existsSync(dir)) ??
+      candidates[0]!
+    );
+  }
+  return join(home, '.local', 'share', 'opencode');
+}
+
 /** 各 agent 的数据目录（设置页展示 + 打开用） */
 export function pathsInfo(): PathsInfo {
   const home = homedir();
@@ -1118,8 +1152,8 @@ export function pathsInfo(): PathsInfo {
     commandCode: { label: 'Command Code', path: join(home, '.commandcode') },
     dsh: { label: 'DeepSeek Harness', path: join(home, '.dsh') },
     codex: { label: 'Codex', path: join(home, '.codex') },
-    opencode: { label: 'opencode', path: join(home, '.local', 'share', 'opencode') },
-    cursor: { label: 'Cursor', path: join(home, 'Library', 'Application Support', 'Cursor') },
+    opencode: { label: 'opencode', path: opencodeDataPath() },
+    cursor: { label: 'Cursor', path: cursorDataPath() },
     qoder: { label: 'Qoder', path: join(home, '.qoder-cn') },
     workbuddy: { label: 'WorkBuddy', path: join(home, '.workbuddy') },
     antigravity: {
@@ -1150,8 +1184,8 @@ export function detectHomes(): Record<string, boolean> {
     commandCode: existsSync(join(home, '.commandcode')),
     dsh: existsSync(join(home, '.dsh')),
     codex: existsSync(join(home, '.codex')),
-    opencode: existsSync(join(home, '.local/share/opencode')),
-    cursor: existsSync(join(home, 'Library', 'Application Support', 'Cursor')),
+    opencode: existsSync(opencodeDataPath()),
+    cursor: existsSync(cursorDataPath()),
     qoder: existsSync(join(home, '.qoder-cn')),
     workbuddy: existsSync(join(home, '.workbuddy')),
     antigravity:

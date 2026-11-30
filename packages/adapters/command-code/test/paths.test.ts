@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 
 import {
   ccSessionPaths,
@@ -27,11 +28,11 @@ test('项目目录 slug 与真实样本一致（规则来自 @sindresorhus/slugi
 
 test('session 路径按 <home>/projects/<slug>/<id>.jsonl 拼装', () => {
   const projectDir = commandCodeProjectDir('/tmp/cc-home', '/Users/x/GitHub/NEKO');
-  assert.equal(projectDir, '/tmp/cc-home/projects/users-x-git-hub-neko');
+  assert.equal(projectDir, join('/tmp/cc-home', 'projects', 'users-x-git-hub-neko'));
   const paths = ccSessionPaths(projectDir, 'abc');
-  assert.equal(paths.jsonl, projectDir + '/abc.jsonl');
-  assert.equal(paths.meta, projectDir + '/abc.meta.json');
-  assert.equal(paths.checkpoints, projectDir + '/abc.checkpoints.jsonl');
+  assert.equal(paths.jsonl, join(projectDir, 'abc.jsonl'));
+  assert.equal(paths.meta, join(projectDir, 'abc.meta.json'));
+  assert.equal(paths.checkpoints, join(projectDir, 'abc.checkpoints.jsonl'));
 });
 
 test('transcript 文件名过滤（排除 checkpoints/prompts/v2.bak）', () => {

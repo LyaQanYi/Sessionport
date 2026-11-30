@@ -70,7 +70,7 @@ function writeExpandedNodes(keys: Set<string>): void {
 function projectName(session: SessionRow, noProject: string): string {
   const dir = session.cwd ?? session.nativePath;
   if (!dir) return noProject;
-  const parts = dir.split('/').filter(Boolean);
+  const parts = dir.split(/[/\\]/).filter(Boolean);
   return parts[parts.length - 1] ?? dir;
 }
 

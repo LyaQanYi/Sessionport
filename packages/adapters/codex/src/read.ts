@@ -8,6 +8,7 @@ import type { CodexContentBlock, CodexIndexEntry, CodexLine, CodexSessionMeta, C
 import {
   classifyCodexThread,
   codexHome,
+  inferCodexHomeForMarkers,
   isCodexInjectedUserText,
   listRolloutFiles,
   parseRollout,
@@ -104,12 +105,7 @@ function customOutputText(output: unknown): string {
 }
 
 function inferCodexHomeFromPath(filePath: string): string | undefined {
-  const parts = filePath.split('/');
-  for (const marker of ['sessions', 'archived_sessions'] as const) {
-    const idx = parts.lastIndexOf(marker);
-    if (idx > 0) return parts.slice(0, idx).join('/');
-  }
-  return undefined;
+  return inferCodexHomeForMarkers(filePath, ['sessions', 'archived_sessions']);
 }
 
 function isRolloutFilePath(input: string): boolean {

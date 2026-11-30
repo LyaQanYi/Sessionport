@@ -2,7 +2,9 @@ import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 
-import { codexHome, parseRollout, readRolloutText, sessionIdFromRolloutPath } from './wire.ts';
+import { isAbsolutePath } from '@sessionport/core';
+
+import { codexHome, inferCodexHomeForMarkers, parseRollout, readRolloutText, sessionIdFromRolloutPath } from './wire.ts';
 
 export interface VerifyCheck {
   name: string;
@@ -63,7 +65,7 @@ export async function verifyCodexSession(options: VerifyCodexOptions): Promise<V
   });
 
   const cwd = header?.payload?.cwd;
-  checks.push({ name: 'session-meta-cwd', ok: typeof cwd === 'string' && cwd.startsWith('/'), detail: String(cwd ?? 'missing') });
+  checks.push({ name: 'session-meta-cwd', ok: typeof cwd === 'string' && isAbsolutePath(cwd), detail: String(cwd ?? 'missing') });
 
   const badTimestamps = parsed.lines.filter((line) => !Number.isFinite(Date.parse(String(line.timestamp))));
   checks.push({ name: 'timestamps-parseable', ok: badTimestamps.length === 0, detail: badTimestamps.length + ' 行非法' });
@@ -192,7 +194,5 @@ export function resumeSmokeCodex(options: CodexResumeSmokeOptions): Promise<Code
 }
 /** 从 rollout 路径反推 CODEX_HOME（.../sessions/YYYY/MM/DD/rollout-*.jsonl 的上三级是 sessions 的父） */
 export function inferCodexHome(filePath: string): string | undefined {
-  const marker = filePath.split('/').lastIndexOf('sessions');
-  if (marker <= 0) return undefined;
-  return filePath.split('/').slice(0, marker).join('/');
+  return inferCodexHomeForMarkers(filePath, ['sessions']);
 }

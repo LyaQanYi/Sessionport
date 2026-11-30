@@ -3,11 +3,14 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { isAbsolutePath } from '@sessionport/core';
+
 import {
   detectOpencodeCliVersion,
   detectOpencodeExportFormat,
   opencodeCliBinary,
   opencodeRunArgs,
+  opencodeSpawnTarget,
   parseOpencodeExport,
 } from './wire.ts';
 import { exportOpencodeSession } from './read.ts';
@@ -44,7 +47,7 @@ function verifyOpencodeV2Export(raw: OpencodeExport): VerifyCheck[] {
   const info = raw.info ?? {};
   const directory = info.location?.directory;
   checks.push({ name: 'session-info', ok: typeof info.id === 'string' && info.id.startsWith('ses_'), detail: String(info.id ?? 'missing') });
-  checks.push({ name: 'directory', ok: typeof directory === 'string' && directory.startsWith('/'), detail: String(directory ?? 'missing') });
+  checks.push({ name: 'directory', ok: typeof directory === 'string' && isAbsolutePath(directory), detail: String(directory ?? 'missing') });
   checks.push({ name: 'title', ok: typeof info.title === 'string' && info.title.length > 0, detail: String(info.title ?? '') });
   const hasTimestamps = typeof info.time?.created === 'number' && typeof info.time?.updated === 'number';
   checks.push({ name: 'format', ok: hasTimestamps, detail: hasTimestamps ? 'v2' : 'v2 (缺少 info.time)' });
@@ -115,7 +118,7 @@ export function verifyOpencodeExport(raw: OpencodeExport): VerifyCheck[] {
   const checks: VerifyCheck[] = [];
   const info = raw.info ?? {};
   checks.push({ name: 'session-info', ok: typeof info.id === 'string' && info.id.startsWith('ses_'), detail: String(info.id ?? 'missing') });
-  checks.push({ name: 'directory', ok: typeof info.directory === 'string' && info.directory.startsWith('/'), detail: String(info.directory ?? 'missing') });
+  checks.push({ name: 'directory', ok: typeof info.directory === 'string' && isAbsolutePath(info.directory), detail: String(info.directory ?? 'missing') });
   checks.push({ name: 'title', ok: typeof info.title === 'string' && info.title.length > 0, detail: String(info.title ?? '') });
   checks.push({ name: 'version', ok: typeof info.version === 'string', detail: String(info.version ?? 'missing') });
 
@@ -197,10 +200,12 @@ function runSmokeAttempt(
     let timedOut = false;
     const fdOut = openSync(outFile, 'w');
     const fdErr = openSync(errFile, 'w');
-    const child = spawn(binary, args, {
+    const invocation = opencodeSpawnTarget(binary, args);
+    const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
       env: { ...process.env, ...options.env },
       stdio: ['ignore', fdOut, fdErr],
+      ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });
     const timer = setTimeout(() => {
       timedOut = true;

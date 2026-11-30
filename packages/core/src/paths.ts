@@ -3,8 +3,18 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 export function expandHome(p: string): string {
   if (p === '~') return homedir();
-  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+  if (p.startsWith('~/') || p.startsWith('~\\')) return join(homedir(), p.slice(2));
   return p;
+}
+
+export function isAbsolutePath(p: string): boolean {
+  return p.startsWith('/') || /^[a-zA-Z]:[/\\]/.test(p) || p.startsWith('\\\\');
+}
+
+export function pathBaseName(p: string): string {
+  const trimmed = p.replace(/[/\\]+$/, '');
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] ?? trimmed;
 }
 
 export function toAbsolute(p: string, base: string = process.cwd()): string {

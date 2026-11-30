@@ -228,8 +228,19 @@ test('v2 导出 JSON -> IR：location/content/tool/reasoning/synthetic/runtime �
 });
 
 function makeMockCli(dir: string, name: string, scriptBody: string): string {
+  const mjs = join(dir, name + '.mjs');
+  writeFileSync(
+    mjs,
+    "import { appendFileSync, readFileSync } from 'node:fs';\nconst args = process.argv.slice(2);\n" + scriptBody + '\n',
+    'utf8',
+  );
+  if (process.platform === 'win32') {
+    const cmd = join(dir, name + '.cmd');
+    writeFileSync(cmd, '@echo off\r\n"' + process.execPath + '" "%~dp0' + name + '.mjs" %*\r\n', 'utf8');
+    return cmd;
+  }
   const file = join(dir, name);
-  writeFileSync(file, '#!/bin/sh\n' + scriptBody + '\n', 'utf8');
+  writeFileSync(file, '#!/bin/sh\nexec ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(mjs) + ' "$@"\n', 'utf8');
   chmodSync(file, 0o755);
   return file;
 }
@@ -244,14 +255,14 @@ test('exportOpencodeSession：探测 2.x CLI 走 session export --standalone', a
       dir,
       'opencode-v2',
       [
-        'if [ "$1" = "--version" ]; then echo "opencode v2.2.7"; exit 0; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "session" ] && [ "$2" = "export" ] && [ "$3" = "--standalone" ]; then',
-        `  cat "${payloadFile}"`,
-        '  exit 0',
-        'fi',
-        'echo "unexpected args: $*" >&2',
-        'exit 1',
+        `if (args[0] === '--version') { console.log('opencode v2.2.7'); process.exit(0); }`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'session' && args[1] === 'export' && args[2] === '--standalone') {`,
+        `  process.stdout.write(readFileSync(${JSON.stringify(payloadFile)}, 'utf8'));`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unexpected args: ' + args.join(' '));`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const exported = await exportOpencodeSession('ses_v2test00000000000000001', { binary: bin });
@@ -273,14 +284,14 @@ test('exportOpencodeSession：探测 1.x CLI 走旧 export --pure', async () => 
       dir,
       'opencode-v1',
       [
-        'if [ "$1" = "--version" ]; then echo "1.19.5"; exit 0; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "export" ] && [ "$3" = "--pure" ]; then',
-        `  cat "${payloadFile}"`,
-        '  exit 0',
-        'fi',
-        'echo "unexpected args: $*" >&2',
-        'exit 1',
+        `if (args[0] === '--version') { console.log('1.19.5'); process.exit(0); }`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'export' && args[2] === '--pure') {`,
+        `  process.stdout.write(readFileSync(${JSON.stringify(payloadFile)}, 'utf8'));`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unexpected args: ' + args.join(' '));`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const exported = await exportOpencodeSession('ses_test000000000000000000001', { binary: bin });
@@ -301,19 +312,19 @@ test('exportOpencodeSession：--version 不可用时先试 2.x 失败回退 1.x'
       dir,
       'opencode-fb',
       [
-        'if [ "$1" = "--version" ]; then exit 1; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "export" ] && [ "$3" = "--pure" ]; then',
-        `  cat "${payloadFile}"`,
-        '  exit 0',
-        'fi',
-        'echo "unknown command: $1" >&2',
-        'exit 1',
+        `if (args[0] === '--version') process.exit(1);`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'export' && args[2] === '--pure') {`,
+        `  process.stdout.write(readFileSync(${JSON.stringify(payloadFile)}, 'utf8'));`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unknown command: ' + args[0]);`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const exported = await exportOpencodeSession('ses_test000000000000000000001', { binary: bin });
     assert.equal(exported.info?.id, 'ses_test000000000000000000001');
-    assert.deepEqual(readFileSync(argsLog, 'utf8').trim().split('\n'), [
+    assert.deepEqual(readFileSync(argsLog, 'utf8').trim().split(/\r?\n/), [
       'session export --standalone ses_test000000000000000000001',
       'export ses_test000000000000000000001 --pure',
     ]);

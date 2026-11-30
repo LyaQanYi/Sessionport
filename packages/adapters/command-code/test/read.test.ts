@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
-import { validateIrBundle } from '@sessionport/core';
+import { isAbsolutePath, validateIrBundle } from '@sessionport/core';
 import {
   commandCodeProjectSlug,
   isCcHeader,
@@ -46,7 +46,7 @@ test('读取真实 Command Code 会话：结构、链、工具配对', { skip: e
   assert.equal(bundle.root.source.agent, 'command-code');
   assert.equal(bundle.root.source.formatVersion, '3');
   assert.ok(bundle.root.source.nativeSessionId && bundle.root.source.nativeSessionId.length > 0);
-  assert.ok(bundle.root.meta.cwd && bundle.root.meta.cwd.startsWith('/'));
+  assert.ok(bundle.root.meta.cwd && isAbsolutePath(bundle.root.meta.cwd));
   assert.ok(bundle.root.events.length > 0);
   assert.equal(bundle.root.head, bundle.root.events.at(-1)!.id);
 
@@ -69,7 +69,7 @@ test('按会话 id / 项目目录读取同一份 transcript', { skip: existsSync
   const sample = sessions[0]!;
   const byId = await readCommandCodeSession(sample.sessionId);
   assert.equal(byId.root.events.length, (await readCommandCodeSession(sample.nativePath)).root.events.length);
-  const byDir = await readCommandCodeSession(sample.nativePath.replace(/\/[^/]+\.jsonl$/, ''), { sessionId: sample.sessionId });
+  const byDir = await readCommandCodeSession(dirname(sample.nativePath), { sessionId: sample.sessionId });
   assert.equal(byDir.root.source.nativeSessionId, sample.sessionId);
 });
 
@@ -77,7 +77,7 @@ test('项目 slug 规则：用真实 cwd 反推目录名', { skip: existsSync(PR
   const samples = await realProjectDirs();
   assert.ok(samples.length > 0);
   for (const sample of samples) {
-    const dirName = sample.dir.split('/').at(-1)!;
+    const dirName = basename(sample.dir);
     assert.equal(commandCodeProjectSlug(sample.cwd), dirName, 'slug 不匹配：' + sample.cwd);
   }
 });

@@ -16,13 +16,13 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { expandHome } from '@sessionport/core';
+
 /** 覆盖 Cursor 用户数据目录（默认按平台推断；测试/多 profile 用） */
 export const CURSOR_HOME_ENV = 'SESSIONPORT_CURSOR_HOME';
 
 export function expandHomePath(input: string): string {
-  if (input === '~') return homedir();
-  if (input.startsWith('~/')) return join(homedir(), input.slice(2));
-  return input;
+  return expandHome(input);
 }
 
 export function defaultCursorUserDataDir(): string {
@@ -405,6 +405,13 @@ export function cwdFromCursorProjectSlug(slug: string): string | undefined {
 
   let current = '/';
   let idx = 0;
+  if (process.platform === 'win32' && parts.length >= 2 && /^[a-zA-Z]$/.test(parts[0]!)) {
+    const winRoot = parts[0]!.toUpperCase() + ':\\';
+    if (existsSync(winRoot)) {
+      current = winRoot;
+      idx = 1;
+    }
+  }
   // 若首段并非根目录真实子项（如 private-var-... 中的 var），尝试直接作为顶级判断
   while (idx < parts.length) {
     let entries: string[];

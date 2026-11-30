@@ -14,7 +14,9 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "dist": "electron-vite build && electron-builder --mac",
-    "dist:dir": "electron-vite build && electron-builder --mac --dir"
+    "dist:dir": "electron-vite build && electron-builder --mac --dir",
+    "dist:win": "electron-vite build && electron-builder --win",
+    "dist:win:dir": "electron-vite build && electron-builder --win --dir"
   },
   "dependencies": {
     "zod": "^4.1.0"

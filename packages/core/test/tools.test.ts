@@ -223,3 +223,14 @@ test('classifyTool 与 renderTool：覆盖 Antigravity 8 种原生工具并归�
     },
   });
 });
+
+test('classifyTool：Windows cmd.exe / pwsh.exe 命令数组解析', () => {
+  assert.deepEqual(
+    classifyTool('Bash', { command: ['C:\\Windows\\System32\\cmd.exe', '/c', 'dir /b'] }),
+    { kind: 'shell', command: 'dir /b' },
+  );
+  assert.deepEqual(
+    classifyTool('Bash', { command: ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', '-Command', 'Get-ChildItem'] }),
+    { kind: 'shell', command: 'Get-ChildItem' },
+  );
+});

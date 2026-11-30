@@ -419,7 +419,10 @@ const LLM_CHUNK_CHARS = 30000;
 
 function runSummaryCommand(command: string, input: string, timeoutMs = 180000): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('/bin/sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child =
+      process.platform === 'win32'
+        ? spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+        : spawn('/bin/sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {

@@ -15,7 +15,7 @@ import { existsSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-import { finalizeSessionList } from '@sessionport/core';
+import { finalizeSessionList, isAbsolutePath } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
 import { claudeConfigDir, projectsDir } from './paths.ts';
@@ -152,7 +152,7 @@ function extractHeadMeta(lines: Array<Record<string, unknown>>): ClaudeHeadMeta 
     const entrypoint = textOf(line.entrypoint);
     if (entrypoint !== undefined && meta.entrypoint === undefined) meta.entrypoint = entrypoint;
     const cwd = textOf(line.cwd);
-    if (cwd !== undefined && cwd.startsWith('/') && meta.cwd === undefined) meta.cwd = cwd;
+    if (cwd !== undefined && isAbsolutePath(cwd) && meta.cwd === undefined) meta.cwd = cwd;
     // createdAt 取最早 timestamp；updatedAt 统一用 mtime
     if (meta.firstTimestamp === undefined) meta.firstTimestamp = normalizeIso(line.timestamp);
     if (type === 'user' && meta.firstUserText === undefined) {
@@ -199,10 +199,16 @@ function firstUserText(line: Record<string, unknown>): string | undefined {
 }
 
 /**
- * slug 反解 cwd：-Users-me-Documents-Coding -> /Users/me/Documents/Coding。
+ * slug 反解 cwd：-Users-me-Documents-Coding -> /Users/me/Documents/Coding；
+ * Windows 下 C--Users-me-Documents-Coding -> C:\Users\me\Documents\Coding。
  * 目录名里的 '-' 会被误拆，所以只在反解结果真实存在时才采用。
  */
 function cwdFromSlug(slug: string): string | undefined {
+  const driveMatch = /^([a-zA-Z])--(.+)$/u.exec(slug);
+  if (driveMatch) {
+    const decoded = driveMatch[1]!.toUpperCase() + ':\\' + driveMatch[2]!.split('-').join('\\');
+    return existsSync(decoded) ? decoded : undefined;
+  }
   if (!slug.startsWith('-')) return undefined;
   const decoded = '/' + slug.slice(1).split('-').join('/');
   return existsSync(decoded) ? decoded : undefined;

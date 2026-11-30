@@ -18,7 +18,7 @@ import type {
   OpencodeV2ContentBlock,
   OpencodeV2Message,
 } from './wire.ts';
-import { detectOpencodeCliVersion, opencodeCliBinary, opencodeImportArgs } from './wire.ts';
+import { detectOpencodeCliVersion, opencodeCliBinary, opencodeImportArgs, opencodeSpawnTarget } from './wire.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -588,10 +588,12 @@ export async function writeOpencodeSession(bundle: IrBundle, options: WriteOpenc
       const runImport = async (format: OpencodeExportFormat): Promise<void> => {
         const args = opencodeImportArgs(jsonPath!, format, targetDir);
         const execCwd = format === 'v2' && !existsSync(targetDir) ? process.cwd() : targetDir;
-        await execFileAsync(binary, args, {
+        const invocation = opencodeSpawnTarget(binary, args);
+        await execFileAsync(invocation.command, invocation.args, {
           cwd: execCwd, // 1.x 用进程 cwd、2.x 用 --directory 覆盖 session 的 directory
           env: { ...process.env, ...options.env },
           maxBuffer: 64 * 1024 * 1024,
+          ...(process.platform === 'win32' ? { windowsHide: true } : {}),
         });
       };
       try {

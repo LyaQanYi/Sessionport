@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 
+import { officialAppLaunchTarget } from '@sessionport/core';
 import { AppError } from './errors.ts';
 import {
   detectHomes,
@@ -199,19 +200,36 @@ export function registerIpc(): void {
     const input = channelSchemas['official:verify'].parse(payload);
     return officialVerify(input.target, { cwd: input.cwd, title: input.title });
   }));
-  ipcMain.handle('official:open', async (_event, payload: unknown) => wrap(() => {
+  ipcMain.handle('official:open', async (_event, payload: unknown) => wrap(async () => {
     const input = channelSchemas['official:open'].parse(payload);
-    const appName =
-      input.target === 'zcode'
-        ? 'ZCode'
-        : input.target === 'qoder'
-          ? 'Qoder CN'
-          : input.target === 'antigravity'
-            ? 'Antigravity'
-            : 'Cursor';
+    const launch = officialAppLaunchTarget(input.target);
+    if (process.platform === 'darwin') {
+      return new Promise<{ opened: boolean }>((resolve) => {
+        const child = spawn('open', ['-a', launch.darwinAppName], { stdio: 'ignore' });
+        child.on('exit', (code) => resolve({ opened: code === 0 }));
+        child.on('error', () => resolve({ opened: false }));
+      });
+    }
+    if (process.platform === 'win32') {
+      if (launch.windowsExePath) {
+        const error = await shell.openPath(launch.windowsExePath);
+        return { opened: error === '' };
+      }
+      return new Promise<{ opened: boolean }>((resolve) => {
+        const child = spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'start', '', launch.windowsCommand], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.on('exit', (code) => resolve({ opened: code === 0 }));
+        child.on('error', () => resolve({ opened: false }));
+      });
+    }
     return new Promise<{ opened: boolean }>((resolve) => {
-      const child = spawn('open', ['-a', appName], { stdio: 'ignore' });
-      child.on('exit', (code) => resolve({ opened: code === 0 }));
+      const child = spawn(launch.linuxCommand, [], { detached: true, stdio: 'ignore' });
+      child.on('spawn', () => {
+        child.unref();
+        resolve({ opened: true });
+      });
       child.on('error', () => resolve({ opened: false }));
     });
   }));

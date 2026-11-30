@@ -150,8 +150,19 @@ test('v2 缺失工具结果时导出为 aborted 错误态（不发 running/pendi
 });
 
 function makeMockCli(dir: string, name: string, scriptBody: string): string {
+  const mjs = join(dir, name + '.mjs');
+  writeFileSync(
+    mjs,
+    "import { appendFileSync, copyFileSync } from 'node:fs';\nconst args = process.argv.slice(2);\n" + scriptBody + '\n',
+    'utf8',
+  );
+  if (process.platform === 'win32') {
+    const cmd = join(dir, name + '.cmd');
+    writeFileSync(cmd, '@echo off\r\n"' + process.execPath + '" "%~dp0' + name + '.mjs" %*\r\n', 'utf8');
+    return cmd;
+  }
   const file = join(dir, name);
-  writeFileSync(file, '#!/bin/sh\n' + scriptBody + '\n', 'utf8');
+  writeFileSync(file, '#!/bin/sh\nexec ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(mjs) + ' "$@"\n', 'utf8');
   chmodSync(file, 0o755);
   return file;
 }
@@ -165,15 +176,15 @@ test('writeOpencodeSession：探测 2.x CLI 写 v2 JSON 并调用 session import
       dir,
       'opencode-v2',
       [
-        'if [ "$1" = "--version" ]; then echo "opencode v2.2.7"; exit 0; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "session" ] && [ "$2" = "import" ] && [ "$3" = "--standalone" ] && [ "$4" = "--directory" ]; then',
-        `  cp "$6" "${capturedJson}"`,
-        '  echo "Imported session: ses_mock_v2"',
-        '  exit 0',
-        'fi',
-        'echo "unexpected args: $*" >&2',
-        'exit 1',
+        `if (args[0] === '--version') { console.log('opencode v2.2.7'); process.exit(0); }`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'session' && args[1] === 'import' && args[2] === '--standalone' && args[3] === '--directory') {`,
+        `  copyFileSync(args[5], ${JSON.stringify(capturedJson)});`,
+        `  console.log('Imported session: ses_mock_v2');`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unexpected args: ' + args.join(' '));`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const events = chain([
@@ -205,15 +216,15 @@ test('writeOpencodeSession：探测 1.x CLI 写 v1 JSON 并调用 import --pure'
       dir,
       'opencode-v1',
       [
-        'if [ "$1" = "--version" ]; then echo "1.19.5"; exit 0; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "import" ] && [ "$3" = "--pure" ]; then',
-        `  cp "$2" "${capturedJson}"`,
-        '  echo "Imported session: ses_mock_v1"',
-        '  exit 0',
-        'fi',
-        'echo "unexpected args: $*" >&2',
-        'exit 1',
+        `if (args[0] === '--version') { console.log('1.19.5'); process.exit(0); }`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'import' && args[2] === '--pure') {`,
+        `  copyFileSync(args[1], ${JSON.stringify(capturedJson)});`,
+        `  console.log('Imported session: ses_mock_v1');`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unexpected args: ' + args.join(' '));`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const events = chain([
@@ -245,15 +256,15 @@ test('writeOpencodeSession：--version 不可用时先试 2.x 失败回退 1.x �
       dir,
       'opencode-fb',
       [
-        'if [ "$1" = "--version" ]; then exit 1; fi',
-        `printf '%s\n' "$*" >> "${argsLog}"`,
-        'if [ "$1" = "import" ] && [ "$3" = "--pure" ]; then',
-        `  cp "$2" "${capturedJson}"`,
-        '  echo "Imported session: ses_mock_fb"',
-        '  exit 0',
-        'fi',
-        'echo "unknown command: $1" >&2',
-        'exit 1',
+        `if (args[0] === '--version') process.exit(1);`,
+        `appendFileSync(${JSON.stringify(argsLog)}, args.join(' ') + '\\n');`,
+        `if (args[0] === 'import' && args[2] === '--pure') {`,
+        `  copyFileSync(args[1], ${JSON.stringify(capturedJson)});`,
+        `  console.log('Imported session: ses_mock_fb');`,
+        `  process.exit(0);`,
+        `}`,
+        `console.error('unknown command: ' + args[0]);`,
+        `process.exit(1);`,
       ].join('\n'),
     );
     const events = chain([
@@ -268,7 +279,7 @@ test('writeOpencodeSession：--version 不可用时先试 2.x 失败回退 1.x �
     assert.equal(report.format, 'v1');
     const written = JSON.parse(readFileSync(capturedJson, 'utf8'));
     assert.equal(detectOpencodeExportFormat(written), 'v1');
-    const lines = readFileSync(argsLog, 'utf8').trim().split('\n');
+    const lines = readFileSync(argsLog, 'utf8').trim().split(/\r?\n/);
     assert.equal(lines.length, 2);
     assert.match(lines[0]!, /^session import --standalone --directory /);
     assert.match(lines[1]!, /^import .* --pure$/);

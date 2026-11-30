@@ -12,6 +12,7 @@ import {
   detectOpencodeExportFormat,
   opencodeCliBinary,
   opencodeExportArgs,
+  opencodeSpawnTarget,
   parseOpencodeExport,
   readOpencodeExportFile,
 } from './wire.ts';
@@ -52,10 +53,12 @@ function runExportCommand(binary: string, args: string[], file: string, options:
       closed = true;
       closeSync(fd);
     };
-    const child = spawn(binary, args, {
+    const invocation = opencodeSpawnTarget(binary, args);
+    const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
       env: { ...process.env, ...options.env },
       stdio: ['ignore', fd, 'pipe'],
+      ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });
     let stderr = '';
     child.stderr?.on('data', (chunk: Buffer) => {

@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { expandHome, pathBaseName } from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 /** core 的 AgentId 已包含 qoder（2026-10-20 由 Lead 扩展） */
@@ -258,13 +259,13 @@ export function findQoderSessionFile(home: string, sessionId: string): string | 
 }
 
 export function resolveQoderSessionPath(input: string, home: string): string {
-  const raw = input.startsWith('~/') ? join(homedir(), input.slice(2)) : input;
+  const raw = expandHome(input);
   if (existsSync(raw)) {
     const info = statSync(raw);
     if (info.isFile()) return raw;
     if (info.isDirectory()) {
-      const base = raw.replace(/\/+$/, '');
-      const named = join(base, base.split('/').pop()! + '.jsonl');
+      const base = raw.replace(/[/\\]+$/, '');
+      const named = join(base, pathBaseName(base) + '.jsonl');
       if (existsSync(named)) return named;
       const candidates = readdirSync(base).filter((name: string) => isQoderSessionId(name.replace(/\.jsonl$/, '')) && name.endsWith('.jsonl'));
       if (candidates.length === 1) return join(base, candidates[0]!);
@@ -478,5 +479,5 @@ export function newQoderSessionId(): string {
 }
 
 export function qoderSessionIdFromPath(path: string): string {
-  return path.split('/').pop()?.replace(/\.jsonl$/, '') ?? path;
+  return pathBaseName(path).replace(/\.jsonl$/, '');
 }

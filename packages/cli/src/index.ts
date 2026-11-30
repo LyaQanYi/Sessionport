@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import {
@@ -146,7 +146,7 @@ function detectSource(raw: string): SourceKind {
   if (raw.endsWith('.jsonl.zstd')) return { kind: 'dsh', target: raw };
   if (raw.endsWith('.jsonl')) {
     // rollout 与 Command Code / Antigravity transcript 都是 .jsonl，按首行或文件名区分
-    if (raw.endsWith('/transcript_full.jsonl') || raw === 'transcript_full.jsonl') {
+    if (basename(raw) === 'transcript_full.jsonl') {
       return { kind: 'antigravity', target: raw };
     }
     try {
@@ -1346,7 +1346,7 @@ async function cmdVerify(values: Record<string, string | boolean | undefined>): 
       if (!file) fail('codex resume 冒烟需要 --file <rollout>');
       const home = typeof opts.home === 'string' ? opts.home : (mod.inferCodexHome(file) ?? process.env.CODEX_HOME ?? '');
       if (!home) fail('codex resume 冒烟需要 --home <CODEX_HOME>');
-      const sessionId = mod.sessionIdFromRolloutPath(file) ?? file.split('/').pop()!.replace(/\.jsonl$/, '');
+      const sessionId = mod.sessionIdFromRolloutPath(file) ?? basename(file).replace(/\.jsonl$/, '');
       // resume 用进程 cwd，不用 rollout 里的 cwd；默认跟着会话走
       let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
       if (smokeCwd === undefined) {

@@ -23,6 +23,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rea
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { expandHome, pathBaseName } from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 /** core 的 AgentId 已包含 workbuddy（2026-10-20 由 Lead 扩展） */
@@ -173,7 +174,7 @@ export function workBuddyProjectsDir(home: string): string {
 
 /** 与本机 projects 目录名实测一致：斜杠/点/下划线全部替换成 '-' */
 export function workBuddyProjectKey(cwd: string): string {
-  return cwd.replace(/\/+$/, '').replace(/[^a-zA-Z0-9]/g, '-');
+  return cwd.replace(/[/\\]+$/, '').replace(/[^a-zA-Z0-9]/g, '-');
 }
 
 export function workBuddySessionFile(home: string, cwd: string, sessionId: string): string {
@@ -235,13 +236,13 @@ export function findWorkBuddySessionFile(home: string, sessionId: string): strin
 }
 
 export function resolveWorkBuddySessionPath(input: string, home: string): string {
-  const raw = input.startsWith('~/') ? join(homedir(), input.slice(2)) : input;
+  const raw = expandHome(input);
   if (existsSync(raw)) {
     const info = statSync(raw);
     if (info.isFile()) return raw;
     if (info.isDirectory()) {
-      const base = raw.replace(/\/+$/, '');
-      const named = join(base, base.split('/').pop()! + '.jsonl');
+      const base = raw.replace(/[/\\]+$/, '');
+      const named = join(base, pathBaseName(base) + '.jsonl');
       if (existsSync(named)) return named;
       const candidates = readdirSync(base).filter((name: string) => name.endsWith('.jsonl'));
       if (candidates.length === 1) return join(base, candidates[0]!);

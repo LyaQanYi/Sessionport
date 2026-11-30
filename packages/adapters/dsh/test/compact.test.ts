@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { IR_VERSION } from '@sessionport/core';
@@ -37,13 +38,15 @@ function buildBigBundle(cwd: string): IrBundle {
 test('compact：summaryCommand 可注入 LLM 摘要（用假命令验证 plumbing）', async () => {
   const home = await makeTempDir('compact-llm-');
   try {
+    const script = join(home, 'fake-llm.mjs');
+    await writeFile(script, "process.stdout.write('## Fake LLM summary\\n- user wants to build a bridge');", 'utf8');
     const bundle = buildBigBundle('/tmp/sessionport-compact-llm/project');
     const report = await writeDshSession(bundle, {
       home,
       id: 'session-44444444-4444-4444-8444-444444444444',
       compact: true,
       compactKeepRecentSteps: 2,
-      summaryCommand: "printf '## Fake LLM summary\\n- user wants to build a bridge'",
+      summaryCommand: JSON.stringify(process.execPath) + ' ' + JSON.stringify(script),
     });
     const summary = report.rows.find((row) => row.type === 'compaction/summary')!;
     assert.match(JSON.stringify(summary.data.summary), /Fake LLM summary/);
@@ -64,7 +67,7 @@ test('compact：摘要命令不消费 stdin（EPIPE）不会崩，回退抽取�
       id: 'session-55555555-5555-4555-8555-555555555555',
       compact: true,
       compactKeepRecentSteps: 2,
-      summaryCommand: 'true',
+      summaryCommand: 'exit 0',
     });
     assert.ok(report.losses.some((loss) => loss.code === 'dsh.summary-llm-failed'));
     assert.ok(report.rows.some((row) => row.type === 'compaction/summary'));

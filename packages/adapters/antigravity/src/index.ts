@@ -141,7 +141,7 @@ export async function listAntigravitySessions(options: ListSessionsOptions = {})
 /** 只统计（不做全文解析）的轻量信息，CLI/桌面端可用 */
 export function antigravityTranscriptInfo(path: string): { conversationId: string; size: number; mtimeMs: number } {
   const info = statSync(path);
-  const parts = path.split('/');
+  const parts = path.split(/[/\\]/);
   const brainIdx = parts.lastIndexOf('brain');
   const conversationId =
     brainIdx >= 0 && parts[brainIdx + 1] !== undefined

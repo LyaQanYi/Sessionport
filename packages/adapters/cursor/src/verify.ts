@@ -14,6 +14,8 @@ import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { isAbsolutePath } from '@sessionport/core';
+
 import { isCursorPrecomputedDiff, validateCursorPrecomputedDiff } from './diff.ts';
 import { decodeToolCallBinary } from './toolcall-binary.ts';
 import type { DecodedToolCallBinary } from './toolcall-binary.ts';
@@ -138,7 +140,7 @@ export async function verifyCursorSession(options: VerifyCursorOptions): Promise
       'column=' + String(workspaceId ?? '?') + ' value=' + String(headerWorkspaceId ?? '?'),
     );
     const fsPath = workspaceFsPath(record?.header.workspaceIdentifier);
-    push('workspace-uri-fspath', typeof fsPath === 'string' && fsPath.startsWith('/'), String(fsPath ?? '?'));
+    push('workspace-uri-fspath', typeof fsPath === 'string' && isAbsolutePath(fsPath), String(fsPath ?? '?'));
 
     const createdAt = row?.createdAt ?? record?.header.createdAt;
     const updatedAt = row?.lastUpdatedAt ?? record?.header.lastUpdatedAt;

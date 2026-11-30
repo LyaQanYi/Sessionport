@@ -205,13 +205,25 @@ export function detectOpencodeExportFormat(raw: OpencodeExport): OpencodeExportF
   return 'v1';
 }
 
-/** opencode 数据目录（XDG_DATA_HOME/opencode，默认 ~/.local/share/opencode） */
+/** opencode 数据目录（XDG_DATA_HOME/opencode，Windows 兼容 APPDATA / LOCALAPPDATA 探测，默认 ~/.local/share/opencode） */
 export function opencodeDataDir(explicit?: string): string {
   if (explicit) return explicit;
   const fromEnv = process.env.OPENCODE_DATA_DIR;
   if (fromEnv) return fromEnv;
   const xdg = process.env.XDG_DATA_HOME;
   if (xdg) return join(xdg, 'opencode');
+  if (process.platform === 'win32') {
+    const candidates = [
+      join(homedir(), '.local', 'share', 'opencode'),
+      join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'opencode'),
+      join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'opencode'),
+    ];
+    return (
+      candidates.find((dir) => existsSync(join(dir, 'opencode.db'))) ??
+      candidates.find((dir) => existsSync(dir)) ??
+      candidates[0]!
+    );
+  }
   return join(homedir(), '.local', 'share', 'opencode');
 }
 
@@ -225,6 +237,7 @@ export function opencodeDbPath(explicit?: string): string {
 function isExecutableFile(filePath: string): boolean {
   try {
     if (!statSync(filePath).isFile()) return false;
+    if (process.platform === 'win32') return true;
     accessSync(filePath, constants.X_OK);
     return true;
   } catch {
@@ -233,22 +246,25 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 function findOnPath(command: string, envPath = process.env.PATH ?? ''): string | undefined {
+  const suffixes = process.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
   for (const dir of envPath.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, command);
-    if (isExecutableFile(candidate)) return candidate;
+    for (const suffix of suffixes) {
+      const candidate = join(dir, command + suffix);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   return undefined;
 }
 
 /**
  * 解析 opencode CLI 路径：
- * explicit > $OPENCODE_BIN > ~/.opencode/bin/opencode > PATH 里的 opencode > macOS OpenCode.app 内置 CLI > 'opencode'
+ * explicit > $OPENCODE_BIN > ~/.opencode/bin/opencode(.exe) > PATH 里的 opencode > macOS OpenCode.app 内置 CLI > 'opencode'
  */
 export function opencodeCliBinary(explicit?: string): string {
   if (explicit) return explicit;
   if (process.env.OPENCODE_BIN) return process.env.OPENCODE_BIN;
-  const standalone = join(homedir(), '.opencode', 'bin', 'opencode');
+  const standalone = join(homedir(), '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
   if (existsSync(standalone)) return standalone;
   const onPath = findOnPath('opencode');
   if (onPath) return onPath;
@@ -262,6 +278,13 @@ export function opencodeCliBinary(explicit?: string): string {
     }
   }
   return 'opencode';
+}
+
+export function opencodeSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    return { command: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/c', binary, ...args] };
+  }
+  return { command: binary, args };
 }
 
 export function parseOpencodeVersion(text: string): OpencodeCliVersion | undefined {
@@ -297,9 +320,11 @@ export async function detectOpencodeCliVersion(binary: string, env?: Record<stri
     return versionCache.get(cacheKey) ?? undefined;
   }
   try {
-    const { stdout, stderr } = await execFileAsync(binary, ['--version'], {
+    const invocation = opencodeSpawnTarget(binary, ['--version']);
+    const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
       env: { ...process.env, ...env },
       timeout: 5000,
+      ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });
     const parsed = parseOpencodeVersion(stdout + '\n' + stderr);
     if (cacheKey !== undefined) versionCache.set(cacheKey, parsed ?? null);

@@ -22,6 +22,8 @@
  * 直接省略，让 protobuf 用默认值。
  */
 
+import { isAbsolutePath } from '@sessionport/core';
+
 /** agent.v1.ToolCall 的 oneof 字段号（Cursor 3.25.9 bundle） */
 export const TOOL_CALL_FIELD = {
   shell: 1,
@@ -302,7 +304,7 @@ export function encodeGrepToolCallBinary(input: GrepToolBinaryInput): string {
         ...numberField(3, Math.max(0, input.totalMatches ?? input.fileCounts.reduce((sum, item) => sum + item.count, 0))),
       ];
       const union = lengthDelimited(1, countResult); // GrepUnionResult.count
-      const root = input.path !== undefined && input.path.startsWith('/') ? input.path : '.';
+      const root = input.path !== undefined && isAbsolutePath(input.path) ? input.path : '.';
       const entry = [...stringField(1, root), ...lengthDelimited(2, union)];
       success.push(...lengthDelimited(4, entry));
     }

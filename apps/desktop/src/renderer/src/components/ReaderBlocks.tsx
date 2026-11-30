@@ -808,7 +808,7 @@ function pickString(record: Record<string, unknown> | undefined, raw: string, ke
         if (
           value.length === 3 &&
           typeof value[0] === 'string' &&
-          ['bash', 'sh', 'zsh'].includes((value[0].split('/').pop() ?? '').toLowerCase()) &&
+          ['bash', 'sh', 'zsh'].includes((value[0].split(/[/\\]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '')) &&
           (value[1] === '-c' || value[1] === '-lc') &&
           typeof value[2] === 'string'
         ) {

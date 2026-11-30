@@ -31,7 +31,7 @@ export interface RegisterResult {
 }
 
 export interface RegisterOptions {
-  /** 桌面端数据目录，默认 ~/Library/Application Support/Command Code */
+  /** 桌面端数据目录，默认按平台定位（macOS ~/Library/Application Support/Command Code，Windows %APPDATA%\\Command Code） */
   userDataDir?: string;
   /** 备份目录，默认 .tmp/cc-backups */
   backupDir?: string;
@@ -40,7 +40,13 @@ export interface RegisterOptions {
 export function commandCodeUserDataDir(explicit?: string): string {
   if (explicit) return resolve(explicit);
   if (process.env.CC_USER_DATA_DIR) return resolve(process.env.CC_USER_DATA_DIR);
-  return join(homedir(), 'Library', 'Application Support', 'Command Code');
+  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Command Code');
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA;
+    return join(appData && appData.length > 0 ? appData : join(homedir(), 'AppData', 'Roaming'), 'Command Code');
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  return join(xdg && xdg.length > 0 ? xdg : join(homedir(), '.config'), 'Command Code');
 }
 
 function readJson(path: string): Record<string, unknown> | undefined {

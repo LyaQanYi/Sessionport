@@ -452,3 +452,18 @@ export function isCodexInjectedUserText(text: string): boolean {
   if (AGENTS_MD_INJECTED_RE.test(trimmed)) return true;
   return INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
+
+/** 从 rollout 路径按目录段标记（如 sessions / archived_sessions）反推 CODEX_HOME，兼容 Windows 与 POSIX 分隔符 */
+export function inferCodexHomeForMarkers(filePath: string, markers: readonly string[]): string | undefined {
+  const sep = filePath.includes('\\') && !filePath.includes('/') ? '\\' : '/';
+  const parts = filePath.split(/[/\\]/);
+  for (const marker of markers) {
+    const idx = parts.lastIndexOf(marker);
+    if (idx > 0) {
+      const prefix = parts.slice(0, idx);
+      if (prefix.length === 1 && /^[a-zA-Z]:$/.test(prefix[0]!)) return prefix[0]! + sep;
+      return prefix.join(sep);
+    }
+  }
+  return undefined;
+}

@@ -11,8 +11,16 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { IrBundle } from './ir.ts';
+import { pathBaseName } from './paths.ts';
 
 export type OfficialTarget = 'zcode' | 'qoder' | 'cursor';
+
+const CURSOR_DEFAULT_STORE =
+  process.platform === 'darwin'
+    ? '~/Library/Application Support/Cursor/User/globalStorage/state.vscdb'
+    : process.platform === 'win32'
+      ? '%APPDATA%\\Cursor\\User\\globalStorage\\state.vscdb'
+      : '~/.config/Cursor/User/globalStorage/state.vscdb';
 
 export interface OfficialSupport {
   target: OfficialTarget;
@@ -68,7 +76,7 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
     supported: false,
     mechanism: 'none',
     sources: [],
-    store: '~/Library/Application Support/Cursor/User/globalStorage/state.vscdb',
+    store: CURSOR_DEFAULT_STORE,
     steps: [],
     notes: [
       '官方文档没有会话导入；Claude Code → Cursor 仍是 feature request',
@@ -209,10 +217,72 @@ export async function verifyOfficialImport(options: {
       }
     }
     if ((options.cwd !== undefined && cwd === options.cwd) || (options.title !== undefined && title === options.title)) {
-      matches.push({ id: file.path.split('/').pop()!.replace(/\.jsonl$/, ''), title, workspace: cwd, at: new Date(file.mtime).toISOString() });
+      matches.push({ id: pathBaseName(file.path).replace(/\.jsonl$/, ''), title, workspace: cwd, at: new Date(file.mtime).toISOString() });
     }
   }
   const lines = ['store    ' + projects, 'files    ' + files.length + ' 份 transcript（最近 30 份里匹配 ' + matches.length + '）'];
   for (const match of matches.slice(0, 5)) lines.push('  · ' + match.id + '  ' + (match.title ?? ''));
   return { target: 'qoder', store: projects, ok: matches.length > 0, checked: Math.min(files.length, 30), matches, lines };
+}
+
+export type LaunchableAppTarget = OfficialTarget | 'antigravity';
+
+export interface OfficialAppLaunchTarget {
+  darwinAppName: string;
+  windowsExePath?: string;
+  windowsCommand: string;
+  linuxCommand: string;
+}
+
+/** 各官方目标 app 在不同桌面系统上的启动入口 */
+export function officialAppLaunchTarget(target: LaunchableAppTarget): OfficialAppLaunchTarget {
+  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+
+  const specs: Record<LaunchableAppTarget, { darwin: string; command: string; winCandidates: string[] }> = {
+    zcode: {
+      darwin: 'ZCode',
+      command: 'zcode',
+      winCandidates: [
+        join(localAppData, 'Programs', 'ZCode', 'ZCode.exe'),
+        join(localAppData, 'Programs', 'zcode', 'ZCode.exe'),
+        join(programFiles, 'ZCode', 'ZCode.exe'),
+      ],
+    },
+    qoder: {
+      darwin: 'Qoder CN',
+      command: 'qoder',
+      winCandidates: [
+        join(localAppData, 'Programs', 'Qoder', 'Qoder.exe'),
+        join(localAppData, 'Programs', 'Qoder CN', 'Qoder CN.exe'),
+        join(programFiles, 'Qoder', 'Qoder.exe'),
+      ],
+    },
+    antigravity: {
+      darwin: 'Antigravity',
+      command: 'antigravity',
+      winCandidates: [
+        join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+        join(programFiles, 'Antigravity', 'Antigravity.exe'),
+      ],
+    },
+    cursor: {
+      darwin: 'Cursor',
+      command: 'cursor',
+      winCandidates: [
+        join(localAppData, 'Programs', 'cursor', 'Cursor.exe'),
+        join(programFiles, 'Cursor', 'Cursor.exe'),
+        join(programFilesX86, 'Cursor', 'Cursor.exe'),
+      ],
+    },
+  };
+
+  const spec = specs[target];
+  return {
+    darwinAppName: spec.darwin,
+    windowsExePath: process.platform === 'win32' ? spec.winCandidates.find((p) => existsSync(p)) : undefined,
+    windowsCommand: spec.command,
+    linuxCommand: spec.command,
+  };
 }

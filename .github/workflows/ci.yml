@@ -7,11 +7,12 @@ on:
 
 jobs:
   test:
-    name: test (node ${{ matrix.node }})
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         node: [24.x]
     steps:
       - uses: actions/checkout@v4
@@ -24,12 +25,16 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm typecheck
+      - name: Typecheck (desktop)
+        run: pnpm --dir apps/desktop typecheck
       - name: Tests (offline structural; live resume smoke tests are env-gated)
+        shell: bash
         run: >
           node --test
           packages/core/test/*.test.ts
           packages/adapters/*/test/*.test.ts
           packages/cli/test/*.test.ts
+          apps/desktop/test/*.test.ts
   desktop:
     name: desktop build (electron-vite)
     runs-on: ubuntu-latest
@@ -61,4 +66,24 @@ jobs:
           path: |
             apps/desktop/release/*.dmg
             apps/desktop/release/*.zip
+          if-no-files-found: error
+  package-windows:
+    name: package Windows app (unsigned)
+    runs-on: windows-latest
+    needs: [desktop]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir apps/desktop dist:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sessionport-windows
+          path: apps/desktop/release/*.exe
           if-no-files-found: error

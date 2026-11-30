@@ -15,6 +15,7 @@
     "dev:desktop": "pnpm --dir apps/desktop dev",
     "build:desktop": "pnpm --dir apps/desktop build",
     "dist:desktop": "pnpm --dir apps/desktop dist",
+    "dist:desktop:win": "pnpm --dir apps/desktop dist:win",
     "release:prepare": "node scripts/prepare-npm.mjs",
     "pack:check": "node scripts/build-cli.mjs && node scripts/prepare-npm.mjs && rm -rf .tmp/pack && mkdir -p .tmp/pack && pnpm --filter sesport pack --pack-destination .tmp/pack",
     "build:cli": "node scripts/build-cli.mjs",

@@ -35,8 +35,8 @@ npm install -g sesport          # commands: sesport / sesp / sessionport
 sesport inspect "kimi:./session_.../"
 ```
 
-The desktop app is distributed separately as an unsigned macOS `.dmg`/zip (see the releases page or
-`pnpm dist:desktop` from a checkout).
+The desktop app is distributed separately as an unsigned macOS `.dmg`/`.zip` or Windows NSIS `.exe` installer
+(see the releases page, or run `pnpm dist:desktop` / `pnpm dist:desktop:win` from a checkout).
 
 ## Quick start
 
@@ -204,16 +204,18 @@ pnpm install
 pnpm dev:desktop     # electron-vite dev (opens a window)
 pnpm build:desktop   # production bundles -> apps/desktop/out
 
-# distribute: .app + dmg + zip under apps/desktop/release (unsigned)
+# distribute: unsigned macOS .app + dmg + zip, or Windows NSIS setup .exe under apps/desktop/release
 pnpm dist:desktop
+pnpm dist:desktop:win
 pnpm --dir apps/desktop dist:dir   # unpacked .app only, faster
 
 # headless smoke (no window; useful in CI)
 cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 ```
 
-The packaged app is unsigned by default (`mac.identity: null`), so first launch needs
-right-click → Open or `xattr -dr com.apple.quarantine`.
+The packaged apps are unsigned by default (`mac.identity: null` on macOS, unsigned NSIS installer on Windows):
+on macOS, first launch needs right-click → Open or `xattr -dr com.apple.quarantine`; on Windows, SmartScreen
+may prompt before allowing the installer to run.
 
 Current screens: session browser (all agents), reader (IR events, notices, resume command), migration with
 dry-run loss preview before writing. The reader also lists sub-agent sessions (e.g. Claude Code's on-disk

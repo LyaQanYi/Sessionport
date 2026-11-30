@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   computeWorkspaceId,
@@ -39,7 +40,7 @@ test('workspace 目录解析：列表/复用/推导/URI 结构', () => {
     assert.equal(identifier.uri.fsPath, fixture.cwd);
     assert.equal(identifier.uri.scheme, 'file');
     assert.equal(fsPathFromWorkspaceIdentifier(identifier), fixture.cwd);
-    assert.equal(fsPathFromWorkspaceIdentifier({ uri: 'file://' + fixture.cwd }), fixture.cwd);
+    assert.equal(fsPathFromWorkspaceIdentifier({ uri: pathToFileURL(fixture.cwd).toString() }), fixture.cwd);
     assert.equal(fsPathFromWorkspaceIdentifier(undefined), undefined);
   } finally {
     fixture.cleanup();
@@ -65,7 +66,7 @@ test('路径解析支持显式 home / dbPath 与 SESSIONPORT_CURSOR_HOME', () =>
     }
 
     const expanded = cursorUserDataDir('~/cursor-test-home');
-    assert.ok(expanded.startsWith('/'));
+    assert.ok(isAbsolute(expanded));
     assert.ok(!expanded.startsWith('~'));
   } finally {
     fixture.cleanup();

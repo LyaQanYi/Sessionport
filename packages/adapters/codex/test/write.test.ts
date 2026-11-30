@@ -137,6 +137,8 @@ test('paginated 模式：每行带递增 ordinal', async () => {
 test('inferCodexHome 从 rollout 路径反推数据目录', () => {
   const home = inferCodexHome('/tmp/x/codex-home/sessions/2026/10/19/rollout-abc.jsonl');
   assert.equal(home, '/tmp/x/codex-home');
+  assert.equal(inferCodexHome('C:\\Users\\me\\.codex\\sessions\\2026\\10\\19\\rollout-abc.jsonl'), 'C:\\Users\\me\\.codex');
+  assert.equal(inferCodexHome('C:\\sessions\\2026\\10\\19\\rollout-abc.jsonl'), 'C:\\');
   assert.equal(inferCodexHome('/tmp/nowhere/file.jsonl'), undefined);
 });
 

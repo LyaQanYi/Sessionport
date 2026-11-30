@@ -11,7 +11,7 @@
  * Cursor 3.25.9 workbench.desktop.main.js 的 protobuf-es 定义（makeMessageType）
  * 和真实库样本；证据与边界写在 research/cursor-toolformer.md。
  */
-import { classifyTool, renderTool } from '@sessionport/core';
+import { classifyTool, isAbsolutePath, pathBaseName, renderTool } from '@sessionport/core';
 import type { IrContent } from '@sessionport/core';
 
 import { parseUnifiedDiff } from './diff.ts';
@@ -373,7 +373,7 @@ function stripDotSlash(value: string): string {
 }
 
 function extensionOf(path: string): string | undefined {
-  const base = path.split('/').pop() ?? path;
+  const base = pathBaseName(path);
   const dot = base.lastIndexOf('.');
   if (dot <= 0 || dot === base.length - 1) return undefined;
   return base.slice(dot + 1).toLowerCase();
@@ -825,8 +825,8 @@ function buildListSummary(
     for (const line of splitLines(text)) {
       const raw = line.replace(/\s+$/, '');
       if (raw.length === 0) continue;
-      const isDir = raw.endsWith('/') || raw.endsWith('/.');
-      const cleaned = isDir ? raw.replace(/\/+$/, '') : raw;
+      const isDir = raw.endsWith('/') || raw.endsWith('/.') || raw.endsWith('\\') || raw.endsWith('\\.');
+      const cleaned = isDir ? raw.replace(/[/\\]+$/, '') : raw;
       if (isDir) totalDirs += 1;
       else {
         totalFiles += 1;
@@ -834,9 +834,9 @@ function buildListSummary(
         if (ext !== undefined) extensionCounts[ext] = (extensionCounts[ext] ?? 0) + 1;
       }
       const fullPath =
-        cleaned.startsWith('/') || rootPath === '.' || rootPath === ''
+        isAbsolutePath(cleaned) || rootPath === '.' || rootPath === ''
           ? cleaned
-          : rootPath.replace(/\/+$/, '') + '/' + cleaned;
+          : rootPath.replace(/[/\\]+$/, '') + '/' + cleaned;
       if (topEntries.length < 100) topEntries.push({ path: fullPath, isDir });
     }
   }

@@ -34,8 +34,8 @@ npm install -g sesport          # 命令：sesport / sesp / sessionport
 sesport inspect "kimi:./session_.../"
 ```
 
-桌面端单独以未签名的 macOS `.dmg`/zip 分发（见 releases 页面，或在 checkout 里跑
-`pnpm dist:desktop`）。
+桌面端单独以未签名的 macOS `.dmg`/`.zip` 或 Windows NSIS `.exe` 安装包分发（见 releases 页面，或在 checkout 里跑
+`pnpm dist:desktop` / `pnpm dist:desktop:win`）。
 
 ## 快速开始
 
@@ -177,16 +177,17 @@ pnpm install
 pnpm dev:desktop     # electron-vite 开发（开窗口）
 pnpm build:desktop   # 生产构建 -> apps/desktop/out
 
-# 打包：apps/desktop/release 下的 .app + dmg + zip（未签名）
+# 打包：apps/desktop/release 下的未签名 macOS (.app / dmg / zip) 或 Windows NSIS 安装包 (.exe)
 pnpm dist:desktop
+pnpm dist:desktop:win
 pnpm --dir apps/desktop dist:dir   # 只产出未压缩 .app，更快
 
 # 无头冒烟（不开窗口，CI 可用）
 cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 ```
 
-打包出来的 app 默认未签名（`mac.identity: null`），首次启动需要右键 → 打开，或执行
-`xattr -dr com.apple.quarantine`。
+打包产物默认未签名（macOS 设为 `mac.identity: null`，Windows 为未签名 NSIS 安装包）：
+macOS 首次打开需要右键 → 打开，或执行 `xattr -dr com.apple.quarantine`；Windows 首次运行可能会弹出 SmartScreen 确认提示。
 
 当前界面：跨 agent 的会话浏览器、阅读器（IR 事件、notices、resume 命令）、带 dry-run 损失预览的迁移页。
 阅读器还会列出子代理会话（例如 Claude Code 落盘的 subagent transcript），可以逐条点进去查看。
