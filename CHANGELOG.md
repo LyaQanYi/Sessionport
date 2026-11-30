@@ -3,6 +3,34 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.15] — 2026-11-30
+
+npm: `sesport@0.1.15` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.15` GitHub release.
+
+### Added
+
+- **Windows cross-platform support and NSIS installer packaging.**
+  - Added cross-platform path helpers (`expandHome`, `isAbsolutePath`, `pathBaseName`,
+    `fileUriToPath`) in `@sessionport/core` and updated all adapters, CLI, and Desktop main
+    process to support Windows path separators, `%APPDATA%` / `%LOCALAPPDATA%` / `%USERPROFILE%`
+    data roots, Windows `cmd.exe` / `pwsh.exe` tool classification, and `file://` URI handling.
+  - Added 7-size Windows app icon (`apps/desktop/build/icon.ico`), `electron-builder` NSIS
+    packaging (`dist:win` / `dist:desktop:win`), native window chrome on Windows, and updated
+    `.github/workflows/ci.yml` (`windows-latest` test matrix + Windows packaging) and
+    `.github/workflows/release.yml` (macOS + Windows parallel builds with unified GitHub Release).
+
+### Changed
+
+- **Updated Desktop screenshots in README.** Refreshed desktop screenshots for `v0.1.14` and
+  showcased Dark and Light mode previews side by side in `README.md` and `README.zh-CN.md`.
+
+### Fixed
+
+- **Windows path compatibility in adapters.** Fixed Codex `archived_sessions/` detection across
+  `/` and `\` separators, Command Code path joining via `node:path`, and POSIX/Windows `file://`
+  URI parsing in Antigravity and Cursor adapters.
+
 ## [0.1.14] — 2026-11-28
 
 npm: `sesport@0.1.14` (bins `sesport` / `sesp` / `sessionport`). Desktop dmg/zip attached to the
