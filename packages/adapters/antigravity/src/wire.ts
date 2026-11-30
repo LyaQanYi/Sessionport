@@ -14,10 +14,10 @@
  */
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 
+import { fileUriToPath, isAbsolutePath, toAbsolute } from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 export const ANTIGRAVITY_AGENT: AgentId = 'antigravity';
@@ -100,8 +100,7 @@ export function clip(text: string, maxLen = 80): string {
 }
 
 function expandHome(raw: string): string {
-  const expanded = raw === '~' ? homedir() : raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw;
-  return isAbsolute(expanded) ? expanded : resolve(expanded);
+  return toAbsolute(raw);
 }
 
 function envAntigravityHome(): string | undefined {
@@ -295,13 +294,11 @@ export function workspaceUriToPath(rawUris: unknown): string | undefined {
   for (const entry of uris) {
     if (typeof entry !== 'string' || entry.length === 0) continue;
     if (entry.startsWith('file://')) {
-      try {
-        return fileURLToPath(entry);
-      } catch {
-        continue;
-      }
+      const fsPath = fileUriToPath(entry);
+      if (fsPath !== undefined) return fsPath;
+      continue;
     }
-    if (isAbsolute(entry)) return entry;
+    if (isAbsolutePath(entry)) return entry;
   }
   return undefined;
 }

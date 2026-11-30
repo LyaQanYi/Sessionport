@@ -45,7 +45,7 @@ export async function listCodexSessions(options: ListSessionsOptions | string = 
   const includeChildren = typeof options === 'string' ? false : options.includeChildren === true;
   const index = safeIndex(home);
   const stateThreads = readStateThreads(home);
-  const archivedDirPrefix = archivedSessionsRoot(home) + '/';
+  const archivedRoot = archivedSessionsRoot(home).replace(/[/\\]+$/, '');
 
   const grouped = new Map<string, RolloutSegment[]>();
   for (const filePath of listRolloutFiles(home)) {
@@ -120,7 +120,9 @@ export async function listCodexSessions(options: ListSessionsOptions | string = 
       new Date(latestFile.mtimeMs).toISOString();
     summary.updatedAt = updatedAt;
 
-    if (stateRow?.archived === true || latestFile.filePath.startsWith(archivedDirPrefix)) {
+    const isArchivedPath =
+      latestFile.filePath.startsWith(archivedRoot + '/') || latestFile.filePath.startsWith(archivedRoot + '\\');
+    if (stateRow?.archived === true || isArchivedPath) {
       summary.archived = true;
     }
     if (includeChildren && classification.parentThreadId !== undefined) {

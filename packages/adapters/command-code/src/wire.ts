@@ -23,6 +23,9 @@
  * - 不写 .meta.json / .checkpoints.jsonl 也能 resume；它们只服务历史列表、/rewind 等 UI。
  */
 
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 export const SESSION_FORMAT_VERSION = 3;
 export const COMMANDCODE_DIR = '.commandcode';
 
@@ -342,16 +345,16 @@ export function commandCodeProjectSlug(cwd: string): string {
 
 export function commandCodeHome(explicit?: string): string {
   if (explicit && explicit.length > 0) return explicit;
-  return (process.env.HOME ?? process.env.USERPROFILE ?? '') + '/' + COMMANDCODE_DIR;
+  return join(process.env.HOME ?? process.env.USERPROFILE ?? homedir(), COMMANDCODE_DIR);
 }
 
 export function commandCodeProjectsDir(home: string): string {
-  return home + '/projects';
+  return join(home, 'projects');
 }
 
 /** 目标项目目录（<home>/projects/<slug(cwd)>） */
 export function commandCodeProjectDir(home: string, cwd: string): string {
-  return commandCodeProjectsDir(home) + '/' + commandCodeProjectSlug(cwd);
+  return join(commandCodeProjectsDir(home), commandCodeProjectSlug(cwd));
 }
 
 export interface CcSessionPaths {
@@ -365,7 +368,7 @@ export interface CcSessionPaths {
 
 /** CLI 源码 sessionPaths()：所有 sidecar 都是 <dir>/<id>.<suffix> */
 export function ccSessionPaths(baseDir: string, id: string): CcSessionPaths {
-  const stem = baseDir + '/' + id;
+  const stem = join(baseDir, id);
   return {
     jsonl: stem + '.jsonl',
     meta: stem + '.meta.json',

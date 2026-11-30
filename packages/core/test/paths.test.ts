@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { expandHome, isAbsolutePath, pathBaseName } from '../src/paths.ts';
+import { expandHome, fileUriToPath, isAbsolutePath, pathBaseName } from '../src/paths.ts';
 
 test('core paths: 跨平台家目录展开、绝对路径判定与 basename 提取', () => {
   assert.equal(expandHome('~'), homedir());
@@ -21,4 +21,9 @@ test('core paths: 跨平台家目录展开、绝对路径判定与 basename 提�
   assert.equal(pathBaseName('/Users/demo/project/'), 'project');
   assert.equal(pathBaseName('C:\\Users\\demo\\project\\'), 'project');
   assert.equal(pathBaseName('C:\\Users\\demo\\file.jsonl'), 'file.jsonl');
+
+  assert.equal(fileUriToPath('file:///tmp/repo-main'), '/tmp/repo-main');
+  assert.equal(fileUriToPath('file:///tmp/my%20repo'), '/tmp/my repo');
+  assert.equal(fileUriToPath('https://example.com/repo'), undefined);
+  assert.equal(fileUriToPath('not-a-uri'), undefined);
 });

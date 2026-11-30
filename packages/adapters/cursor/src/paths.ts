@@ -14,9 +14,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 
-import { expandHome } from '@sessionport/core';
+import { expandHome, fileUriToPath } from '@sessionport/core';
 
 /** 覆盖 Cursor 用户数据目录（默认按平台推断；测试/多 profile 用） */
 export const CURSOR_HOME_ENV = 'SESSIONPORT_CURSOR_HOME';
@@ -85,12 +85,7 @@ export interface CursorWorkspaceInfo {
 
 function uriToFsPath(uri: string | undefined): string | undefined {
   if (uri === undefined || uri.length === 0) return undefined;
-  if (!uri.startsWith('file:')) return undefined;
-  try {
-    return fileURLToPath(uri);
-  } catch {
-    return undefined;
-  }
+  return fileUriToPath(uri);
 }
 
 /**

@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export function expandHome(p: string): string {
   if (p === '~') return homedir();
@@ -29,4 +30,29 @@ export function toAbsolute(p: string, base: string = process.cwd()): string {
  */
 export function claudeProjectSlug(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+/**
+ * 跨平台解析 `file://` URI 为本地文件系统路径。
+ * Windows 下 `fileURLToPath('file:///tmp/repo')` 会因缺少盘符抛错，此时回退提取 POSIX 路径。
+ */
+export function fileUriToPath(uri: string): string | undefined {
+  if (!uri.startsWith('file:')) return undefined;
+  try {
+    return fileURLToPath(uri);
+  } catch {
+    try {
+      const parsed = new URL(uri);
+      if (parsed.protocol === 'file:' && parsed.hostname === '' && parsed.pathname.startsWith('/')) {
+        const decoded = decodeURIComponent(parsed.pathname);
+        if (process.platform === 'win32' && /^\/[a-zA-Z]:(?:\/|$)/.test(decoded)) {
+          return decoded.slice(1).replace(/\//g, '\\');
+        }
+        return decoded;
+      }
+    } catch {
+      // 忽略无效 URI
+    }
+    return undefined;
+  }
 }
