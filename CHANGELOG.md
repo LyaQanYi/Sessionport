@@ -5,6 +5,40 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.17] — 2026-12-04
+
+npm: `sesport@0.1.17` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.17` GitHub release.
+
+### Added
+
+- **Split Qoder into International (`qoder`) and China (`qoder-cn`) adapters (13 harnesses total, all readable and writable).**
+  - Parameterized `@sessionport/adapter-qoder` for `~/.qoder` (`qmodel_latest`, `qoder --resume`) vs
+    `~/.qoder-cn` (`qfmodel`, `qodercn --resume`), wired across CLI, Desktop UI, `doctor` baselines
+    (`CLI 1.1.103` / `CLI 1.1.75-hotfix.1`, probing CLI before app bundles), tool normalization,
+    and official WorkBuddy import verification.
+  - Added graceful skipping of `file-history-snapshot` transcript records (`qoder.file-snapshots-skipped`).
+- **Native Qoder / Qoder CN Desktop `main.sqlite` registration (`--register`).**
+  - Added transactional `registerQoderSession` / `registerQoderCnSession` (`packages/adapters/qoder/src/register.ts`)
+    populating `workspaces` (`ws_<sha256>` local target), `chat_sessions` (dynamic column detection),
+    v2 `chat_session_messages` (`payload_schema_version = 2`, `source = 'cli-import'`, exact UTF-8
+    byte length & SHA-256 hash, per-turn text/thinking/tool projection), and
+    `chat_session_search_segments` so migrated sessions appear in the Qoder Desktop sidebar and
+    open with full messages.
+  - Added `--user-data-dir` / env overrides, isolated-`--home` safety guard
+    (`qoder.desktop-register-skipped`), structured error notices (`qoder.desktop-register-failed`),
+    and `verify` checks for non-empty `chat_session_messages`.
+- **Project collaboration guide & format documentation.**
+  - Added `AGENTS.md`, `docs/decisions/2026-12-03-qoder-international-cn-split.md`, and updated
+    `research/qoder-format.md` (§13.5).
+
+### Fixed
+
+- **Desktop Sessions group header collapse/expand.** Fixed key mismatch (`row.key` with `header|`
+  prefix vs `row.groupId`) in `apps/desktop/src/renderer/src/pages/SessionsPage.tsx` so clicking
+  individual project/time headers collapses and expands rows in sync with "Collapse all / Expand
+  all", and stripped stale `header|` entries from `localStorage`.
+
 ## [0.1.16] — 2026-12-03
 
 npm: `sesport@0.1.16` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and

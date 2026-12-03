@@ -5,6 +5,39 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.17] — 2026-12-04
+
+npm：`sesport@0.1.17`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.17`。
+
+### 新增
+
+- **将 Qoder 拆分为国际版（`qoder`）与国内版（`qoder-cn`）适配器（共 13 个 harness，全部支持读写）。**
+  - 参数化 `@sessionport/adapter-qoder` 以区分 `~/.qoder`（`qmodel_latest`、`qoder --resume`）与
+    `~/.qoder-cn`（`qfmodel`、`qodercn --resume`），并同步接入 CLI、桌面端界面、`doctor` 基线
+    （`CLI 1.1.103` / `CLI 1.1.75-hotfix.1`，优先探测 CLI 再回退应用包）、工具语义归一以及
+    WorkBuddy 官方导入验证。
+  - 新增对 `file-history-snapshot` 记录的优雅跳过与显式声明（`qoder.file-snapshots-skipped`）。
+- **原生 Qoder / Qoder CN 桌面端 `main.sqlite` 注册（`--register`）。**
+  - 新增事务化的 `registerQoderSession` / `registerQoderCnSession`（`packages/adapters/qoder/src/register.ts`），
+    写入 `workspaces`（`ws_<sha256>` 本地执行目标）、`chat_sessions`（动态列探测）、v2
+    `chat_session_messages`（`payload_schema_version = 2`、`source = 'cli-import'`、精确 UTF-8
+    字节长度与 SHA-256 哈希、按轮次聚合文本/思考/工具投影）以及 `chat_session_search_segments`，
+    使迁移后的会话能够直接出现在 Qoder Desktop 侧边栏并完整加载对话消息。
+  - 支持 `--user-data-dir` / 环境变量覆盖、隔离 `--home` 安全保护（`qoder.desktop-register-skipped`）、
+    结构化错误提示（`qoder.desktop-register-failed`），以及针对非空 `chat_session_messages` 的
+    `verify` 校验。
+- **项目协作指南与格式文档。**
+  - 新增 `AGENTS.md` 与 `docs/decisions/2026-12-03-qoder-international-cn-split.md`，并更新
+    `research/qoder-format.md`（§13.5）。
+
+### 修复
+
+- **桌面端会话列表分组标题折叠/展开。** 修复 `apps/desktop/src/renderer/src/pages/SessionsPage.tsx`
+  中分组键名不匹配问题（此前标题按钮误传/误查带 `header|` 前缀的 `row.key`，而状态与行折叠使用
+  `row.groupId`），使单击单个项目/时间分组标题与工具栏"全部折叠/全部展开"完全同步，并在启动读取
+  `localStorage` 时清理遗留的 `header|` 脏键。
+
 ## [0.1.16] — 2026-12-03
 
 npm：`sesport@0.1.16`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

@@ -10,9 +10,9 @@
 A conversation started in Kimi Code becomes a Claude Code session you can `/resume`.
 Not a pasted transcript, not a summarized context blob: a native session the target CLI loads by itself.
 
-> **Status: alpha.** Twelve adapters — **all 12 readable and writable**: `claude-code`,
+> **Status: alpha.** Thirteen adapters — **all 13 readable and writable**: `claude-code`,
 > `claude-desktop` (Code read/write, Cowork read-only), `command-code`, `dsh`, `codex`, `opencode`,
-> `kimi-code`, `cursor`, `qoder`, `step-code`, `workbuddy` (read/write), and
+> `kimi-code`, `cursor`, `qoder`, `qoder-cn`, `step-code`, `workbuddy` (read/write), and
 > `antigravity` (native read + official degraded context handoff write). Any harness can also export/import
 > portable `.ir.json` files and `.zip` batch archives. Every export prints exactly what it lost.
 > Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/). Changelog: [CHANGELOG.md](./CHANGELOG.md).
@@ -97,7 +97,8 @@ sesport undo
 |---|---|---|---|---|
 | Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 session dir + `--register` index | ✅ offline CLI `session list / fork / export` smoke | CLI 2.8.1 / format v2 |
 | Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ new composer + headers | ✅ app-visible; native tool cards incl. read + edit diff (CDP-verified 2026-10-30) | 3.27.22 |
-| Qoder | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ new transcript file | ✅ Qoder SDK `listSessions/listSubagents` (matrix; desktop task list is server-backed) | 1.1.75-hotfix.1 |
+| Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI load | CLI 1.1.103 |
+| Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` (matrix) | CLI 1.1.75-hotfix.1 |
 | Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` registration | ✅ structural + native CLI `--export` load smoke | 1.0.0 |
 | WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + subagents + `--register` `workbuddy.db` | ✅ structural + roundtrip + `--register` smoke | 5.11.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ degraded context handoff (`.md` + `.ir.json` + optional `CreateConversation` API) | ⚠️ official starter handoff (`App/IDE` + `agy` CLI; no `merge-back`) | App 2.35.2 / CLI |
@@ -113,8 +114,8 @@ sesport undo
 > verified in real Windows environments.
 
 Sub-agent sessions: pass `--include-children`. Native subagent structure/links are preserved on
-`claude-code`, `claude-desktop`, `dsh`, `kimi-code`, `qoder`, `workbuddy`, and `step-code` (e.g. Claude Code
-/ Qoder / WorkBuddy write `<sessionId>/subagents/agent-<id>.jsonl`, Kimi Code writes subagent wire logs,
+`claude-code`, `claude-desktop`, `dsh`, `kimi-code`, `qoder`, `qoder-cn`, `workbuddy`, and `step-code` (e.g. Claude Code
+/ Qoder / Qoder CN / WorkBuddy write `<sessionId>/subagents/agent-<id>.jsonl`, Kimi Code writes subagent wire logs,
 and Step Code writes `origin: "subagent"` with `parentSessionId`); `command-code` has no parent concept,
 so children are written as independent sessions (content preserved, parent/child relationship reported as lost).
 
@@ -155,7 +156,7 @@ bindings are never migrated; the target keeps its own default model and system p
 [DESIGN.md §6.1](./DESIGN.md).
 
 Tool calls (shell/read/write/edit/grep/glob/list/todo) are rewritten by default to the target's native
-tools (`claude-code`, `claude-desktop`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`, `kimi-code`, `workbuddy`, `step-code`),
+tools (`claude-code`, `claude-desktop`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`, `qoder-cn`, `kimi-code`, `workbuddy`, `step-code`),
 with every rewrite or fallback recorded in the loss list; pass `--raw-tools` to keep source tool names unchanged.
 
 ## Commands
@@ -174,17 +175,17 @@ sessionport undo    [<opId>] [--list] [--dry-run]
 sessionport status  [--state <dir>] [--json]
 sessionport doctor  [--agent <agent>] [--json] [--report]
 sessionport verify  --agent <agent> [options]
-sessionport import  --into <zcode|qoder> <source> [--open] [--verify]
+sessionport import  --into <zcode|qoder|qoder-cn> <source> [--open] [--verify]
 ```
 
 Sources: `kimi:<dir>`, `claude:<path|id>`, `claude-desktop:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
-`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `step-code:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, an `.ir.json` / IR `.json` file, or a `.zip` batch archive or export folder.
-Targets: `claude-code`, `claude-desktop`, `command-code`, `dsh`, `codex`, `opencode`, `kimi-code`, `cursor` (needs `--confirm-real`), `qoder`, `step-code`, `workbuddy`, `antigravity` (context handoff).
+`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `qoder-cn:<path|id>`, `step-code:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, an `.ir.json` / IR `.json` file, or a `.zip` batch archive or export folder.
+Targets: `claude-code`, `claude-desktop`, `command-code`, `dsh`, `codex`, `opencode`, `kimi-code`, `cursor` (needs `--confirm-real`), `qoder`, `qoder-cn`, `step-code`, `workbuddy`, `antigravity` (context handoff).
 
 Cross-machine migration & batch safety: pass repeatable `--map-cwd <oldPrefix=newPrefix>` (with longest-prefix matching and segment boundaries) plus optional `--cwd <fallbackDir>` when importing on a different machine. Batch `push`/`sync` supports `--on-diverged skip|fork|force`, records per-item `sync` anchors, and wraps the entire batch in a single pre-write snapshot so one `sessionport undo` reverts the whole batch cleanly.
 
 Registers into the target app instead of just writing files: `--register` (Command Code desktop list / DSH workspace /
-Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json`). Pass `--raw-tools` on `push`/`sync`/`merge-back` to disable cross-agent
+Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json` / Qoder & Qoder CN `main.sqlite` (`workspaces` + `chat_sessions` + v2 `chat_session_messages`, override with `--user-data-dir`)). Pass `--raw-tools` on `push`/`sync`/`merge-back` to disable cross-agent
 tool normalization. Real writes record a pre-write backup in `~/.sessionport/history/<opId>/` so `sessionport undo`
 can restore modified files, `registry.json`, and Cursor composer keys; `merge-back` (or `sync --merge-back`)
 incrementally merges target-side follow-up turns back into the source session (with lossless native tail-append on
@@ -213,14 +214,15 @@ ZCode and Qoder ship their own migration flows, which also carry memories/MCP/sk
 maintained by the vendor. Prefer them when available:
 
 ```bash
-sessionport import --into zcode claude:<id>     [--open] [--verify]
-sessionport import --into qoder workbuddy:<id>  [--open] [--verify]
+sessionport import --into zcode    claude:<id>     [--open] [--verify]
+sessionport import --into qoder    workbuddy:<id>  [--open] [--verify]
+sessionport import --into qoder-cn workbuddy:<id>  [--open] [--verify]
 ```
 
 | Pair | Official path | Sessionport role |
 |---|---|---|
 | Claude Code → ZCode | ZCode onboarding / Settings → migrate sessions (scans `~/.claude/projects`) | ensure the Claude transcript exists, guide, verify against `tasks-index.sqlite` |
-| WorkBuddy → Qoder | Qoder Settings → Data import → WorkBuddy | confirm the source store, guide, verify against `~/.qoder-cn/projects` |
+| WorkBuddy → Qoder / Qoder CN | Qoder / Qoder CN Settings → Data import → WorkBuddy | confirm the source store, guide, verify against `~/.qoder/projects` or `~/.qoder-cn/projects` |
 | Claude Code → Cursor | none (only a feature request) | direct write: `push --to cursor --confirm-real` |
 
 Details and evidence: [research/official-import-paths.md](./research/official-import-paths.md).
@@ -255,7 +257,7 @@ Press **⌘K** (Ctrl+K) anywhere for a command palette to search sessions across
 The UI is bilingual (zh-CN / en-US): it follows the system language by default and Settings → Language can
 pin one; the choice is stored locally and applies immediately (loss/notice descriptions are translated by code).
 
-Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder ← WorkBuddy) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
+Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder / Qoder CN ← WorkBuddy) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
 
 | Session browser (Dark) | Session browser (Light) |
 |---|---|
@@ -299,7 +301,7 @@ packages/
 │   ├── codex/            # read/write/verify + threads registration
 │   ├── opencode/         # read/write/verify + import/export
 │   ├── cursor/           # read/write/verify (state.vscdb composerData/bubbleId)
-│   ├── qoder/            # read/write/verify (projects/<slug>/<uuid>.jsonl)
+│   ├── qoder/            # read/write/verify + Desktop main.sqlite registration (qoder + qoder-cn)
 │   ├── step-code/        # read/write/verify + workspace registration
 │   ├── workbuddy/        # read/write/verify + workbuddy.db registration
 │   └── antigravity/      # read/write-handoff/verify (transcript_full.jsonl + handoff/API)
