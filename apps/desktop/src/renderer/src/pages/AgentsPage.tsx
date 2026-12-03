@@ -23,6 +23,7 @@ const HOME_KEY: Record<string, string> = {
   qoder: 'qoder',
   workbuddy: 'workbuddy',
   antigravity: 'antigravity',
+  'step-code': 'stepCode',
 };
 
 function Capability(props: { ok: boolean; label: string }) {

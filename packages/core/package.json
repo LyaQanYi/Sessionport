@@ -11,7 +11,8 @@
     "./tools": "./src/tools.ts",
     "./adapter": "./src/adapter.ts",
     "./history": "./src/history.ts",
-    "./merge": "./src/merge.ts"
+    "./merge": "./src/merge.ts",
+    "./archive": "./src/archive.ts"
   },
   "license": "Apache-2.0",
   "engines": {

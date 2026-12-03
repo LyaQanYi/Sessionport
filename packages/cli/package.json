@@ -22,6 +22,7 @@
     "@sessionport/adapter-kimi-code": "workspace:*",
     "@sessionport/adapter-opencode": "workspace:*",
     "@sessionport/adapter-qoder": "workspace:*",
+    "@sessionport/adapter-step-code": "workspace:*",
     "@sessionport/adapter-workbuddy": "workspace:*"
   },
   "license": "Apache-2.0",

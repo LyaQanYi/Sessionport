@@ -78,9 +78,9 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   'claude-desktop': {
     agent: 'claude-desktop',
     displayName: 'Claude Desktop',
-    verifiedLabel: 'Desktop (read-only)',
-    verifiedAt: '2026-11-28',
-    verificationScope: 'read-only',
+    verifiedLabel: 'Desktop (Code read/write)',
+    verifiedAt: '2026-12-03',
+    verificationScope: 'structural',
   },
   codex: {
     agent: 'codex',
@@ -101,10 +101,10 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   'kimi-code': {
     agent: 'kimi-code',
     displayName: 'Kimi Code',
-    verifiedVersion: '2.4.0',
-    verifiedLabel: 'CLI 2.4.0 / format v2',
-    verifiedAt: '2026-11-09',
-    verificationScope: 'read-only',
+    verifiedVersion: '2.8.1',
+    verifiedLabel: 'CLI 2.8.1 / format v2',
+    verifiedAt: '2026-12-03',
+    verificationScope: 'structural',
   },
   'command-code': {
     agent: 'command-code',
@@ -141,10 +141,10 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   workbuddy: {
     agent: 'workbuddy',
     displayName: 'WorkBuddy',
-    verifiedVersion: '5.9.3',
-    verifiedLabel: '5.9.3',
-    verifiedAt: '2026-11-09',
-    verificationScope: 'read-only',
+    verifiedVersion: '5.11.3',
+    verifiedLabel: '5.11.3',
+    verifiedAt: '2026-12-03',
+    verificationScope: 'structural',
   },
   antigravity: {
     agent: 'antigravity',
@@ -153,6 +153,14 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
     verifiedLabel: 'App 2.35.2 / CLI',
     verifiedAt: '2026-11-26',
     verificationScope: 'handoff',
+  },
+  'step-code': {
+    agent: 'step-code',
+    displayName: 'Step Code',
+    verifiedVersion: '1.0.0',
+    verifiedLabel: '1.0.0',
+    verifiedAt: '2026-12-01',
+    verificationScope: 'structural',
   },
 };
 
@@ -370,6 +378,10 @@ export function defaultDataDirForAgent(
       const cliDir = joinFor(platform, home, '.gemini', 'antigravity-cli');
       return !exists(appDir) && exists(cliDir) ? cliDir : appDir;
     }
+    case 'step-code': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_STEP_CODE_HOME, env.STEP_CODING_AGENT_DIR, env.STEPCODE_CONFIG_DIR);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.stepcode');
+    }
   }
 }
 
@@ -571,6 +583,12 @@ function probeRawHarness(agent: AgentId, deps: DoctorProbeDeps): ProbeResult | u
         probeCliCandidates(cliBins, deps, 'agy')
       );
     }
+    case 'step-code':
+      return (
+        probeMacAppBundle(['StepCode.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['StepCode', 'step-code']), deps) ??
+        probeCliCandidates(posixAndWinCliPaths(deps, 'step'), deps, 'step')
+      );
   }
 }
 

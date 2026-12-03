@@ -15,6 +15,7 @@ export const HOME_TO_AGENT: Record<string, string> = {
   qoder: 'qoder',
   workbuddy: 'workbuddy',
   antigravity: 'antigravity',
+  stepCode: 'step-code',
 };
 
 /** agent id → 本机数据目录 key */
@@ -22,7 +23,34 @@ export const AGENT_TO_HOME: Record<string, string> = Object.fromEntries(
   Object.entries(HOME_TO_AGENT).map(([homeKey, agent]) => [agent, homeKey]),
 );
 
-export const ALL_AGENTS = ['claude-code', 'claude-desktop', 'codex', 'command-code', 'dsh', 'opencode', 'kimi-code', 'cursor', 'qoder', 'workbuddy', 'antigravity'];
+export const ALL_AGENTS = ['claude-code', 'claude-desktop', 'codex', 'command-code', 'dsh', 'opencode', 'kimi-code', 'cursor', 'qoder', 'workbuddy', 'antigravity', 'step-code'];
+
+export function resolveEnabledAgents(detected: readonly string[], stored: readonly string[] | null): string[] {
+  const base = stored ?? detected;
+  // 保持稳定顺序：按 ALL_AGENTS 的顺序输出
+  return ALL_AGENTS.filter((agent) => base.includes(agent));
+}
+
+export function filterSessionsByEnabled<T extends { agent: string }>(
+  sessions: readonly T[],
+  enabledAgents: readonly string[],
+  ready: boolean,
+): T[] {
+  if (!ready) return [...sessions];
+  return sessions.filter((row) => enabledAgents.includes(row.agent));
+}
+
+export function filterWritableTargets<T extends string>(
+  writableAll: readonly T[],
+  enabledAgents: readonly string[],
+  ready: boolean,
+): T[] {
+  if (!ready) return [...writableAll];
+  if (enabledAgents.length === 0) return [];
+  const filtered = writableAll.filter((agent) => enabledAgents.includes(agent));
+  // 仅启用了只读 harness 时，仍允许用户选择可写目标进行迁出
+  return filtered.length > 0 ? filtered : [...writableAll];
+}
 
 function readStored(): string[] | null {
   try {
@@ -49,11 +77,7 @@ export interface AgentPreferences {
 export function useAgentPreferences(detected: string[]): AgentPreferences {
   const [stored, setStored] = useState<string[] | null>(readStored);
 
-  const enabled = useMemo(() => {
-    const base = stored ?? detected;
-    // 保持稳定顺序：按 ALL_AGENTS 的顺序输出
-    return ALL_AGENTS.filter((agent) => base.includes(agent));
-  }, [stored, detected]);
+  const enabled = useMemo(() => resolveEnabledAgents(detected, stored), [stored, detected]);
 
   const save = useCallback((next: string[] | null) => {
     setStored(next);

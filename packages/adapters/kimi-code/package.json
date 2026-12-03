@@ -5,6 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./read": "./src/read.ts",
+    "./write": "./src/write.ts",
+    "./verify": "./src/verify.ts",
     "./wire": "./src/wire.ts",
     "./adapter": "./src/adapter.ts"
   },
@@ -15,7 +17,7 @@
   "engines": {
     "node": ">=24"
   },
-  "description": "Kimi Code adapter (read)",
+  "description": "Kimi Code adapter (read + write)",
   "repository": {
     "type": "git",
     "url": "https://github.com/LyaQanYi/Sessionport.git",

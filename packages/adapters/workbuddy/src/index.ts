@@ -59,6 +59,14 @@ export type {
 } from './wire.ts';
 export { verifyWorkBuddySession, verifyWorkBuddyBundle } from './verify.ts';
 export type { VerifyCheck, VerifyWorkBuddyReport } from './verify.ts';
+export {
+  WORKBUDDY_CAPS,
+  appendWorkBuddyDelta,
+  countWorkBuddyTarget,
+  printWorkBuddyWriteReport,
+  writeWorkBuddySession,
+} from './write.ts';
+export type { WorkBuddyWrittenChild, WriteWorkBuddyOptions, WriteWorkBuddyResult } from './write.ts';
 
 const headCache = new Map<string, { mtimeMs: number; metadata: WorkBuddyHeadMetadata }>();
 

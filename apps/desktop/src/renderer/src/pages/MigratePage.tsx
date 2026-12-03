@@ -9,23 +9,35 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
   FileText,
+  FolderOpen,
   GitMerge,
   History,
   Info,
   ListChecks,
   Loader2,
+  Package,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 
 import { api, sessionRefOf } from '../api.ts';
 import type {
   AgentId,
+  BatchImportPreview,
+  BatchImportResult,
+  CwdRemapConfig,
   DivergedMode,
   HistoryRecordSummary,
+  ImportedArchiveInfo,
+  ImportedFileInfo,
   LossEntry,
   OfficialSupportRow,
   OfficialTarget,
@@ -35,10 +47,11 @@ import type {
 } from '../api.ts';
 import { AgentGlyph, agentLabel } from '../agents.tsx';
 import { SourceSessionPicker, TargetAgentSelector } from '../components/MigrateSelectors.tsx';
+import { filterSessionsByEnabled, filterWritableTargets } from '../preferences.ts';
 import { filterRootSessions } from '../sessionTree.ts';
 import { useT } from '../i18n/I18nProvider.tsx';
 import type { MessageKey, MessageParams } from '../i18n/messages.ts';
-import { Badge, Button, Card, CheckboxRow, Spinner, Topbar, cn } from '../ui.tsx';
+import { Badge, Button, Card, CheckboxRow, SegmentedControl, Spinner, Topbar, cn } from '../ui.tsx';
 
 const DECISION_TONE = {
   fresh: 'default',
@@ -72,6 +85,7 @@ const HISTORY_ACTION_KEY: Record<HistoryRecordSummary['action'], MessageKey> = {
   sync: 'migrate.history.action.sync',
   'merge-back': 'migrate.history.action.merge-back',
   'desktop-migrate': 'migrate.history.action.desktop-migrate',
+  'batch-import': 'migrate.history.action.batch-import',
 };
 
 type CapBadgeVariant = 'success' | 'warning' | 'outline' | 'secondary';
@@ -179,6 +193,46 @@ interface SelectionCtx {
   sourceKey: string | null;
   target: AgentId | null;
   version: number;
+  source?: SessionRow;
+  file?: ImportedFileInfo;
+}
+
+interface ActionCtx extends SelectionCtx {
+  target: AgentId;
+  sourceKey: string;
+  cwdRemap?: CwdRemapConfig;
+}
+
+interface BatchActionCtx {
+  sourceKey: string;
+  target: AgentId;
+  version: number;
+  archivePath: string;
+  entryIds: string[];
+  cwdRemap?: CwdRemapConfig;
+}
+
+interface RemapRuleDraft {
+  id: number;
+  from: string;
+  to: string;
+}
+
+function buildEffectiveCwdRemap(
+  rules: readonly RemapRuleDraft[],
+  overrideCwd: string,
+  overrideAll: boolean,
+): CwdRemapConfig | undefined {
+  const validRules = rules
+    .map((r) => ({ from: r.from.trim(), to: r.to.trim() }))
+    .filter((r) => r.from.length > 0 && r.to.length > 0);
+  const trimmedOverride = overrideCwd.trim();
+  if (validRules.length === 0 && trimmedOverride.length === 0) return undefined;
+  return {
+    ...(validRules.length > 0 ? { rules: validRules } : {}),
+    ...(trimmedOverride.length > 0 ? { overrideCwd: trimmedOverride } : {}),
+    mode: overrideAll && trimmedOverride.length > 0 ? 'override-all' : 'fallback',
+  };
 }
 
 function UndoActionRow(props: {
@@ -462,6 +516,16 @@ function BackupHistoryCard(props: {
   onUndo: (id: string) => void;
 }) {
   const { t, tError, formatTime } = useT();
+  const [expandedBatchIds, setExpandedBatchIds] = useState<Set<string>>(() => new Set());
+
+  const toggleBatchExpand = (id: string): void => {
+    setExpandedBatchIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   return (
     <Card className="overflow-hidden">
@@ -501,73 +565,107 @@ function BackupHistoryCard(props: {
           {props.records.map((record) => {
             const isUndoing = props.undoPending && props.undoVariable === record.id;
             const isUndone = Boolean(record.undoneAt);
+            const isBatchExpanded = Boolean(record.batch && expandedBatchIds.has(record.id));
             return (
               <div
                 key={record.id}
                 className={cn(
-                  'flex flex-wrap items-center gap-3 px-4 py-2.5 transition-colors',
+                  'px-4 py-2.5 transition-colors',
                   isUndone ? 'bg-subtle/40 opacity-75' : 'hover:bg-subtle/40',
                 )}
               >
-                <AgentGlyph agent={record.target} size="sm" />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-body font-medium text-fg-1">{agentLabel(record.target)}</span>
-                    <Badge variant="outline" className="shrink-0 whitespace-nowrap">
-                      {t(HISTORY_ACTION_KEY[record.action])}
-                    </Badge>
-                    <span className="truncate font-mono text-3xs text-fg-3">{record.id}</span>
-                    {record.caveats.length > 0 ? (
-                      <span
-                        title={`${t('migrate.history.caveats')}: ${record.caveats.join('; ')}`}
-                        className="inline-flex items-center text-fg-3"
-                      >
-                        <Info className="h-3 w-3" />
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-caption text-fg-2">
-                    <span className="truncate font-mono" title={record.sourceKey}>
-                      {record.sourceKey}
-                    </span>
-                    <ArrowRight className="h-3 w-3 shrink-0 text-fg-3" />
-                    <span className="truncate font-mono" title={record.targetId}>
-                      {record.targetId}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-3xs text-fg-3">
-                    <span className="tabular-nums">{formatTime(record.createdAt)}</span>
-                    <span>·</span>
-                    <span>
-                      {record.cursor
-                        ? t('migrate.history.cursorDb')
-                        : t('migrate.history.files', { count: record.files.length })}
-                    </span>
-                  </div>
-                </div>
-                <div className="shrink-0">
-                  {record.undoneAt ? (
-                    <span title={formatTime(record.undoneAt)}>
-                      <Badge variant="secondary" className="shrink-0 whitespace-nowrap">
-                        {t('migrate.history.undoneBadge')}
+                <div className="flex flex-wrap items-center gap-3">
+                  <AgentGlyph agent={record.target} size="sm" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-body font-medium text-fg-1">{agentLabel(record.target)}</span>
+                      <Badge variant="outline" className="shrink-0 whitespace-nowrap">
+                        {t(HISTORY_ACTION_KEY[record.action])}
                       </Badge>
-                    </span>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={props.undoPending}
-                      onClick={() => props.onUndo(record.id)}
-                    >
-                      {isUndoing ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <RotateCcw className="h-3.5 w-3.5" />
-                      )}
-                      {isUndoing ? t('migrate.undoing') : t('migrate.history.undo')}
-                    </Button>
-                  )}
+                      {record.batch ? (
+                        <Badge variant="secondary" className="shrink-0 whitespace-nowrap tabular-nums">
+                          {t('migrate.history.batchSummary', {
+                            succeeded: record.batch.succeeded,
+                            total: record.batch.total,
+                          })}
+                        </Badge>
+                      ) : null}
+                      <span className="truncate font-mono text-3xs text-fg-3">{record.id}</span>
+                      {record.caveats.length > 0 ? (
+                        <span
+                          title={`${t('migrate.history.caveats')}: ${record.caveats.join('; ')}`}
+                          className="inline-flex items-center text-fg-3"
+                        >
+                          <Info className="h-3 w-3" />
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-caption text-fg-2">
+                      <span className="truncate font-mono" title={record.sourceKey}>
+                        {record.sourceKey}
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0 text-fg-3" />
+                      <span className="truncate font-mono" title={record.targetId}>
+                        {record.targetId}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-3xs text-fg-3">
+                      <span className="tabular-nums">{formatTime(record.createdAt)}</span>
+                      <span>·</span>
+                      <span>
+                        {record.cursorBackups && record.cursorBackups.length > 0
+                          ? t('migrate.history.cursorDb')
+                          : record.cursor
+                            ? t('migrate.history.cursorDb')
+                            : t('migrate.history.files', { count: record.files.length })}
+                      </span>
+                      {record.batch && record.batch.items.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleBatchExpand(record.id)}
+                          className="inline-flex items-center gap-0.5 text-3xs text-fg-2 hover:text-fg-1"
+                        >
+                          {isBatchExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                          <span>{t(isBatchExpanded ? 'migrate.history.batchCollapse' : 'migrate.history.batchExpand')}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="shrink-0">
+                    {record.undoneAt ? (
+                      <span title={formatTime(record.undoneAt)}>
+                        <Badge variant="secondary" className="shrink-0 whitespace-nowrap">
+                          {t('migrate.history.undoneBadge')}
+                        </Badge>
+                      </span>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={props.undoPending}
+                        onClick={() => props.onUndo(record.id)}
+                      >
+                        {isUndoing ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        )}
+                        {isUndoing ? t('migrate.undoing') : t('migrate.history.undo')}
+                      </Button>
+                    )}
+                  </div>
                 </div>
+                {isBatchExpanded && record.batch ? (
+                  <div className="mt-2 max-h-36 space-y-1 overflow-auto rounded-control border border-border bg-subtle/60 px-2.5 py-2 text-3xs text-fg-2">
+                    {record.batch.items.map((item, idx) => (
+                      <div key={item.targetId + ':' + idx} className="flex items-center gap-2">
+                        {item.sourceAgent ? <AgentGlyph agent={item.sourceAgent} size="sm" /> : null}
+                        <span className="min-w-0 flex-1 truncate">{item.title ?? item.sourceKey}</span>
+                        <span className="shrink-0 font-mono text-fg-3">{item.targetId}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             );
           })}
@@ -577,14 +675,29 @@ function BackupHistoryCard(props: {
   );
 }
 
-export function MigratePage(props: { initial: SessionRow | null; enabledAgents: string[] }) {
+export function MigratePage(props: {
+  initial: SessionRow | null;
+  enabledAgents: string[];
+  prefsReady?: boolean;
+  sourceIntent?: { mode: 'local' | 'file'; seq: number };
+}) {
   const { locale, t, tError, tDecision, tSyncDescription } = useT();
   const sessionsQuery = useQuery({ queryKey: ['sessions'], queryFn: api.listSessions });
   const capsQuery = useQuery({ queryKey: ['capabilities'], queryFn: api.capabilities });
   const backupsQuery = useQuery({ queryKey: ['backups'], queryFn: () => api.listBackups({ limit: 15 }) });
   const officialQuery = useQuery({ queryKey: ['official'], queryFn: api.officialList });
 
+  const [sourceMode, setSourceMode] = useState<'local' | 'file'>(props.sourceIntent?.mode ?? 'local');
   const [sourceKey, setSourceKey] = useState<string | null>(props.initial ? rowKey(props.initial) : null);
+  const [importedFile, setImportedFile] = useState<ImportedFileInfo | null>(null);
+  const [importedArchive, setImportedArchive] = useState<ImportedArchiveInfo | null>(null);
+  const [selectedArchiveIds, setSelectedArchiveIds] = useState<string[]>([]);
+  const [remapRules, setRemapRules] = useState<RemapRuleDraft[]>([]);
+  const [remapOverrideCwd, setRemapOverrideCwd] = useState('');
+  const [remapOverrideAll, setRemapOverrideAll] = useState(false);
+  const [fileError, setFileError] = useState<unknown>(null);
+  const [filePicking, setFilePicking] = useState(false);
+  const nextRuleIdRef = useRef(1);
   const [target, setTarget] = useState<AgentId | null>(null);
   const [register, setRegister] = useState(true);
   const [includeChildren, setIncludeChildren] = useState(false);
@@ -600,6 +713,7 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   const copyTimerRef = useRef<number | null>(null);
   const initialKey = props.initial ? rowKey(props.initial) : null;
   const prevInitialRef = useRef<string | null>(initialKey);
+  const prevIntentSeqRef = useRef(props.sourceIntent?.seq ?? 0);
 
   useEffect(() => {
     if (initialKey && initialKey !== prevInitialRef.current) {
@@ -609,30 +723,63 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   }, [initialKey]);
 
   useEffect(() => {
+    if (props.sourceIntent && props.sourceIntent.seq !== prevIntentSeqRef.current) {
+      prevIntentSeqRef.current = props.sourceIntent.seq;
+      setSourceMode(props.sourceIntent.mode);
+    }
+  }, [props.sourceIntent]);
+
+  useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
 
+  const ready = props.prefsReady !== false;
   const sessions = useMemo(() => {
-    const enabled = (sessionsQuery.data?.sessions ?? []).filter(
-      (row) => props.enabledAgents.length === 0 || props.enabledAgents.includes(row.agent),
-    );
+    const enabled = filterSessionsByEnabled(sessionsQuery.data?.sessions ?? [], props.enabledAgents, ready);
     const base = filterRootSessions(enabled);
     if (props.initial && !base.some((row) => rowKey(row) === rowKey(props.initial!))) {
       return [props.initial, ...base];
     }
     return base;
-  }, [sessionsQuery.data?.sessions, props.enabledAgents, props.initial]);
+  }, [sessionsQuery.data?.sessions, props.enabledAgents, ready, props.initial]);
   const source = useMemo(() => sessions.find((row) => rowKey(row) === sourceKey) ?? null, [sessions, sourceKey]);
+  const effectiveCwdRemap = useMemo(
+    () => buildEffectiveCwdRemap(remapRules, remapOverrideCwd, remapOverrideAll),
+    [remapRules, remapOverrideCwd, remapOverrideAll],
+  );
+  const remapSignature = useMemo(() => JSON.stringify(effectiveCwdRemap ?? null), [effectiveCwdRemap]);
+  const isArchiveMode = sourceMode === 'file' && importedArchive !== null;
+  const detectedFileCwds = useMemo(() => {
+    if (sourceMode !== 'file') return [];
+    if (importedArchive) return importedArchive.uniqueCwds;
+    if (importedFile?.cwd) return [importedFile.cwd];
+    return [];
+  }, [sourceMode, importedArchive, importedFile]);
+  const effectiveSourceKey = useMemo(() => {
+    if (sourceMode === 'local') return sourceKey;
+    if (importedArchive) {
+      const sortedIds = [...selectedArchiveIds].sort().join(',');
+      return 'archive:' + importedArchive.filePath + '|' + sortedIds + '|' + remapSignature;
+    }
+    if (importedFile) {
+      return 'file:' + importedFile.filePath + '|' + remapSignature;
+    }
+    return null;
+  }, [sourceMode, sourceKey, importedArchive, selectedArchiveIds, importedFile, remapSignature]);
+  const hasActiveSource =
+    sourceMode === 'file'
+      ? importedArchive !== null
+        ? selectedArchiveIds.length > 0
+        : importedFile !== null
+      : source !== null;
 
   const writableAll = useMemo(() => capsQuery.data?.writable ?? [], [capsQuery.data?.writable]);
-  const targets = useMemo(() => {
-    const filtered = writableAll.filter(
-      (agent) => props.enabledAgents.length === 0 || props.enabledAgents.includes(agent),
-    );
-    return filtered.length > 0 ? filtered : writableAll;
-  }, [writableAll, props.enabledAgents]);
+  const targets = useMemo(
+    () => filterWritableTargets(writableAll, props.enabledAgents, ready),
+    [writableAll, props.enabledAgents, ready],
+  );
 
   useEffect(() => {
     if (target !== null && targets.includes(target)) return;
@@ -649,8 +796,63 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   }, [target, targets]);
 
   const selectionVersionRef = useRef(0);
-  const prevSelectionRef = useRef<{ sourceKey: string | null; target: AgentId | null }>({ sourceKey, target });
+  const prevSelectionRef = useRef<{ sourceKey: string | null; target: AgentId | null }>({
+    sourceKey: effectiveSourceKey,
+    target,
+  });
   const previewActiveRef = useRef(false);
+  const batchPreviewActiveRef = useRef(false);
+
+  const pickAndInspectFile = async (): Promise<void> => {
+    setFilePicking(true);
+    setFileError(null);
+    try {
+      const pick = await api.pickIrFile();
+      if (pick.canceled || !pick.filePath) return;
+      if (pick.filePath.toLowerCase().endsWith('.zip')) {
+        const info = await api.inspectImportArchive(pick.filePath);
+        setImportedArchive(info);
+        setSelectedArchiveIds(info.manifest.sessions.map((s) => s.id));
+        setImportedFile(null);
+      } else {
+        const info = await api.inspectIrFile(pick.filePath);
+        setImportedFile(info);
+        setImportedArchive(null);
+        setSelectedArchiveIds([]);
+      }
+    } catch (err) {
+      setImportedFile(null);
+      setImportedArchive(null);
+      setSelectedArchiveIds([]);
+      setFileError(err);
+    } finally {
+      setFilePicking(false);
+    }
+  };
+
+  const fillRemapFromDetected = (cwd: string): void => {
+    setRemapRules((current) => {
+      const existing = current.find((r) => r.from.trim() === cwd);
+      if (existing) return current;
+      const blankIdx = current.findIndex((r) => r.from.trim() === '');
+      if (blankIdx >= 0) {
+        return current.map((r, idx) => (idx === blankIdx ? { ...r, from: cwd } : r));
+      }
+      return [...current, { id: nextRuleIdRef.current++, from: cwd, to: '' }];
+    });
+  };
+
+  const pickDirectoryIntoRule = async (ruleId: number): Promise<void> => {
+    const picked = await api.pickDirectory().catch(() => undefined);
+    if (!picked || picked.canceled || !picked.dirPath) return;
+    setRemapRules((current) => current.map((r) => (r.id === ruleId ? { ...r, to: picked.dirPath! } : r)));
+  };
+
+  const pickDirectoryIntoOverride = async (): Promise<void> => {
+    const picked = await api.pickDirectory().catch(() => undefined);
+    if (!picked || picked.canceled || !picked.dirPath) return;
+    setRemapOverrideCwd(picked.dirPath);
+  };
 
   const migrationOptions = (forTarget: AgentId) => ({
     register,
@@ -669,19 +871,44 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   });
 
   const preview = useMutation({
-    mutationFn: (ctx: { source: SessionRow; target: AgentId; sourceKey: string; version: number }) =>
-      api.previewMigration(ctx.source.agent, sessionRefOf(ctx.source), ctx.target, migrationOptions(ctx.target)),
+    mutationFn: (ctx: ActionCtx) =>
+      ctx.file
+        ? api.previewImportFile(ctx.file.filePath, ctx.target, {
+            ...migrationOptions(ctx.target),
+            ...(ctx.cwdRemap ? { cwdRemap: ctx.cwdRemap } : {}),
+          })
+        : api.previewMigration(ctx.source!.agent, sessionRefOf(ctx.source!), ctx.target, migrationOptions(ctx.target)),
+  });
+
+  const batchPreview = useMutation({
+    mutationFn: (ctx: BatchActionCtx) =>
+      api.previewImportArchive(ctx.archivePath, ctx.target, {
+        ...migrationOptions(ctx.target),
+        entryIds: ctx.entryIds,
+        ...(ctx.cwdRemap ? { cwdRemap: ctx.cwdRemap } : {}),
+      }),
   });
 
   const undo = useMutation({
     mutationFn: (opId: string) => api.undoBackup(opId),
     onSuccess: () => {
-      if (previewActiveRef.current && source && target) {
-        preview.mutate({
-          source,
+      if (isArchiveMode && batchPreviewActiveRef.current && importedArchive && target && selectedArchiveIds.length > 0 && effectiveSourceKey) {
+        batchPreview.mutate({
+          archivePath: importedArchive.filePath,
+          entryIds: selectedArchiveIds,
           target,
-          sourceKey: rowKey(source),
+          sourceKey: effectiveSourceKey,
           version: selectionVersionRef.current,
+          cwdRemap: effectiveCwdRemap,
+        });
+      } else if (!isArchiveMode && previewActiveRef.current && target && hasActiveSource && effectiveSourceKey) {
+        preview.mutate({
+          source: sourceMode === 'local' ? (source ?? undefined) : undefined,
+          file: sourceMode === 'file' ? (importedFile ?? undefined) : undefined,
+          target,
+          sourceKey: effectiveSourceKey,
+          version: selectionVersionRef.current,
+          cwdRemap: sourceMode === 'file' ? effectiveCwdRemap : undefined,
         });
       }
       void backupsQuery.refetch();
@@ -715,14 +942,22 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   });
 
   const run = useMutation({
-    mutationFn: (ctx: { source: SessionRow; target: AgentId; sourceKey: string; version: number }) =>
-      api.runMigration({
-        agent: ctx.source.agent,
-        ref: sessionRefOf(ctx.source),
-        target: ctx.target,
-        onDiverged: mode,
-        ...migrationOptions(ctx.target),
-      }),
+    mutationFn: (ctx: ActionCtx) =>
+      ctx.file
+        ? api.runImportFile({
+            filePath: ctx.file.filePath,
+            target: ctx.target,
+            onDiverged: mode,
+            ...(ctx.cwdRemap ? { cwdRemap: ctx.cwdRemap } : {}),
+            ...migrationOptions(ctx.target),
+          })
+        : api.runMigration({
+            agent: ctx.source!.agent,
+            ref: sessionRefOf(ctx.source!),
+            target: ctx.target,
+            onDiverged: mode,
+            ...migrationOptions(ctx.target),
+          }),
     onMutate: () => {
       undo.reset();
       mergeBack.reset();
@@ -732,10 +967,34 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
       if (!result.refused) {
         preview.mutate({
           source: ctx.source,
+          file: ctx.file,
           target: ctx.target,
           sourceKey: ctx.sourceKey,
           version: ctx.version,
+          cwdRemap: ctx.cwdRemap,
         });
+        void backupsQuery.refetch();
+      }
+    },
+  });
+
+  const batchRun = useMutation({
+    mutationFn: (ctx: BatchActionCtx) =>
+      api.runImportArchive({
+        filePath: ctx.archivePath,
+        target: ctx.target,
+        entryIds: ctx.entryIds,
+        onDiverged: mode,
+        ...(ctx.cwdRemap ? { cwdRemap: ctx.cwdRemap } : {}),
+        ...migrationOptions(ctx.target),
+      }),
+    onMutate: () => {
+      undo.reset();
+    },
+    onSuccess: (result, ctx) => {
+      if (ctx.version !== selectionVersionRef.current) return;
+      if (result.succeeded > 0) {
+        batchPreview.mutate(ctx);
         void backupsQuery.refetch();
       }
     },
@@ -745,7 +1004,9 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
   resetForSelectionChangeRef.current = () => {
     selectionVersionRef.current += 1;
     preview.reset();
+    batchPreview.reset();
     run.reset();
+    batchRun.reset();
     mergeBack.reset();
     undo.reset();
     setCopiedPrompt(false);
@@ -754,29 +1015,42 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
 
   useEffect(() => {
     const prev = prevSelectionRef.current;
-    if (prev.sourceKey !== sourceKey || prev.target !== target) {
-      prevSelectionRef.current = { sourceKey, target };
+    if (prev.sourceKey !== effectiveSourceKey || prev.target !== target) {
+      prevSelectionRef.current = { sourceKey: effectiveSourceKey, target };
       resetForSelectionChangeRef.current();
     }
-  }, [sourceKey, target]);
+  }, [effectiveSourceKey, target]);
 
-  const matchesCurrentSelection = (ctx?: SelectionCtx): boolean =>
+  const matchesCurrentSelection = (ctx?: SelectionCtx | BatchActionCtx): boolean =>
     ctx !== undefined &&
-    ctx.sourceKey === sourceKey &&
+    ctx.sourceKey === effectiveSourceKey &&
     ctx.target === target &&
     ctx.version === selectionVersionRef.current;
 
-  const activePreview = matchesCurrentSelection(preview.variables) ? preview.data : undefined;
+  const activePreview = !isArchiveMode && matchesCurrentSelection(preview.variables) ? preview.data : undefined;
   previewActiveRef.current = Boolean(activePreview);
-  const activePreviewError = matchesCurrentSelection(preview.variables) ? preview.error : null;
-  const activeRun = matchesCurrentSelection(run.variables) ? run.data : undefined;
-  const activeRunError = matchesCurrentSelection(run.variables) ? run.error : null;
+  const activePreviewError = !isArchiveMode && matchesCurrentSelection(preview.variables) ? preview.error : null;
+  const activeRun = !isArchiveMode && matchesCurrentSelection(run.variables) ? run.data : undefined;
+  const activeRunError = !isArchiveMode && matchesCurrentSelection(run.variables) ? run.error : null;
+
+  const activeBatchPreview: BatchImportPreview | undefined =
+    isArchiveMode && matchesCurrentSelection(batchPreview.variables) ? batchPreview.data : undefined;
+  batchPreviewActiveRef.current = Boolean(activeBatchPreview);
+  const activeBatchPreviewError = isArchiveMode && matchesCurrentSelection(batchPreview.variables) ? batchPreview.error : null;
+  const activeBatchRun: BatchImportResult | undefined =
+    isArchiveMode && matchesCurrentSelection(batchRun.variables) ? batchRun.data : undefined;
+  const activeBatchRunError = isArchiveMode && matchesCurrentSelection(batchRun.variables) ? batchRun.error : null;
+
   const activeMergeBack = matchesCurrentSelection(mergeBack.variables) ? mergeBack.data : undefined;
   const activeMergeBackError = matchesCurrentSelection(mergeBack.variables) ? mergeBack.error : null;
 
   const formattedCaps = useMemo(
     () => (activePreview ? formatCapabilities(activePreview.caps, t) : []),
     [activePreview, t],
+  );
+  const formattedBatchCaps = useMemo(
+    () => (activeBatchPreview ? formatCapabilities(activeBatchPreview.caps, t) : []),
+    [activeBatchPreview, t],
   );
 
   const refused = activeRun?.refused;
@@ -787,12 +1061,25 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
     : '';
 
   const triggerPreview = (): void => {
-    if (!source || !target) return;
+    if (!target || !hasActiveSource || !effectiveSourceKey) return;
+    if (isArchiveMode && importedArchive) {
+      batchPreview.mutate({
+        archivePath: importedArchive.filePath,
+        entryIds: selectedArchiveIds,
+        target,
+        sourceKey: effectiveSourceKey,
+        version: selectionVersionRef.current,
+        cwdRemap: effectiveCwdRemap,
+      });
+      return;
+    }
     preview.mutate({
-      source,
+      source: sourceMode === 'local' ? (source ?? undefined) : undefined,
+      file: sourceMode === 'file' ? (importedFile ?? undefined) : undefined,
       target,
-      sourceKey: rowKey(source),
+      sourceKey: effectiveSourceKey,
       version: selectionVersionRef.current,
+      cwdRemap: sourceMode === 'file' ? effectiveCwdRemap : undefined,
     });
   };
 
@@ -823,14 +1110,318 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
           <Card className="p-4">
             <div className="space-y-3">
               <div>
-                <div className="mb-1.5 text-caption font-medium text-fg-2">{t('migrate.source')}</div>
-                <SourceSessionPicker
-                  sessions={sessions}
-                  value={sourceKey}
-                  onChange={setSourceKey}
-                  rowKey={rowKey}
-                  loading={sessionsQuery.isLoading}
-                />
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-caption font-medium text-fg-2">{t('migrate.source')}</div>
+                  <SegmentedControl
+                    value={sourceMode}
+                    onChange={setSourceMode}
+                    options={[
+                      { value: 'local', label: t('migrate.sourceMode.local') },
+                      { value: 'file', label: t('migrate.sourceMode.file') },
+                    ]}
+                  />
+                </div>
+                {sourceMode === 'local' ? (
+                  <SourceSessionPicker
+                    sessions={sessions}
+                    value={sourceKey}
+                    onChange={setSourceKey}
+                    rowKey={rowKey}
+                    loading={sessionsQuery.isLoading}
+                  />
+                ) : (
+                  <div className="space-y-2.5">
+                    {importedArchive ? (
+                      <div className="space-y-2.5 rounded-control border border-border bg-subtle/60 p-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Package className="h-4 w-4 shrink-0 text-fg-2" />
+                          <Badge variant="outline" className="shrink-0 whitespace-nowrap">
+                            {t('migrate.archive.badge')}
+                          </Badge>
+                          <span className="min-w-0 flex-1 truncate text-body font-medium text-fg-1">
+                            {t('migrate.archive.summary', {
+                              selected: selectedArchiveIds.length,
+                              total: importedArchive.manifest.sessions.length,
+                            })}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={filePicking}
+                            onClick={() => void pickAndInspectFile()}
+                          >
+                            {filePicking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderOpen className="h-3.5 w-3.5" />}
+                            {t(filePicking ? 'migrate.file.loading' : 'migrate.file.change')}
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-fg-3 hover:text-fg-1"
+                            aria-label={t('migrate.file.clear')}
+                            title={t('migrate.file.clear')}
+                            onClick={() => {
+                              setImportedArchive(null);
+                              setSelectedArchiveIds([]);
+                              setFileError(null);
+                            }}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+
+                        <div className="truncate font-mono text-3xs text-fg-3" title={importedArchive.filePath}>
+                          {importedArchive.filePath}
+                        </div>
+
+                        <div className="flex items-center gap-2 border-t border-border/60 pt-2 text-caption">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-2 text-caption"
+                            onClick={() => setSelectedArchiveIds(importedArchive.manifest.sessions.map((s) => s.id))}
+                          >
+                            {t('migrate.archive.selectAll')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-2 text-caption"
+                            onClick={() => setSelectedArchiveIds([])}
+                          >
+                            {t('migrate.archive.clearAll')}
+                          </Button>
+                          {selectedArchiveIds.length === 0 ? (
+                            <span className="text-caption text-warning">{t('migrate.archive.noSelected')}</span>
+                          ) : null}
+                        </div>
+
+                        <div className="max-h-48 divide-y divide-border/70 overflow-auto rounded-control border border-border bg-card">
+                          {importedArchive.manifest.sessions.map((entry) => {
+                            const checked = selectedArchiveIds.includes(entry.id);
+                            return (
+                              <label
+                                key={entry.id}
+                                className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-caption transition-colors hover:bg-subtle/60"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const isChecked = e.target.checked;
+                                    setSelectedArchiveIds((current) =>
+                                      isChecked ? [...current, entry.id] : current.filter((id) => id !== entry.id),
+                                    );
+                                  }}
+                                  className="h-3.5 w-3.5 shrink-0 accent-ring"
+                                />
+                                <AgentGlyph agent={entry.sourceAgent} size="sm" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-fg-1">
+                                    {entry.title ?? entry.sessionId}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-3xs text-fg-3">
+                                    <span>{t('migrate.file.meta', { events: entry.events, children: entry.children })}</span>
+                                    {entry.cwd ? <span className="truncate font-mono">{entry.cwd}</span> : null}
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : importedFile ? (
+                      <div className="rounded-control border border-border bg-subtle/60 p-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <AgentGlyph agent={importedFile.sourceAgent} size="sm" />
+                          <span className="text-caption font-medium text-fg-1">{agentLabel(importedFile.sourceAgent)}</span>
+                          <span className="min-w-0 flex-1 truncate text-body font-medium text-fg-1">
+                            {importedFile.title ?? importedFile.sessionId}
+                          </span>
+                          <Badge variant="outline" className="shrink-0 whitespace-nowrap font-mono text-3xs">
+                            {importedFile.irVersion}
+                          </Badge>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={filePicking}
+                            onClick={() => void pickAndInspectFile()}
+                          >
+                            {filePicking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderOpen className="h-3.5 w-3.5" />}
+                            {t(filePicking ? 'migrate.file.loading' : 'migrate.file.change')}
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-fg-3 hover:text-fg-1"
+                            aria-label={t('migrate.file.clear')}
+                            title={t('migrate.file.clear')}
+                            onClick={() => {
+                              setImportedFile(null);
+                              setFileError(null);
+                            }}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-2">
+                          <span>{t('migrate.file.meta', { events: importedFile.events, children: importedFile.children })}</span>
+                          {importedFile.cwd ? (
+                            <span className="truncate font-mono text-3xs text-fg-3" title={importedFile.cwd}>
+                              {importedFile.cwd}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-1 truncate font-mono text-3xs text-fg-3" title={importedFile.filePath}>
+                          {importedFile.filePath}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-control border border-dashed border-border bg-subtle/40 px-3.5 py-3">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Upload className="h-4 w-4 shrink-0 text-fg-3" />
+                          <div className="min-w-0">
+                            <div className="text-body font-medium text-fg-1">{t('migrate.file.emptyTitle')}</div>
+                            <div className="text-caption text-fg-3">{t('migrate.file.emptyHint')}</div>
+                          </div>
+                        </div>
+                        <Button size="sm" variant="outline" disabled={filePicking} onClick={() => void pickAndInspectFile()}>
+                          {filePicking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderOpen className="h-3.5 w-3.5" />}
+                          {t(filePicking ? 'migrate.file.loading' : 'migrate.file.pick')}
+                        </Button>
+                      </div>
+                    )}
+
+                    {(importedFile || importedArchive) ? (
+                      <div className="space-y-2.5 rounded-control border border-border bg-subtle/40 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-caption font-medium text-fg-1">{t('migrate.cwdRemap.title')}</div>
+                            <div className="text-3xs text-fg-3">{t('migrate.cwdRemap.subtitle')}</div>
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              setRemapRules((current) => [
+                                ...current,
+                                { id: nextRuleIdRef.current++, from: detectedFileCwds[0] ?? '', to: '' },
+                              ])
+                            }
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            {t('migrate.cwdRemap.addRule')}
+                          </Button>
+                        </div>
+
+                        {detectedFileCwds.length > 0 ? (
+                          <div className="space-y-1">
+                            <div className="text-3xs text-fg-3">{t('migrate.cwdRemap.detected')}</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {detectedFileCwds.map((cwd) => (
+                                <button
+                                  key={cwd}
+                                  type="button"
+                                  onClick={() => fillRemapFromDetected(cwd)}
+                                  className="max-w-full truncate rounded-control border border-border bg-card px-2 py-0.5 font-mono text-3xs text-fg-2 transition-colors hover:border-ring hover:text-fg-1"
+                                  title={cwd}
+                                >
+                                  {cwd}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {remapRules.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {remapRules.map((rule) => (
+                              <div key={rule.id} className="flex flex-wrap items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={rule.from}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setRemapRules((current) =>
+                                      current.map((r) => (r.id === rule.id ? { ...r, from: val } : r)),
+                                    );
+                                  }}
+                                  placeholder={t('migrate.cwdRemap.fromPlaceholder')}
+                                  className="h-7 min-w-[140px] flex-1 rounded-control border border-border bg-background px-2 font-mono text-3xs text-fg-1 placeholder:text-fg-3 focus:border-ring focus:outline-none"
+                                />
+                                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+                                <input
+                                  type="text"
+                                  value={rule.to}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setRemapRules((current) =>
+                                      current.map((r) => (r.id === rule.id ? { ...r, to: val } : r)),
+                                    );
+                                  }}
+                                  placeholder={t('migrate.cwdRemap.toPlaceholder')}
+                                  className="h-7 min-w-[140px] flex-1 rounded-control border border-border bg-background px-2 font-mono text-3xs text-fg-1 placeholder:text-fg-3 focus:border-ring focus:outline-none"
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-3xs"
+                                  onClick={() => void pickDirectoryIntoRule(rule.id)}
+                                  title={t('migrate.cwdRemap.pickDir')}
+                                >
+                                  <FolderOpen className="h-3 w-3" />
+                                </Button>
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7 text-fg-3 hover:text-destructive"
+                                  aria-label={t('migrate.cwdRemap.removeRule')}
+                                  title={t('migrate.cwdRemap.removeRule')}
+                                  onClick={() => setRemapRules((current) => current.filter((r) => r.id !== rule.id))}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        <div className="space-y-1.5 border-t border-border/60 pt-2">
+                          <div className="text-3xs font-medium text-fg-2">{t('migrate.cwdRemap.overrideLabel')}</div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={remapOverrideCwd}
+                              onChange={(e) => setRemapOverrideCwd(e.target.value)}
+                              placeholder={t('migrate.cwdRemap.overridePlaceholder')}
+                              className="h-7 min-w-[180px] flex-1 rounded-control border border-border bg-background px-2 font-mono text-3xs text-fg-1 placeholder:text-fg-3 focus:border-ring focus:outline-none"
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-3xs"
+                              onClick={() => void pickDirectoryIntoOverride()}
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              {t('migrate.cwdRemap.pickDir')}
+                            </Button>
+                          </div>
+                          {remapOverrideCwd.trim().length > 0 ? (
+                            <CheckboxRow checked={remapOverrideAll} onChange={setRemapOverrideAll}>
+                              {t('migrate.cwdRemap.overrideAll')}
+                            </CheckboxRow>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {fileError ? (
+                      <div className="flex items-center gap-2 rounded-control border border-destructive/30 bg-destructive/10 px-3 py-2 text-caption text-destructive">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{tError(fileError)}</span>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center gap-2 text-fg-3">
@@ -931,18 +1522,22 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
               <Button
                 className="ml-auto"
                 size="sm"
-                disabled={!source || !target || preview.isPending}
+                disabled={!hasActiveSource || !target || preview.isPending || batchPreview.isPending}
                 onClick={triggerPreview}
               >
-                {preview.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ListChecks className="h-3.5 w-3.5" />}
+                {preview.isPending || batchPreview.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ListChecks className="h-3.5 w-3.5" />
+                )}
                 {t('migrate.preview')}
               </Button>
             </div>
 
-            {activePreviewError ? (
+            {activePreviewError || activeBatchPreviewError ? (
               <div className="mt-3 flex items-center gap-2 rounded-control border border-destructive/30 bg-destructive/10 px-3 py-2 text-caption text-destructive">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>{tError(activePreviewError)}</span>
+                <span>{tError(activePreviewError ?? activeBatchPreviewError)}</span>
               </div>
             ) : null}
           </Card>
@@ -1026,7 +1621,7 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
                       </button>
                     ))}
                   </div>
-                  {source && target && writableAll.includes(source.agent) && source.agent !== 'antigravity' ? (
+                  {sourceMode === 'local' && source && target && writableAll.includes(source.agent) && source.agent !== 'antigravity' ? (
                     <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-warning/20 pt-3">
                       <Button
                         size="sm"
@@ -1100,14 +1695,16 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
 
               <div className="flex flex-wrap items-center gap-3">
                 <Button
-                  disabled={!source || !target || run.isPending || preview.isPending}
+                  disabled={!hasActiveSource || !target || !effectiveSourceKey || run.isPending || preview.isPending}
                   onClick={() => {
-                    if (!source || !target) return;
+                    if (!hasActiveSource || !target || !effectiveSourceKey) return;
                     run.mutate({
-                      source,
+                      source: sourceMode === 'local' ? (source ?? undefined) : undefined,
+                      file: sourceMode === 'file' ? (importedFile ?? undefined) : undefined,
                       target,
-                      sourceKey: rowKey(source),
+                      sourceKey: effectiveSourceKey,
                       version: selectionVersionRef.current,
+                      cwdRemap: sourceMode === 'file' ? effectiveCwdRemap : undefined,
                     });
                   }}
                 >
@@ -1253,6 +1850,197 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
                 </Card>
               ) : null}
             </div>
+          ) : activeBatchPreview && importedArchive && target && effectiveSourceKey ? (
+            <div className="space-y-4">
+              <Card className="p-4">
+                <div className="flex flex-wrap items-center gap-2 text-body">
+                  <Package className="h-4 w-4 shrink-0 text-fg-2" />
+                  <Badge variant="outline">{t('migrate.archive.badge')}</Badge>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+                  <AgentGlyph agent={activeBatchPreview.target} size="sm" />
+                  <span className="font-medium text-fg-1">{agentLabel(activeBatchPreview.target)}</span>
+                </div>
+
+                <div className="mt-2 text-caption text-fg-2">
+                  {t('migrate.batch.previewSummary', {
+                    write: activeBatchPreview.willWriteCount,
+                    upToDate: activeBatchPreview.upToDateCount,
+                    diverged: activeBatchPreview.divergedCount,
+                    error: activeBatchPreview.errorCount,
+                  })}
+                </div>
+
+                {formattedBatchCaps.length > 0 ? (
+                  <div className="mt-3 flex flex-wrap gap-1.5 border-t border-border pt-3">
+                    {formattedBatchCaps.map((cap) => (
+                      <Badge key={cap.key} variant={cap.variant} className="whitespace-nowrap">
+                        {cap.label}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="mt-3 max-h-60 divide-y divide-border overflow-auto rounded-control border border-border bg-subtle/40">
+                  {activeBatchPreview.items.map((item) => (
+                    <div key={item.entryId} className="flex items-start gap-2.5 px-3 py-2 text-caption">
+                      <AgentGlyph agent={item.sourceAgent} size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-fg-1">{item.title ?? item.sessionId}</div>
+                        {item.remappedCwd ? (
+                          <div className="truncate font-mono text-3xs text-fg-3">
+                            {item.originalCwd && item.originalCwd !== item.remappedCwd
+                              ? `${item.originalCwd} -> ${item.remappedCwd}`
+                              : item.remappedCwd}
+                          </div>
+                        ) : null}
+                        {item.error ? <div className="text-3xs text-destructive">{item.error}</div> : null}
+                      </div>
+                      <Badge
+                        variant={
+                          item.decision === 'error'
+                            ? 'destructive'
+                            : item.decision === 'diverged'
+                              ? 'warning'
+                              : item.decision === 'up-to-date'
+                                ? 'success'
+                                : 'default'
+                        }
+                        className="shrink-0 whitespace-nowrap"
+                      >
+                        {item.decision === 'error' ? 'error' : tDecision(item.decision)}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+
+              {activeBatchPreview.divergedCount > 0 ? (
+                <Card className="border-warning/30 bg-warning/10 p-4">
+                  <div className="flex items-center gap-1.5 text-caption font-medium text-warning">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    {t('migrate.diverged.count', { count: activeBatchPreview.divergedCount })}
+                  </div>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                    {([
+                      { value: 'fork' as DivergedMode, title: t('migrate.diverged.fork'), hint: t('migrate.diverged.forkHint') },
+                      { value: 'force' as DivergedMode, title: t('migrate.diverged.force'), hint: t('migrate.diverged.forceHint') },
+                      { value: 'auto' as DivergedMode, title: t('migrate.diverged.auto'), hint: t('migrate.batch.divergedSkipHint') },
+                    ]).map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setMode(option.value)}
+                        className={cn(
+                          'rounded-control border px-3 py-2 text-left transition-colors',
+                          mode === option.value ? 'border-ring bg-card shadow-sm' : 'border-border bg-card/60 hover:bg-card',
+                        )}
+                      >
+                        <div className="text-body font-medium text-fg-1">{option.title}</div>
+                        <div className="mt-0.5 text-caption text-fg-2">{option.hint}</div>
+                      </button>
+                    ))}
+                  </div>
+                </Card>
+              ) : null}
+
+              {activeBatchPreview.versionDrift &&
+              (activeBatchPreview.versionDrift.status === 'newer' || activeBatchPreview.versionDrift.status === 'older') ? (
+                <Card className="flex items-start gap-2 border-warning/30 bg-warning/10 p-3 text-caption text-warning">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span title={activeBatchPreview.versionDrift.warning}>
+                    {t(
+                      activeBatchPreview.versionDrift.status === 'newer'
+                        ? 'migrate.versionDrift.newer'
+                        : 'migrate.versionDrift.older',
+                      {
+                        target: agentLabel(activeBatchPreview.target),
+                        installed: activeBatchPreview.versionDrift.installedVersion ?? '—',
+                        verified: activeBatchPreview.versionDrift.verifiedLabel,
+                      },
+                    )}
+                  </span>
+                </Card>
+              ) : null}
+
+              <LossesCard losses={activeBatchPreview.losses} />
+
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  disabled={selectedArchiveIds.length === 0 || batchRun.isPending || batchPreview.isPending}
+                  onClick={() =>
+                    batchRun.mutate({
+                      archivePath: importedArchive.filePath,
+                      entryIds: selectedArchiveIds,
+                      target,
+                      sourceKey: effectiveSourceKey,
+                      version: selectionVersionRef.current,
+                      cwdRemap: effectiveCwdRemap,
+                    })
+                  }
+                >
+                  {batchRun.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  {t('migrate.batch.confirmWrite', {
+                    count: selectedArchiveIds.length,
+                    target: agentLabel(activeBatchPreview.target),
+                  })}
+                </Button>
+                <span className="text-caption text-fg-2">{t('migrate.writeHint')}</span>
+              </div>
+
+              {activeBatchRunError ? (
+                <Card className="border-destructive/30 bg-destructive/10 p-3 text-caption text-destructive">
+                  {tError(activeBatchRunError)}
+                </Card>
+              ) : null}
+
+              {activeBatchRun ? (
+                <Card className="border-success/30 p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
+                    <span className="text-body font-medium text-success">
+                      {t('migrate.batch.runDone', {
+                        succeeded: activeBatchRun.succeeded,
+                        skipped: activeBatchRun.skipped,
+                        failed: activeBatchRun.failed,
+                      })}
+                    </span>
+                  </div>
+                  <div className="mt-3 max-h-60 divide-y divide-border overflow-auto rounded-control border border-border bg-subtle/40">
+                    {activeBatchRun.items.map((item) => (
+                      <div key={item.entryId} className="flex items-start gap-2.5 px-3 py-2 text-caption">
+                        <AgentGlyph agent={item.sourceAgent} size="sm" />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-fg-1">{item.title ?? item.sessionId}</div>
+                          {item.targetId ? (
+                            <div className="truncate font-mono text-3xs text-fg-3">{item.targetId}</div>
+                          ) : null}
+                          {item.error ? <div className="text-3xs text-destructive">{item.error}</div> : null}
+                        </div>
+                        <Badge
+                          variant={
+                            item.status === 'failed'
+                              ? 'destructive'
+                              : item.status === 'written'
+                                ? 'success'
+                                : 'outline'
+                          }
+                          className="shrink-0 whitespace-nowrap"
+                        >
+                          {t(`migrate.batch.status.${item.status}` as MessageKey)}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                  <UndoActionRow
+                    backupId={activeBatchRun.backupId}
+                    undoData={undo.data}
+                    undoPending={undo.isPending}
+                    undoError={undo.error}
+                    onUndo={(id) => undo.mutate(id)}
+                  />
+                </Card>
+              ) : null}
+            </div>
           ) : sessionsQuery.isLoading ? (
             <div className="flex items-center justify-center gap-2 py-4 text-body text-fg-2">
               <Spinner /> {t('migrate.loadingSessions')}
@@ -1261,7 +2049,7 @@ export function MigratePage(props: { initial: SessionRow | null; enabledAgents: 
 
           <OfficialGuidesCard
             rows={officialQuery.data ?? []}
-            source={source}
+            source={sourceMode === 'local' ? source : null}
             open={guidesOpen}
             onToggle={() => setGuidesOpen((open) => !open)}
             results={officialResults}

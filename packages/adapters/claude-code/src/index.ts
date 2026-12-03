@@ -28,9 +28,12 @@ export type { ClaudeRow, ClaudeUserRow, ClaudeAssistantRow, RowContext } from '.
 export { claudeCodeAdapter } from './adapter.ts';
 export {
   CLAUDE_DESKTOP_AGENT_ID,
+  CLAUDE_DESKTOP_CAPS,
   CLAUDE_DESKTOP_DIR_ENV,
+  appendClaudeDesktopDelta,
   claudeDesktopAdapter,
   claudeDesktopDirs,
+  countClaudeDesktopTarget,
   defaultClaudeDesktopDirs,
   detectClaudeDesktopDir,
   isClaudeDesktopEntrypoint,
@@ -38,9 +41,16 @@ export {
   readClaudeDesktopSession,
   scanClaudeDesktopCodeMetadata,
   scanClaudeDesktopCoworkSessions,
+  verifyClaudeDesktopSession,
+  writeClaudeDesktopSession,
 } from './desktop.ts';
 export type {
+  AppendClaudeDesktopDeltaResult,
   ClaudeDesktopSessionMeta,
   ListClaudeDesktopOptions,
   ReadClaudeDesktopOptions,
+  VerifyClaudeDesktopOptions,
+  VerifyClaudeDesktopReport,
+  WriteClaudeDesktopOptions,
+  WriteClaudeDesktopResult,
 } from './desktop.ts';

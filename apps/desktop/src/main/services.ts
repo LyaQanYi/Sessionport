@@ -2,25 +2,34 @@
  * 桌面端服务层：全部业务逻辑都在主进程，renderer 只拿到可序列化的视图数据。
  * 这里不 import electron，便于在 Node 里单测 / 复用。
  */
-import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import {
+  applyCwdRemapToBundle,
   applyUndo,
   beginBackup,
+  beginBatchBackup,
   buildDeltaAndMergedBundles,
+  buildSessionArchive,
+  bundleEventCount,
   collectOutcomePaths,
   describeDecision,
   describeMergeBackDecision,
   eventFingerprint,
   findRef,
+  inspectSessionArchiveBuffer,
+  isZipBuffer,
   latestUndoableRecord,
   listHistory,
   loadHistoryRecord,
   loadRegistry,
   OFFICIAL_IMPORTS,
   officialSupport,
+  parseSessionArchive,
   planMergeBack,
   planSync,
   probeHarnessVersion,
@@ -29,6 +38,7 @@ import {
   sessionportHome,
   sourceKeyOf,
   upsertRef,
+  validateIrBundle,
   verifyOfficialImport,
 } from '@sessionport/core';
 import { READABLE_AGENTS, WRITABLE_AGENTS, getAdapter } from './adapters.ts';
@@ -38,7 +48,12 @@ import type {
   AdapterWriteOutcome,
   AgentAdapter,
   AgentId,
+  ArchiveManifest,
+  ArchiveSessionEntry,
+  ArchiveWarning,
+  BatchBackupHandle,
   CursorUndoInfo,
+  CwdRemapConfig,
   DoctorReport,
   DriftStatus,
   ExternalRef,
@@ -149,12 +164,118 @@ export interface MigrationPreview {
   versionDrift?: VersionDriftInfo;
 }
 
+export interface ExportFileResult {
+  filePath: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  events: number;
+  children: number;
+}
+
+export interface ImportedFileInfo {
+  filePath: string;
+  irVersion: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  updatedAt?: string;
+  events: number;
+  totalEvents: number;
+  children: number;
+}
+
+export interface BatchExportItem {
+  agent: AgentId;
+  nativePath?: string;
+  sessionId?: string;
+  title?: string;
+}
+
+export interface BatchExportResult {
+  filePath: string;
+  exportedCount: number;
+  failedCount: number;
+  warnings: ArchiveWarning[];
+  sessions: ArchiveSessionEntry[];
+}
+
+export interface ImportedArchiveInfo {
+  filePath: string;
+  manifest: ArchiveManifest;
+  uniqueCwds: string[];
+}
+
+export interface BatchImportOptions extends MigrationOptions {
+  entryIds?: string[];
+}
+
+export interface BatchImportPreviewItem {
+  entryId: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  originalCwd?: string;
+  remappedCwd?: string;
+  events: number;
+  children: number;
+  decision: 'fresh' | 'up-to-date' | 'refresh' | 'diverged' | 'error';
+  targetExtra?: number;
+  targetId?: string;
+  targetPath?: string;
+  error?: string;
+}
+
+export interface BatchImportPreview {
+  filePath: string;
+  target: AgentId;
+  total: number;
+  willWriteCount: number;
+  upToDateCount: number;
+  divergedCount: number;
+  errorCount: number;
+  losses: LossEntry[];
+  caps: Record<string, unknown>;
+  versionDrift: VersionDriftInfo;
+  items: BatchImportPreviewItem[];
+}
+
+export interface BatchImportItemResult {
+  entryId: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  originalCwd?: string;
+  remappedCwd?: string;
+  status: 'written' | 'skipped-up-to-date' | 'skipped-diverged' | 'failed';
+  decision?: 'fresh' | 'up-to-date' | 'refresh' | 'diverged';
+  targetId?: string;
+  paths: string[];
+  error?: string;
+}
+
+export interface BatchImportResult {
+  filePath: string;
+  target: AgentId;
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  backupId?: string;
+  losses: LossEntry[];
+  items: BatchImportItemResult[];
+}
+
 export interface MigrationOptions {
   register?: boolean;
   includeChildren?: boolean;
   /** 目标端数据目录（claude 配置目录 / dsh home / codex home / opencode 不用 / command-code home） */
   home?: string;
+  cwd?: string;
+  cwdRemap?: CwdRemapConfig;
   model?: string;
+  title?: string;
   /** 指定后写入这个 target id（默认沿用登记里的 id） */
   targetId?: string;
   /** registry 目录，默认 $SESSIONPORT_HOME 或 ~/.sessionport（测试用） */
@@ -451,7 +572,8 @@ function buildAdapterWriteOpts(
     id: options.id,
     home: options.home,
     model: options.model,
-    cwd: bundle.root.meta.cwd,
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    cwd: options.cwd ?? bundle.root.meta.cwd,
     includeChildren: options.includeChildren === true,
     register,
     registerWorkspace: register,
@@ -493,10 +615,36 @@ interface PreparedMigration {
 function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string | undefined {
   if (!filePath) return undefined;
   const abs = resolve(filePath);
-  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder') {
+  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'workbuddy') {
     return dirname(dirname(dirname(abs)));
   }
+  if (agent === 'claude-desktop') {
+    const baseProjectsRoot = dirname(dirname(dirname(abs)));
+    if (basename(dirname(dirname(abs))) === 'projects' && existsSync(join(baseProjectsRoot, 'claude-code-sessions'))) {
+      return baseProjectsRoot;
+    }
+    let cursor = dirname(abs);
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      if (basename(cursor) === 'claude-code-sessions') return parent;
+      cursor = parent;
+    }
+    return undefined;
+  }
+  if (agent === 'kimi-code') {
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return undefined;
+      if (basename(cursor) === 'sessions') return parent;
+      cursor = parent;
+    }
+  }
   if (agent === 'dsh') {
+    return dirname(dirname(dirname(abs)));
+  }
+  if (agent === 'step-code') {
     return dirname(dirname(dirname(abs)));
   }
   if (agent === 'codex') {
@@ -537,14 +685,18 @@ function backupCaveatsFor(target: AgentId, register?: boolean): string[] {
     caveats.push('若通过 ConversationService API 创建了新 Antigravity 对话，undo 仅删除本地交接文件并还原 registry，不删除 Antigravity 侧已建对话');
   }
   if (register === true) {
-    caveats.push('已写入目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json），undo 不自动删除索引条目');
+    caveats.push('已写入目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json），undo 不自动删除索引条目');
   }
   return caveats;
 }
 
-async function prepareMigration(agent: AgentId, ref: SessionRefInput, target: AgentId, options: MigrationOptions): Promise<PreparedMigration> {
+async function prepareMigrationFromBundle(
+  bundle: IrBundle,
+  sourcePath: string | undefined,
+  target: AgentId,
+  options: MigrationOptions,
+): Promise<PreparedMigration> {
   const writer = await requireWriter(target);
-  const bundle = await loadSource(agent, ref);
   const sourceKey = sourceKeyOf(bundle.root.source, bundle.root.id);
   const registry = loadRegistry(options.stateHome);
   const extRef = findRef(registry, sourceKey, target);
@@ -590,11 +742,16 @@ async function prepareMigration(agent: AgentId, ref: SessionRefInput, target: Ag
     registry,
     extRef,
     previewOutcome: preview,
-    sourcePath: bundle.root.source.nativePath ?? ref.nativePath,
+    sourcePath,
     stateHome: options.stateHome,
     targetId: id,
     targetPath,
   };
+}
+
+async function prepareMigration(agent: AgentId, ref: SessionRefInput, target: AgentId, options: MigrationOptions): Promise<PreparedMigration> {
+  const bundle = await loadSource(agent, ref);
+  return prepareMigrationFromBundle(bundle, bundle.root.source.nativePath ?? ref.nativePath, target, options);
 }
 
 let cachedDoctorReport: DoctorReport | undefined;
@@ -636,8 +793,7 @@ function targetVersionDrift(target: AgentId): VersionDriftInfo {
   };
 }
 
-export async function previewMigration(agent: AgentId, ref: SessionRefInput, target: AgentId, options: MigrationOptions = {}): Promise<MigrationPreview> {
-  const prepared = await prepareMigration(agent, ref, target, options);
+function buildPreviewResult(prepared: PreparedMigration, agent: AgentId, target: AgentId): MigrationPreview {
   return {
     source: {
       agent,
@@ -654,13 +810,109 @@ export async function previewMigration(agent: AgentId, ref: SessionRefInput, tar
   };
 }
 
-export async function runMigration(
+export async function previewMigration(agent: AgentId, ref: SessionRefInput, target: AgentId, options: MigrationOptions = {}): Promise<MigrationPreview> {
+  const prepared = await prepareMigration(agent, ref, target, options);
+  return buildPreviewResult(prepared, agent, target);
+}
+
+async function readAndValidateIrBundle(filePath: string): Promise<IrBundle> {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new AppError('importFile.invalid', '找不到 IR 文件: ' + abs, { reason: 'file not found' });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(abs, 'utf8'));
+  } catch (err) {
+    throw new AppError('importFile.invalid', '无法解析 JSON 文件: ' + (err as Error).message, {
+      reason: (err as Error).message,
+    });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof (parsed as IrBundle).irVersion !== 'string') {
+    throw new AppError('importFile.invalid', '不是合法的 Sessionport IR 文件（缺少 irVersion）', {
+      reason: 'missing irVersion',
+    });
+  }
+  const bundle = parsed as IrBundle;
+  const errors = validateIrBundle(bundle);
+  if (errors.length > 0) {
+    throw new AppError('importFile.invalid', '不是合法的 Sessionport IR 文件: ' + errors.slice(0, 3).join('; '), {
+      reason: errors.slice(0, 3).join('; '),
+    });
+  }
+  return bundle;
+}
+
+export async function exportSessionToFile(
   agent: AgentId,
   ref: SessionRefInput,
+  outPath: string,
+): Promise<ExportFileResult> {
+  const bundle = await loadSource(agent, ref);
+  const errors = validateIrBundle(bundle);
+  if (errors.length > 0) {
+    throw new AppError('export.invalidIr', 'IR 校验失败: ' + errors.slice(0, 3).join('; '), {
+      reason: errors.slice(0, 3).join('; '),
+    });
+  }
+  const abs = resolve(outPath);
+  await mkdir(dirname(abs), { recursive: true });
+  const tmpPath = abs + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
+  await writeFile(tmpPath, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+  await rename(tmpPath, abs);
+  return {
+    filePath: abs,
+    sourceAgent: bundle.root.source.agent,
+    sessionId: bundle.root.source.nativeSessionId ?? bundle.root.id,
+    ...(bundle.root.meta.title !== undefined ? { title: bundle.root.meta.title } : {}),
+    events: bundle.root.events.length,
+    children: bundle.children.length,
+  };
+}
+
+export async function inspectIrFile(filePath: string): Promise<ImportedFileInfo> {
+  const abs = resolve(filePath);
+  const bundle = await readAndValidateIrBundle(abs);
+  return {
+    filePath: abs,
+    irVersion: bundle.irVersion,
+    sourceAgent: bundle.root.source.agent,
+    sessionId: bundle.root.source.nativeSessionId ?? bundle.root.id,
+    ...(bundle.root.meta.title !== undefined ? { title: bundle.root.meta.title } : {}),
+    ...(bundle.root.meta.cwd !== undefined ? { cwd: bundle.root.meta.cwd } : {}),
+    ...(bundle.root.meta.updatedAt !== undefined ? { updatedAt: bundle.root.meta.updatedAt } : {}),
+    events: bundle.root.events.length,
+    totalEvents: bundleEventCount(bundle),
+    children: bundle.children.length,
+  };
+}
+
+export async function previewImportFile(
+  filePath: string,
+  target: AgentId,
+  options: MigrationOptions = {},
+): Promise<MigrationPreview> {
+  const abs = resolve(filePath);
+  const rawBundle = await readAndValidateIrBundle(abs);
+  const applied = options.cwdRemap ? applyCwdRemapToBundle(rawBundle, options.cwdRemap) : undefined;
+  const bundle = applied ? applied.bundle : rawBundle;
+  const effectiveOpts: MigrationOptions = applied
+    ? { ...options, ...(applied.remappedCwd !== undefined ? { cwd: applied.remappedCwd } : {}) }
+    : options;
+  const prepared = await prepareMigrationFromBundle(
+    bundle,
+    bundle.root.source.nativePath ?? abs,
+    target,
+    effectiveOpts,
+  );
+  return buildPreviewResult(prepared, bundle.root.source.agent, target);
+}
+
+async function executeMigration(
+  prepared: PreparedMigration,
   target: AgentId,
   options: MigrationOptions = {},
 ): Promise<MigrationResult> {
-  const prepared = await prepareMigration(agent, ref, target, options);
   const mode = options.onDiverged ?? 'auto';
 
   if (prepared.sync.decision === 'diverged' && mode === 'auto') {
@@ -701,8 +953,8 @@ export async function runMigration(
     ? lockedPreview.targetId
     : (options.targetId ?? prepared.extRef?.targetId ?? lockedPreview.targetId);
   const lockedTargetPath = fork
-    ? (target === 'codex' ? lockedPreview.paths[0] : undefined)
-    : (prepared.extRef?.targetPath ?? (target === 'codex' ? lockedPreview.paths[0] : undefined));
+    ? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined)
+    : (prepared.extRef?.targetPath ?? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined));
 
   const plannedPaths =
     target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
@@ -793,6 +1045,477 @@ export async function runMigration(
   } catch (error) {
     handle.abort();
     throw error;
+  }
+}
+
+export async function runMigration(
+  agent: AgentId,
+  ref: SessionRefInput,
+  target: AgentId,
+  options: MigrationOptions = {},
+): Promise<MigrationResult> {
+  const prepared = await prepareMigration(agent, ref, target, options);
+  return executeMigration(prepared, target, options);
+}
+
+export async function runImportFile(
+  filePath: string,
+  target: AgentId,
+  options: MigrationOptions = {},
+): Promise<MigrationResult> {
+  const abs = resolve(filePath);
+  const rawBundle = await readAndValidateIrBundle(abs);
+  const applied = options.cwdRemap ? applyCwdRemapToBundle(rawBundle, options.cwdRemap) : undefined;
+  const bundle = applied ? applied.bundle : rawBundle;
+  const effectiveOpts: MigrationOptions = applied
+    ? { ...options, ...(applied.remappedCwd !== undefined ? { cwd: applied.remappedCwd } : {}) }
+    : options;
+  const prepared = await prepareMigrationFromBundle(
+    bundle,
+    bundle.root.source.nativePath ?? abs,
+    target,
+    effectiveOpts,
+  );
+  return executeMigration(prepared, target, effectiveOpts);
+}
+
+function mergeLossEntries(lists: readonly (readonly LossEntry[])[]): LossEntry[] {
+  const byKey = new Map<string, LossEntry>();
+  for (const list of lists) {
+    for (const item of list) {
+      const key = item.code + '\0' + item.severity + '\0' + item.message;
+      const prev = byKey.get(key);
+      if (prev) {
+        prev.count += item.count;
+      } else {
+        byKey.set(key, { ...item });
+      }
+    }
+  }
+  return [...byKey.values()];
+}
+
+async function writeArchiveBufferAtomic(absPath: string, buffer: Buffer): Promise<void> {
+  await mkdir(dirname(absPath), { recursive: true });
+  const tmpPath = absPath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
+  await writeFile(tmpPath, buffer);
+  await rename(tmpPath, absPath);
+}
+
+async function readAndParseArchive(filePath: string): Promise<{ abs: string; manifest: ArchiveManifest; bundles: ReturnType<typeof parseSessionArchive>['bundles'] }> {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new AppError('archive.invalid', '找不到归档文件: ' + abs, { reason: 'file not found' });
+  }
+  let buf: Buffer;
+  try {
+    buf = await readFile(abs);
+  } catch (err) {
+    throw new AppError('archive.invalid', '无法读取归档文件: ' + (err as Error).message, { reason: (err as Error).message });
+  }
+  if (!isZipBuffer(buf)) {
+    throw new AppError('archive.invalid', '不是合法的 .zip 归档文件', { reason: 'not a zip file' });
+  }
+  try {
+    const parsed = parseSessionArchive(buf);
+    return { abs, ...parsed };
+  } catch (err) {
+    throw new AppError('archive.invalid', (err as Error).message, { reason: (err as Error).message });
+  }
+}
+
+export async function exportSessionsToArchive(
+  items: readonly BatchExportItem[],
+  outPath: string,
+): Promise<BatchExportResult> {
+  if (items.length === 0) {
+    throw new AppError('archive.empty', '没有选择要导出的会话');
+  }
+  const bundles: IrBundle[] = [];
+  const warnings: ArchiveWarning[] = [];
+
+  for (const item of items) {
+    try {
+      const bundle = await loadSource(item.agent, { nativePath: item.nativePath, sessionId: item.sessionId });
+      const errors = validateIrBundle(bundle);
+      if (errors.length > 0) {
+        throw new Error(errors.slice(0, 3).join('; '));
+      }
+      bundles.push(bundle);
+    } catch (err) {
+      warnings.push({
+        agent: item.agent,
+        ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}),
+        ...(item.title !== undefined ? { title: item.title } : {}),
+        ...(item.nativePath !== undefined ? { nativePath: item.nativePath } : {}),
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (bundles.length === 0) {
+    throw new AppError(
+      'archive.empty',
+      '所选会话均无法导出' + (warnings.length > 0 ? ': ' + warnings[0]!.reason : ''),
+    );
+  }
+
+  const { buffer, manifest } = buildSessionArchive(bundles, { warnings });
+  const abs = resolve(outPath);
+  await writeArchiveBufferAtomic(abs, buffer);
+
+  return {
+    filePath: abs,
+    exportedCount: manifest.exportedCount,
+    failedCount: warnings.length,
+    warnings,
+    sessions: manifest.sessions,
+  };
+}
+
+export async function inspectImportArchive(filePath: string): Promise<ImportedArchiveInfo> {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new AppError('archive.invalid', '找不到归档文件: ' + abs, { reason: 'file not found' });
+  }
+  const buf = await readFile(abs);
+  if (!isZipBuffer(buf)) {
+    throw new AppError('archive.invalid', '不是合法的 .zip 归档文件', { reason: 'not a zip file' });
+  }
+  let manifest: ArchiveManifest;
+  try {
+    manifest = inspectSessionArchiveBuffer(buf);
+  } catch (err) {
+    throw new AppError('archive.invalid', (err as Error).message, { reason: (err as Error).message });
+  }
+  if (manifest.sessions.length === 0) {
+    throw new AppError('archive.empty', '归档内不包含任何会话');
+  }
+  const cwdSet = new Set<string>();
+  for (const session of manifest.sessions) {
+    if (session.cwd && session.cwd.trim().length > 0) cwdSet.add(session.cwd.trim());
+  }
+  return {
+    filePath: abs,
+    manifest,
+    uniqueCwds: [...cwdSet],
+  };
+}
+
+function selectArchiveEntries(
+  bundles: ReturnType<typeof parseSessionArchive>['bundles'],
+  entryIds?: readonly string[],
+) {
+  if (!entryIds || entryIds.length === 0) return bundles;
+  const allow = new Set(entryIds);
+  return bundles.filter((item) => allow.has(item.entry.id));
+}
+
+export async function previewImportArchive(
+  filePath: string,
+  target: AgentId,
+  options: BatchImportOptions = {},
+): Promise<BatchImportPreview> {
+  const parsed = await readAndParseArchive(filePath);
+  const selected = selectArchiveEntries(parsed.bundles, options.entryIds);
+  if (selected.length === 0) {
+    throw new AppError('archive.empty', '未选择任何归档会话');
+  }
+
+  let willWriteCount = 0;
+  let upToDateCount = 0;
+  let divergedCount = 0;
+  let errorCount = 0;
+  let sharedCaps: Record<string, unknown> = {};
+  const lossLists: LossEntry[][] = [];
+  const previewItems: BatchImportPreviewItem[] = [];
+
+  for (const { entry, bundle: rawBundle } of selected) {
+    const applied = options.cwdRemap ? applyCwdRemapToBundle(rawBundle, options.cwdRemap) : undefined;
+    const bundle = applied ? applied.bundle : rawBundle;
+    const remappedCwd = applied ? applied.remappedCwd : (options.cwd ?? rawBundle.root.meta.cwd);
+    const effectiveOpts: MigrationOptions = {
+      ...options,
+      ...(remappedCwd !== undefined ? { cwd: remappedCwd } : {}),
+    };
+
+    try {
+      const prepared = await prepareMigrationFromBundle(
+        bundle,
+        bundle.root.source.nativePath ?? parsed.abs,
+        target,
+        effectiveOpts,
+      );
+      if (Object.keys(sharedCaps).length === 0) sharedCaps = prepared.caps;
+      lossLists.push(prepared.losses);
+      if (prepared.sync.decision === 'fresh' || prepared.sync.decision === 'refresh') willWriteCount += 1;
+      else if (prepared.sync.decision === 'up-to-date') upToDateCount += 1;
+      else if (prepared.sync.decision === 'diverged') divergedCount += 1;
+
+      previewItems.push({
+        entryId: entry.id,
+        sourceAgent: entry.sourceAgent,
+        sessionId: entry.sessionId,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+        ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+        events: entry.events,
+        children: entry.children,
+        decision: prepared.sync.decision,
+        ...(prepared.sync.targetExtra !== undefined ? { targetExtra: prepared.sync.targetExtra } : {}),
+        ...(prepared.sync.targetId !== undefined ? { targetId: prepared.sync.targetId } : {}),
+        ...(prepared.sync.targetPath !== undefined ? { targetPath: prepared.sync.targetPath } : {}),
+      });
+    } catch (err) {
+      errorCount += 1;
+      previewItems.push({
+        entryId: entry.id,
+        sourceAgent: entry.sourceAgent,
+        sessionId: entry.sessionId,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+        ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+        events: entry.events,
+        children: entry.children,
+        decision: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    filePath: parsed.abs,
+    target,
+    total: selected.length,
+    willWriteCount,
+    upToDateCount,
+    divergedCount,
+    errorCount,
+    losses: mergeLossEntries(lossLists),
+    caps: sharedCaps,
+    versionDrift: targetVersionDrift(target),
+    items: previewItems,
+  };
+}
+
+export async function runImportArchive(
+  filePath: string,
+  target: AgentId,
+  options: BatchImportOptions = {},
+): Promise<BatchImportResult> {
+  const writer = await requireWriter(target);
+  const parsed = await readAndParseArchive(filePath);
+  const selected = selectArchiveEntries(parsed.bundles, options.entryIds);
+  if (selected.length === 0) {
+    throw new AppError('archive.empty', '未选择任何归档会话');
+  }
+
+  const mode = options.onDiverged ?? 'auto';
+  const batchHandle: BatchBackupHandle = beginBatchBackup({
+    stateHome: options.stateHome,
+    target,
+    targetHome: options.home,
+    includeRegistry: true,
+    caveats: backupCaveatsFor(target, options.register),
+    archivePath: parsed.abs,
+  });
+
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+  const lossLists: LossEntry[][] = [];
+  const results: BatchImportItemResult[] = [];
+
+  try {
+    for (const { entry, bundle: rawBundle } of selected) {
+      const applied = options.cwdRemap ? applyCwdRemapToBundle(rawBundle, options.cwdRemap) : undefined;
+      const bundle = applied ? applied.bundle : rawBundle;
+      const remappedCwd = applied ? applied.remappedCwd : (options.cwd ?? rawBundle.root.meta.cwd);
+      const effectiveOpts: MigrationOptions = {
+        ...options,
+        ...(remappedCwd !== undefined ? { cwd: remappedCwd } : {}),
+      };
+
+      try {
+        const prepared = await prepareMigrationFromBundle(
+          bundle,
+          bundle.root.source.nativePath ?? parsed.abs,
+          target,
+          effectiveOpts,
+        );
+        lossLists.push(prepared.losses);
+
+        if (prepared.sync.decision === 'up-to-date') {
+          skipped += 1;
+          results.push({
+            entryId: entry.id,
+            sourceAgent: entry.sourceAgent,
+            sessionId: entry.sessionId,
+            ...(entry.title !== undefined ? { title: entry.title } : {}),
+            ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+            ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+            status: 'skipped-up-to-date',
+            decision: 'up-to-date',
+            ...(prepared.sync.targetId !== undefined ? { targetId: prepared.sync.targetId } : {}),
+            paths: prepared.sync.targetPath ? [prepared.sync.targetPath] : [],
+          });
+          continue;
+        }
+
+        if (prepared.sync.decision === 'diverged' && mode === 'auto') {
+          skipped += 1;
+          results.push({
+            entryId: entry.id,
+            sourceAgent: entry.sourceAgent,
+            sessionId: entry.sessionId,
+            ...(entry.title !== undefined ? { title: entry.title } : {}),
+            ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+            ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+            status: 'skipped-diverged',
+            decision: 'diverged',
+            ...(prepared.sync.targetId !== undefined ? { targetId: prepared.sync.targetId } : {}),
+            paths: prepared.sync.targetPath ? [prepared.sync.targetPath] : [],
+          });
+          continue;
+        }
+
+        const fork = prepared.sync.decision === 'diverged' && mode === 'fork';
+        const lockedPreview = fork
+          ? await writer.write(
+              prepared.bundle,
+              buildAdapterWriteOpts(target, prepared.bundle, { ...effectiveOpts, dryRun: true, id: undefined, targetPath: undefined }),
+            )
+          : prepared.previewOutcome;
+        const lockedId = fork
+          ? lockedPreview.targetId
+          : (effectiveOpts.targetId ?? prepared.extRef?.targetId ?? lockedPreview.targetId);
+        const lockedTargetPath = fork
+          ? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined)
+          : (prepared.extRef?.targetPath ?? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined));
+
+        const plannedPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
+        batchHandle.snapshotPaths(plannedPaths);
+
+        const writeOpts = buildAdapterWriteOpts(target, prepared.bundle, {
+          ...effectiveOpts,
+          dryRun: false,
+          id: lockedId,
+          targetPath: lockedTargetPath,
+          allowOverwrite: prepared.extRef !== undefined && !fork,
+        });
+        if (target === 'cursor') writeOpts.backupDir = batchHandle.cursorBackupDir;
+
+        const outcome = await writer.write(prepared.bundle, writeOpts);
+        const writtenPath = outcome.paths[0] ?? prepared.targetPath ?? '';
+
+        let targetIrEvents: number | undefined;
+        let targetIrHead: string | null | undefined;
+        let targetIrHeadHash: string | null | undefined;
+        if (target !== 'antigravity' || outcome.report.delivery === 'api') {
+          try {
+            const readBack = await readTargetSessionBundle(target, outcome.targetId, writtenPath, effectiveOpts.home);
+            targetIrEvents = readBack.root.events.length;
+            targetIrHead = readBack.root.head;
+            targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+          } catch {
+            // ignore
+          }
+        }
+
+        const nextRef: ExternalRef = {
+          sourceKey: prepared.sync.sourceKey,
+          target,
+          targetId: outcome.targetId,
+          targetPath: writtenPath,
+          unit: outcome.unit,
+          targetUnits: outcome.units,
+          sourceEvents: prepared.bundle.root.events.length,
+          sourceHead: prepared.bundle.root.head,
+          updatedAt: new Date().toISOString(),
+          sourceAgent: prepared.bundle.root.source.agent,
+          ...(prepared.sourcePath !== undefined ? { sourcePath: prepared.sourcePath } : {}),
+          ...(effectiveOpts.home !== undefined ? { targetHome: effectiveOpts.home } : {}),
+          ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
+          ...(targetIrHead !== undefined ? { targetIrHead } : {}),
+          ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+        };
+        upsertRef(prepared.registry, nextRef);
+        saveRegistry(prepared.registry, prepared.stateHome);
+
+        const cursorInfo: CursorUndoInfo | undefined =
+          target === 'cursor'
+            ? {
+                dbPath: writtenPath,
+                composerId: outcome.targetId,
+                ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
+              }
+            : undefined;
+        const actualPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(outcome);
+        batchHandle.recordItem({
+          sourceKey: prepared.sync.sourceKey,
+          sourceAgent: entry.sourceAgent,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          targetId: outcome.targetId,
+          actualPaths,
+          ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+        });
+
+        succeeded += 1;
+        results.push({
+          entryId: entry.id,
+          sourceAgent: entry.sourceAgent,
+          sessionId: entry.sessionId,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+          ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+          status: 'written',
+          decision: prepared.sync.decision,
+          targetId: outcome.targetId,
+          paths: outcome.paths,
+        });
+      } catch (err) {
+        failed += 1;
+        results.push({
+          entryId: entry.id,
+          sourceAgent: entry.sourceAgent,
+          sessionId: entry.sessionId,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+          ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+          status: 'failed',
+          paths: [],
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    let backupId: string | undefined;
+    if (succeeded > 0) {
+      const record = batchHandle.finalize({
+        total: selected.length,
+        succeeded,
+        skipped,
+        failed,
+      });
+      backupId = record.id;
+    } else {
+      batchHandle.abort();
+    }
+
+    return {
+      filePath: parsed.abs,
+      target,
+      total: selected.length,
+      succeeded,
+      skipped,
+      failed,
+      ...(backupId !== undefined ? { backupId } : {}),
+      losses: mergeLossEntries(lossLists),
+      items: results,
+    };
+  } catch (err) {
+    batchHandle.abort();
+    throw err;
   }
 }
 
@@ -1007,7 +1730,18 @@ export async function runMergeBack(
   let plannedPaths: string[] = [];
   if (prep.sourceAgent !== 'cursor' && prep.sourceAgent !== 'opencode') {
     if (strategy === 'appendDelta' && prep.sourcePath) {
-      plannedPaths = [prep.sourcePath];
+      const previewAppend = await prep.sourceAdapter.appendDelta!(prep.sourcePath, built.deltaBundle, {
+        id: prep.sourceId,
+        home: prep.sourceHome,
+        cwd: prep.sourceBundle.root.meta.cwd,
+        model: prep.sourceBundle.root.meta.model,
+        normalizeTools: false,
+        dryRun: true,
+      });
+      plannedPaths = collectOutcomePaths(previewAppend);
+      if (existsSync(prep.sourcePath) && statSync(prep.sourcePath).isFile() && !plannedPaths.includes(resolve(prep.sourcePath))) {
+        plannedPaths.unshift(resolve(prep.sourcePath));
+      }
     } else {
       const previewWrite = await prep.sourceAdapter.write!(built.mergedBundle, {
         id: prep.sourceId,
@@ -1195,6 +1929,15 @@ function opencodeDataPath(): string {
   return join(home, '.local', 'share', 'opencode');
 }
 
+function stepCodeDataPath(): string {
+  const explicit =
+    process.env.SESSIONPORT_STEP_CODE_HOME ||
+    process.env.STEP_CODING_AGENT_DIR ||
+    process.env.STEPCODE_CONFIG_DIR;
+  if (explicit && explicit.trim().length > 0) return resolve(explicit.trim());
+  return join(homedir(), '.stepcode');
+}
+
 /** 各 agent 的数据目录（设置页展示 + 打开用） */
 export function pathsInfo(): PathsInfo {
   const home = homedir();
@@ -1216,6 +1959,7 @@ export function pathsInfo(): PathsInfo {
           ? join(home, '.gemini', 'antigravity-cli')
           : join(home, '.gemini', 'antigravity'),
     },
+    stepCode: { label: 'Step Code', path: stepCodeDataPath() },
   };
   const registryDir = sessionportHome();
   return {
@@ -1243,6 +1987,7 @@ export function detectHomes(): Record<string, boolean> {
     workbuddy: existsSync(join(home, '.workbuddy')),
     antigravity:
       existsSync(join(home, '.gemini', 'antigravity')) || existsSync(join(home, '.gemini', 'antigravity-cli')),
+    stepCode: existsSync(stepCodeDataPath()),
   };
 }
 /** 官方导入支持矩阵（ZCode/Qoder 有，Cursor 没有） */

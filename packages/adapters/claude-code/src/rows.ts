@@ -17,6 +17,7 @@ export interface ClaudeUserRow {
   agentId?: string;
   userType: 'external';
   isMeta?: boolean;
+  entrypoint?: string;
   /** tool_result 行的结构化结果（Claude 用它关联子代理 transcript 等） */
   toolUseResult?: Record<string, unknown>;
   message: { role: 'user'; content: unknown[] };
@@ -35,6 +36,7 @@ export interface ClaudeAssistantRow {
   /** 子代理 transcript 行的所属 agent（主会话行不写） */
   agentId?: string;
   userType: 'external';
+  entrypoint?: string;
   message: {
     id: string;
     type: 'message';
@@ -54,6 +56,7 @@ export interface RowContext {
   sessionId: string;
   version: string;
   gitBranch: string;
+  entrypoint?: string;
 }
 
 export function textBlock(text: string): unknown {
@@ -85,6 +88,7 @@ export function buildUserRow(ctx: RowContext, message: { uuid: string }, content
     message: { role: 'user', content },
   };
   if (opts.isMeta) row.isMeta = true;
+  if (ctx.entrypoint !== undefined) row.entrypoint = ctx.entrypoint;
   return row;
 }
 
@@ -93,7 +97,7 @@ export function buildAssistantRow(
   message: { uuid: string; messageId: string; model: string },
   content: unknown[],
 ): ClaudeAssistantRow {
-  return {
+  const row: ClaudeAssistantRow = {
     type: 'assistant',
     uuid: message.uuid,
     parentUuid: null,
@@ -115,4 +119,6 @@ export function buildAssistantRow(
       usage: { input_tokens: 0, output_tokens: 0 },
     },
   };
+  if (ctx.entrypoint !== undefined) row.entrypoint = ctx.entrypoint;
+  return row;
 }

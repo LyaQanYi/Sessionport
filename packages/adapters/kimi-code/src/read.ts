@@ -14,7 +14,7 @@ import type {
   SourceFingerprint,
 } from '@sessionport/core';
 
-import { msToIso, parseWireJsonl } from './wire.ts';
+import { msToIso, parseWireJsonl, resolveKimiSessionDir } from './wire.ts';
 import type { KimiAgentState, KimiLoopEvent, KimiManifest, KimiState, KimiWireLine } from './wire.ts';
 
 const SYSTEM_REMINDER_PREFIX = '<system-reminder>';
@@ -62,6 +62,8 @@ const RUNTIME_EVENT_TYPES = new Set<string>([
 export interface ReadKimiOptions {
   /** undo 回滚掉的轮次是否从 IR 里裁掉（默认 true，符合「续聊」语义） */
   dropUndoneTurns?: boolean;
+  /** Kimi home 根目录（用于按 sessionId 解析目录时的测试隔离） */
+  home?: string;
 }
 
 interface AgentContext {
@@ -329,7 +331,7 @@ async function readAgent(
   agents: Record<string, KimiAgentState>,
   agentId: string,
   isRoot: boolean,
-  opts: Required<ReadKimiOptions>,
+  opts: Required<Pick<ReadKimiOptions, 'dropUndoneTurns'>>,
 ): Promise<ReadAgentResult | null> {
   const wirePath = join(dir, 'agents', agentId, 'wire.jsonl');
   if (!existsSync(wirePath)) return null;
@@ -502,11 +504,11 @@ async function readAgent(
  * - ~/.kimi-code/sessions/<wd>/session_<uuid> 原生目录
  */
 export async function readKimiBundle(bundleDir: string, options: ReadKimiOptions = {}): Promise<IrBundle> {
-  const dir = resolve(bundleDir);
+  const dir = await resolveKimiSessionDir(bundleDir, options.home);
   const statePath = join(dir, 'state.json');
   if (!existsSync(statePath)) throw new Error('不是 Kimi 会话目录（缺 state.json）: ' + dir);
 
-  const opts: Required<ReadKimiOptions> = { dropUndoneTurns: options.dropUndoneTurns ?? true };
+  const opts: Required<Pick<ReadKimiOptions, 'dropUndoneTurns'>> = { dropUndoneTurns: options.dropUndoneTurns ?? true };
   const state = JSON.parse(await readFile(statePath, 'utf8')) as KimiState;
   const manifestPath = join(dir, 'manifest.json');
   const manifest = existsSync(manifestPath)

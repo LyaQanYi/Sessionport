@@ -245,7 +245,8 @@ test('claude-code 与 claude-desktop 分离读取（Desktop Code + Cowork 归 de
     assert.equal(bundleCowork.root.source.agent, 'claude-desktop');
     assert.equal(bundleCowork.root.meta.title, 'Cowork 桌面任务');
     assert.equal(claudeDesktopAdapter.id, 'claude-desktop');
-    assert.equal(claudeDesktopAdapter.write, undefined);
+    assert.equal(typeof claudeDesktopAdapter.write, 'function');
+    assert.equal(typeof claudeDesktopAdapter.appendDelta, 'function');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

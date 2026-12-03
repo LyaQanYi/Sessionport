@@ -11,6 +11,7 @@ import {
   KimiCodeIcon,
   OpenCodeIcon,
   QoderIcon,
+  StepCodeIcon,
   WorkBuddyIcon,
   type HarnessIconComponent,
 } from './icons/HarnessIcons.tsx';
@@ -38,6 +39,7 @@ export const AGENT_META: Record<string, AgentMeta> = {
   qoder: { label: 'Qoder', short: 'Qoder', icon: QoderIcon, tile: OFFICIAL_TILE, dot: 'bg-[#2ADB5C]' },
   workbuddy: { label: 'WorkBuddy', short: 'WorkBuddy', icon: WorkBuddyIcon, tile: OFFICIAL_TILE, dot: 'bg-[#01C886]' },
   antigravity: { label: 'Antigravity', short: 'Antigravity', icon: AntigravityIcon, tile: OFFICIAL_TILE, dot: 'bg-[#3186FF]' },
+  'step-code': { label: 'Step Code', short: 'Step', icon: StepCodeIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
 };
 
 export function agentLabel(agent: string): string {

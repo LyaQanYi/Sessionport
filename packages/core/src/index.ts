@@ -11,3 +11,4 @@ export * from './adapter.ts';
 export * from './history.ts';
 export * from './merge.ts';
 export * from './doctor.ts';
+export * from './archive.ts';

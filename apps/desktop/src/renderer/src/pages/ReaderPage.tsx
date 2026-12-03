@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
+  CheckCircle2,
   ChevronsDownUp,
   ChevronsUpDown,
+  Download,
   Folder,
   Info,
   Search,
@@ -49,6 +51,12 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
   const [filter, setFilter] = useState<EventFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [bulkSignal, setBulkSignal] = useState<BulkToggleSignal>({ open: false, seq: 0 });
+  const [exportState, setExportState] = useState<
+    | { status: 'idle' }
+    | { status: 'pending' }
+    | { status: 'done'; path: string; events: number }
+    | { status: 'error'; error: unknown }
+  >({ status: 'idle' });
   const subagentsRef = useRef<HTMLElement>(null);
 
   // 切换会话时回到根会话并重置筛选状态，避免把上一个会话的上下文带过去
@@ -58,7 +66,27 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
     setFilter('all');
     setSearchQuery('');
     setBulkSignal({ open: false, seq: 0 });
+    setExportState({ status: 'idle' });
   }, [props.session.agent, props.session.nativePath, props.session.sessionId]);
+
+  const exportSession = async (): Promise<void> => {
+    setExportState({ status: 'pending' });
+    try {
+      const res = await api.exportSessionFile({
+        agent: props.session.agent,
+        nativePath: props.session.nativePath,
+        sessionId: props.session.sessionId,
+        defaultFileName: `${props.session.agent}-${props.session.sessionId}.ir.json`,
+      });
+      if (res.canceled || !res.filePath) {
+        setExportState({ status: 'idle' });
+        return;
+      }
+      setExportState({ status: 'done', path: res.filePath, events: res.events ?? data?.totalEvents ?? 0 });
+    } catch (err) {
+      setExportState({ status: 'error', error: err });
+    }
+  };
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['session', props.session.agent, props.session.nativePath, props.session.sessionId, limit, childId],
@@ -172,6 +200,15 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
               </Button>
             ) : null}
             {props.session.resumeHint ? <CopyButton text={props.session.resumeHint} label={t('reader.copyResume')} /> : null}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!props.session.readable || exportState.status === 'pending'}
+              onClick={() => void exportSession()}
+            >
+              <Download className="h-3.5 w-3.5" />
+              {exportState.status === 'pending' ? t('reader.exporting') : t('reader.export')}
+            </Button>
             <Button size="sm" onClick={props.onMigrate}>
               <ArrowLeftRight className="h-3.5 w-3.5" />
               {t('reader.migrate')}
@@ -212,6 +249,36 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
               </button>
             ) : null}
           </div>
+
+          {exportState.status === 'done' ? (
+            <div className="flex shrink-0 items-center gap-2 border-b border-success/30 bg-success/10 px-4 py-1.5 text-caption text-success">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate" title={exportState.path}>
+                {t('reader.exportDone', { events: exportState.events, path: exportState.path })}
+              </span>
+              <button
+                type="button"
+                onClick={() => setExportState({ status: 'idle' })}
+                className="text-fg-2 hover:text-fg-1"
+                aria-label={t('common.clear')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : exportState.status === 'error' ? (
+            <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-caption text-destructive">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{tError(exportState.error)}</span>
+              <button
+                type="button"
+                onClick={() => setExportState({ status: 'idle' })}
+                className="text-fg-2 hover:text-fg-1"
+                aria-label={t('common.clear')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : null}
 
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-background px-4 py-1.5">
             <div className="flex min-w-0 items-center gap-1 overflow-x-auto">

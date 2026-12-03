@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   applyUndo,
   beginBackup,
+  beginBatchBackup,
   collectOutcomePaths,
   emptyRegistry,
   latestUndoableRecord,
@@ -193,6 +194,113 @@ test('history: 首次创建 registry 时 undo 删除 registry；pruneHistory 保
       },
     });
     assert.equal(collected.length, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('history batch: beginBatchBackup 多条写入快照 -> registry 还原 -> 逆序多 Cursor 回调与整批 undo', async () => {
+  const dir = makeTempDir('sessionport-hist-batch-');
+  const stateHome = join(dir, 'state');
+  const sharedExisting = join(dir, 'shared-index.jsonl');
+  const file1 = join(dir, 'out', 's1.jsonl');
+  const file2 = join(dir, 'out', 's2', 'main.jsonl');
+  const file2Child = join(dir, 'out', 's2', 'subagents', 'c1.jsonl');
+  try {
+    writeFileSync(sharedExisting, '{"initial":true}\n', 'utf8');
+    const reg = emptyRegistry();
+    upsertRef(reg, {
+      sourceKey: 'seed:0',
+      target: 'claude-code',
+      targetId: 't0',
+      targetPath: file1,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 1,
+      sourceHead: 'h0',
+      updatedAt: '2026-12-03T00:00:00.000Z',
+    });
+    const regFile = saveRegistry(reg, stateHome);
+
+    // 验证 abort 不留 manifest
+    const aborted = beginBatchBackup({ stateHome, target: 'workbuddy', includeRegistry: true });
+    aborted.snapshotPaths([sharedExisting]);
+    aborted.abort();
+    assert.equal(listHistory(stateHome).length, 0);
+
+    const batch = beginBatchBackup({
+      stateHome,
+      target: 'workbuddy',
+      includeRegistry: true,
+      archivePath: join(dir, 'export.zip'),
+    });
+
+    // Item 1 写入新建 file1 并修改 sharedExisting
+    batch.snapshotPaths([file1, sharedExisting]);
+    mkdirSync(join(dir, 'out'), { recursive: true });
+    writeFileSync(file1, '{"s":1}\n', 'utf8');
+    writeFileSync(sharedExisting, '{"initial":true}\n{"s":1}\n', 'utf8');
+    batch.recordItem({
+      sourceKey: 'claude-code:s1',
+      sourceAgent: 'claude-code',
+      title: 'Session 1',
+      targetId: 'wb-1',
+      actualPaths: [file1, sharedExisting],
+      cursor: { dbPath: sharedExisting, composerId: 'wb-1', backupPath: '/tmp/c1.bak' },
+      caveats: ['note-a'],
+    });
+
+    // Item 2 再次 snapshotPaths([sharedExisting]) 不可覆盖最初快照；并写入嵌套 subagent
+    batch.snapshotPaths([file2, sharedExisting]);
+    mkdirSync(join(dir, 'out', 's2', 'subagents'), { recursive: true });
+    writeFileSync(file2, '{"s":2}\n', 'utf8');
+    writeFileSync(file2Child, '{"child":1}\n', 'utf8');
+    writeFileSync(sharedExisting, '{"initial":true}\n{"s":1}\n{"s":2}\n', 'utf8');
+    batch.recordItem({
+      sourceKey: 'codex:s2',
+      sourceAgent: 'codex',
+      title: 'Session 2',
+      targetId: 'wb-2',
+      actualPaths: [file2, file2Child, sharedExisting],
+      cursor: { dbPath: sharedExisting, composerId: 'wb-2', backupPath: '/tmp/c2.bak' },
+      caveats: ['note-a', 'note-b'],
+    });
+
+    upsertRef(reg, {
+      sourceKey: 'claude-code:s1',
+      target: 'workbuddy',
+      targetId: 'wb-1',
+      targetPath: file1,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 2,
+      sourceHead: 'e2',
+      updatedAt: '2026-12-03T01:00:00.000Z',
+    });
+    saveRegistry(reg, stateHome);
+
+    const record = batch.finalize({ total: 3, succeeded: 2, skipped: 1, failed: 0 });
+    assert.equal(record.action, 'batch-import');
+    assert.equal(record.batch?.items.length, 2);
+    assert.equal(record.batch?.succeeded, 2);
+    assert.deepEqual(record.caveats, ['note-a', 'note-b']);
+
+    const restoredCursorOrder: string[] = [];
+    const undone = await applyUndo(record, {
+      stateHome,
+      restoreCursor: (path) => {
+        restoredCursorOrder.push(path);
+      },
+    });
+    assert.equal(undone.registryRestored, true);
+    assert.equal(undone.cursorRestored, true);
+    // 必须逆序恢复 Cursor（先恢复第 2 条，再第 1 条）
+    assert.deepEqual(restoredCursorOrder, ['/tmp/c2.bak', '/tmp/c1.bak']);
+    assert.equal(readFileSync(sharedExisting, 'utf8'), '{"initial":true}\n');
+    assert.equal(existsSync(file1), false);
+    assert.equal(existsSync(file2), false);
+    assert.equal(existsSync(file2Child), false);
+    assert.equal(readFileSync(regFile, 'utf8').includes('wb-1'), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -102,9 +102,24 @@ test('probeHarnessVersion：覆盖 macOS Info.plist、CLI 输出、Windows app p
   const missing = probeHarnessVersion('opencode', mockDeps());
   assert.equal(missing.status, 'not-installed');
   assert.equal(missing.installedVersion, undefined);
+
+  const stepPlist = '/Applications/StepCode.app/Contents/Info.plist';
+  const stepCode = probeHarnessVersion(
+    'step-code',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.stepcode' || p === stepPlist,
+      readText: (p) =>
+        p === stepPlist
+          ? '<plist><dict><key>CFBundleShortVersionString</key><string>1.0.0</string></dict></plist>'
+          : undefined,
+    }),
+  );
+  assert.equal(stepCode.dataDirExists, true);
+  assert.equal(stepCode.installedVersion, '1.0.0');
+  assert.equal(stepCode.status, 'match');
 });
 
-test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部 11 家且不泄露家目录或会话路径', () => {
+test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness 且不泄露家目录或会话路径', () => {
   const report = runDoctor({
     sessionportVersion: '0.1.15',
     deps: mockDeps({

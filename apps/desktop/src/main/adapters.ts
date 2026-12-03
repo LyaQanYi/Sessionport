@@ -11,6 +11,7 @@ const LOADERS: Record<AgentId, () => Promise<AgentAdapter>> = {
   'kimi-code': async () => (await import('@sessionport/adapter-kimi-code')).kimiCodeAdapter,
   opencode: async () => (await import('@sessionport/adapter-opencode')).opencodeAdapter,
   qoder: async () => (await import('@sessionport/adapter-qoder')).qoderAdapter,
+  'step-code': async () => (await import('@sessionport/adapter-step-code')).stepCodeAdapter,
   workbuddy: async () => (await import('@sessionport/adapter-workbuddy')).workbuddyAdapter,
 };
 
@@ -26,17 +27,22 @@ export const READABLE_AGENTS: readonly AgentId[] = [
   'qoder',
   'workbuddy',
   'antigravity',
+  'step-code',
 ];
 
 export const WRITABLE_AGENTS: readonly AgentId[] = [
   'claude-code',
+  'claude-desktop',
   'command-code',
   'dsh',
   'codex',
   'opencode',
+  'kimi-code',
   'cursor',
   'qoder',
+  'workbuddy',
   'antigravity',
+  'step-code',
 ];
 
 /** 按 agent id 懒加载对应的 AgentAdapter；未知 id 返回 undefined */

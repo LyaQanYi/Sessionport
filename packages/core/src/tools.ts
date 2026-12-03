@@ -18,7 +18,7 @@ export type CanonicalTool =
   | { kind: 'list'; path: string }
   | { kind: 'todo'; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> };
 
-export type ToolRenderTarget = 'claude-code' | 'codex' | 'opencode' | 'command-code' | 'qoder' | 'generic';
+export type ToolRenderTarget = 'claude-code' | 'codex' | 'opencode' | 'kimi-code' | 'command-code' | 'qoder' | 'workbuddy' | 'step-code' | 'generic';
 
 export interface RenderedTool {
   name: string;
@@ -58,9 +58,9 @@ const WRITE_ALIASES = new Set(['write', 'writefile', 'writetofile', 'createfile'
 const EDIT_ALIASES = new Set(['edit', 'editfile', 'editfilev2', 'replacefilecontent', 'strreplace', 'strreplaceeditor']);
 const PATCH_ALIASES = new Set(['applypatch']);
 const GREP_ALIASES = new Set(['grep', 'ripgrep', 'ripgrepsearch', 'ripgreprawsearch', 'grepsearch', 'rg']);
-const GLOB_ALIASES = new Set(['glob', 'globfilesearch', 'filesearch', 'globsearch', 'findbyname']);
+const GLOB_ALIASES = new Set(['glob', 'globfilesearch', 'filesearch', 'globsearch', 'findbyname', 'find']);
 const LIST_ALIASES = new Set(['ls', 'list', 'listdir', 'listdirv2', 'listdirectory', 'readdirectory']);
-const TODO_ALIASES = new Set(['todowrite', 'updateplan', 'todos', 'updatetodos', 'updatesteps']);
+const TODO_ALIASES = new Set(['todowrite', 'todolist', 'updateplan', 'todos', 'updatetodos', 'updatesteps']);
 
 const CLAUDE_STYLE_NATIVE_TOOLS = new Set([
   'Bash',
@@ -98,6 +98,40 @@ const NATIVE_TOOL_NAMES: Record<ToolRenderTarget, ReadonlySet<string>> = {
     'ask_user_question',
     'exit_plan_mode',
     'plugin_manager',
+  ]),
+  'kimi-code': new Set([
+    'Bash',
+    'Read',
+    'Write',
+    'Edit',
+    'Glob',
+    'Grep',
+    'TodoList',
+    'Agent',
+    'AgentSwarm',
+    'AskUserQuestion',
+    'FetchURL',
+    'NotifyUser',
+    'ReadMediaFile',
+    'Skill',
+    'TaskList',
+    'TaskOutput',
+    'TaskStop',
+    'WaitFor',
+    'WebSearch',
+  ]),
+  'step-code': new Set(['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls', 'powershell']),
+  workbuddy: new Set([
+    ...CLAUDE_STYLE_NATIVE_TOOLS,
+    'TaskCreate',
+    'TaskUpdate',
+    'TaskList',
+    'TaskGet',
+    'TaskOutput',
+    'AskUserQuestion',
+    'ToolSearch',
+    'present_files',
+    'SendMessage',
   ]),
   generic: new Set(),
 };
@@ -192,6 +226,7 @@ function normalizeTodoStatus(value: unknown): 'pending' | 'in_progress' | 'compl
 
 function normalizeGrepOutputMode(value: string | undefined): 'content' | 'files_with_matches' | 'count' | undefined {
   if (value === 'content' || value === 'files_with_matches' || value === 'count') return value;
+  if (value === 'count_matches') return 'count';
   if (value === 'files') return 'files_with_matches';
   return undefined;
 }
@@ -224,8 +259,8 @@ export function classifyTool(name: string, input: unknown): CanonicalTool | unde
     if (!record) return undefined;
     const path = firstNonEmptyString(record, ['file_path', 'filePath', 'path', 'target_file', 'targetFile', 'absolute_path', 'Path', 'AbsolutePath']);
     if (path === undefined) return undefined;
-    const offset = firstFiniteNumber(record, ['offset', 'start_line', 'startLine', 'StartLine']);
-    let limit = firstFiniteNumber(record, ['limit', 'line_count', 'lineCount']);
+    const offset = firstFiniteNumber(record, ['offset', 'line_offset', 'lineOffset', 'start_line', 'startLine', 'StartLine']);
+    let limit = firstFiniteNumber(record, ['limit', 'n_lines', 'nLines', 'line_count', 'lineCount']);
     if (limit === undefined) {
       const endLine = firstFiniteNumber(record, ['EndLine', 'endLine', 'end_line']);
       if (endLine !== undefined) {
@@ -263,8 +298,12 @@ export function classifyTool(name: string, input: unknown): CanonicalTool | unde
       'relative_workspace_path',
     ]);
     if (path === undefined) return undefined;
-    const oldText = firstStringValue(record, ['old_string', 'oldString', 'old_str', 'old_text', 'oldText', 'Target', 'TargetContent']);
-    const newText = firstStringValue(record, ['new_string', 'newString', 'new_str', 'new_text', 'newText', 'Replacement', 'ReplacementContent']);
+    let oldText = firstStringValue(record, ['old_string', 'oldString', 'old_str', 'old_text', 'oldText', 'Target', 'TargetContent']);
+    let newText = firstStringValue(record, ['new_string', 'newString', 'new_str', 'new_text', 'newText', 'Replacement', 'ReplacementContent']);
+    if (oldText === undefined && newText === undefined && Array.isArray(record.edits) && record.edits.length === 1 && isRecord(record.edits[0])) {
+      oldText = firstStringValue(record.edits[0], ['oldText', 'old_text', 'old_string', 'oldString']);
+      newText = firstStringValue(record.edits[0], ['newText', 'new_text', 'new_string', 'newString']);
+    }
     if (oldText !== undefined && newText !== undefined) {
       const replaceAll = firstBoolValue(record, ['replace_all', 'replaceAll']);
       return {
@@ -304,7 +343,7 @@ export function classifyTool(name: string, input: unknown): CanonicalTool | unde
     if (pattern === undefined) return undefined;
     const path = firstNonEmptyString(record, ['path', 'directory', 'target_directory', 'targetDirectory', 'SearchDirectory', 'SearchPath', 'Path']);
     const glob = firstNonEmptyString(record, ['glob', 'include']);
-    const caseInsensitive = firstBoolValue(record, ['-i', 'case_insensitive', 'caseInsensitive', 'CaseInsensitive']);
+    const caseInsensitive = firstBoolValue(record, ['-i', 'case_insensitive', 'caseInsensitive', 'CaseInsensitive', 'ignoreCase', 'ignore_case']);
     const outputMode = normalizeGrepOutputMode(firstNonEmptyString(record, ['output_mode', 'outputMode']));
     return {
       kind: 'grep',
@@ -383,6 +422,7 @@ export function renderTool(target: ToolRenderTarget, tool: CanonicalTool): Rende
   switch (target) {
     case 'claude-code':
     case 'qoder':
+    case 'workbuddy':
       switch (tool.kind) {
         case 'shell':
           return {
@@ -613,6 +653,132 @@ export function renderTool(target: ToolRenderTarget, tool: CanonicalTool): Rende
           return undefined;
       }
 
+    case 'step-code':
+      switch (tool.kind) {
+        case 'shell': {
+          const timeoutSec =
+            tool.timeoutMs !== undefined && tool.timeoutMs > 0
+              ? Math.min(2147483, Math.max(1, Math.round(tool.timeoutMs / 1000)))
+              : undefined;
+          return {
+            name: 'bash',
+            input: {
+              command: tool.command,
+              ...(timeoutSec !== undefined ? { timeout: timeoutSec } : {}),
+            },
+          };
+        }
+        case 'read':
+          return {
+            name: 'read',
+            input: {
+              path: tool.path,
+              ...(tool.offset !== undefined ? { offset: tool.offset } : {}),
+              ...(tool.limit !== undefined ? { limit: tool.limit } : {}),
+            },
+          };
+        case 'write':
+          return { name: 'write', input: { path: tool.path, content: tool.content } };
+        case 'edit':
+          return {
+            name: 'edit',
+            input: {
+              path: tool.path,
+              edits: [{ oldText: tool.oldText, newText: tool.newText }],
+            },
+          };
+        case 'grep':
+          return {
+            name: 'grep',
+            input: {
+              pattern: tool.pattern,
+              ...(tool.path !== undefined ? { path: tool.path } : {}),
+              ...(tool.glob !== undefined ? { glob: tool.glob } : {}),
+              ...(tool.caseInsensitive === true ? { ignoreCase: true } : {}),
+            },
+          };
+        case 'glob':
+          return {
+            name: 'find',
+            input: {
+              pattern: tool.pattern,
+              ...(tool.path !== undefined ? { path: tool.path } : {}),
+            },
+          };
+        case 'list':
+          return { name: 'ls', input: { path: tool.path } };
+        case 'todo':
+        case 'patch':
+          return undefined;
+      }
+
+    case 'kimi-code':
+      switch (tool.kind) {
+        case 'shell': {
+          const timeoutSec =
+            tool.timeoutMs !== undefined && tool.timeoutMs > 0
+              ? Math.min(300, Math.max(1, Math.round(tool.timeoutMs / 1000)))
+              : undefined;
+          return {
+            name: 'Bash',
+            input: {
+              command: tool.command,
+              ...(tool.cwd !== undefined ? { cwd: tool.cwd } : {}),
+              ...(tool.description !== undefined ? { description: tool.description } : {}),
+              ...(timeoutSec !== undefined ? { timeout: timeoutSec } : {}),
+            },
+          };
+        }
+        case 'read':
+          return {
+            name: 'Read',
+            input: {
+              path: tool.path,
+              ...(tool.offset !== undefined ? { line_offset: tool.offset } : {}),
+              ...(tool.limit !== undefined ? { n_lines: tool.limit } : {}),
+            },
+          };
+        case 'write':
+          return { name: 'Write', input: { path: tool.path, content: tool.content } };
+        case 'edit':
+          return {
+            name: 'Edit',
+            input: {
+              path: tool.path,
+              old_string: tool.oldText,
+              new_string: tool.newText,
+              ...(tool.replaceAll === true ? { replace_all: true } : {}),
+            },
+          };
+        case 'grep': {
+          const fields = grepInputFields(tool);
+          if (fields.output_mode === 'count') fields.output_mode = 'count_matches';
+          return { name: 'Grep', input: fields };
+        }
+        case 'glob':
+          return {
+            name: 'Glob',
+            input: {
+              pattern: tool.pattern,
+              ...(tool.path !== undefined ? { path: tool.path } : {}),
+            },
+          };
+        case 'list':
+          return { name: 'Bash', input: { command: 'ls -la ' + shellQuote(tool.path) } };
+        case 'todo':
+          return {
+            name: 'TodoList',
+            input: {
+              todos: tool.todos.map((item) => ({
+                title: item.content,
+                status: item.status === 'completed' ? 'done' : item.status,
+              })),
+            },
+          };
+        case 'patch':
+          return undefined;
+      }
+
     case 'generic':
       switch (tool.kind) {
         case 'shell':
@@ -679,6 +845,22 @@ export function isNativeToolName(target: ToolRenderTarget, name: string): boolea
   return NATIVE_TOOL_NAMES[target].has(name);
 }
 
+function renderedInputMatchesRaw(renderedInput: unknown, rawInput: unknown): boolean {
+  if (!isRecord(renderedInput) || !isRecord(rawInput)) return renderedInput === rawInput;
+  for (const [key, value] of Object.entries(renderedInput)) {
+    if (!(key in rawInput)) return false;
+    const rawValue = rawInput[key];
+    if (rawValue === value) continue;
+    try {
+      if (JSON.stringify(rawValue) === JSON.stringify(value)) continue;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function normalizeToolCall(args: {
   target: ToolRenderTarget;
   sourceAgent: string;
@@ -690,11 +872,13 @@ export function normalizeToolCall(args: {
   if (enabled === false || sourceAgent === target) {
     return { name, input, status: 'skipped' };
   }
-  if (isNativeToolName(target, name)) {
-    return { name, input, status: 'native' };
-  }
   const canonical = classifyTool(name, input);
   const rendered = canonical === undefined ? undefined : renderTool(target, canonical);
+  if (isNativeToolName(target, name)) {
+    if (!isRecord(input) || rendered === undefined || (rendered.name === name && renderedInputMatchesRaw(rendered.input, input))) {
+      return { name, input, status: 'native' };
+    }
+  }
   if (rendered !== undefined) {
     return {
       name: rendered.name,

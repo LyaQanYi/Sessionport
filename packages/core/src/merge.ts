@@ -38,8 +38,11 @@ const TOOL_TARGETS = new Set<ToolRenderTarget>([
   'claude-code',
   'codex',
   'opencode',
+  'kimi-code',
   'command-code',
   'qoder',
+  'workbuddy',
+  'step-code',
 ]);
 
 function canonicalSort(value: unknown): unknown {
@@ -295,8 +298,9 @@ export function buildDeltaAndMergedBundles(input: {
   const idCounter = { next: 1 };
   const losses = new LossCollector();
   const sourceAgent = clonedSource.root.source.agent;
-  const renderTarget = TOOL_TARGETS.has(sourceAgent as ToolRenderTarget)
-    ? (sourceAgent as ToolRenderTarget)
+  const effectiveToolTarget = sourceAgent === 'claude-desktop' ? 'claude-code' : sourceAgent;
+  const renderTarget = TOOL_TARGETS.has(effectiveToolTarget as ToolRenderTarget)
+    ? (effectiveToolTarget as ToolRenderTarget)
     : undefined;
   const prefix = lossPrefixFor(sourceAgent);
 

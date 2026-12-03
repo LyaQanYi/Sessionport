@@ -1,12 +1,18 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import {
+  ARCHIVE_FORMAT,
+  ARCHIVE_VERSION,
+  applyCwdRemapToBundle,
   applyUndo,
   beginBackup,
+  beginBatchBackup,
   buildDeltaAndMergedBundles,
+  buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
   describeDecision,
@@ -15,11 +21,14 @@ import {
   eventKindCounts,
   findRef,
   formatDoctorMarkdownReport,
+  isZipBuffer,
   latestUndoableRecord,
   listAllSessions,
   listHistory,
   loadHistoryRecord,
   loadRegistry,
+  parseCwdRemapArg,
+  parseSessionArchive,
   planMergeBack,
   planSync,
   probeHarnessVersion,
@@ -31,7 +40,22 @@ import {
   upsertRef,
   validateIrBundle,
 } from '@sessionport/core';
-import type { AdapterWriteOutcome, AgentAdapter, AgentId, CursorUndoInfo, ExternalRef, HistoryAction, HistoryRecord, SyncDecision } from '@sessionport/core';
+import type {
+  AdapterWriteOutcome,
+  AgentAdapter,
+  AgentId,
+  ArchiveManifest,
+  ArchiveWarning,
+  BatchBackupHandle,
+  CursorUndoInfo,
+  CwdRemapConfig,
+  CwdRemapRule,
+  ExternalRef,
+  HistoryAction,
+  HistoryRecord,
+  ParsedArchiveBundle,
+  SyncDecision,
+} from '@sessionport/core';
 import type { IrBundle, IrNotice } from '@sessionport/core';
 import { getAdapter, prefixTable, WRITE_TARGETS } from './adapters.ts';
 import { openTargetApp, planOfficialImport, officialSupport, verifyOfficialImport, type OfficialTarget } from './official.ts';
@@ -41,9 +65,12 @@ const USAGE = [
   '',
   '用法:',
   '  sessionport inspect <source>',
+  '  sessionport export <source> [--out session.ir.json]   # 导出可移植 IR 文件（等同 pull）',
+  '  sessionport export --all|--agent <agent> [--cwd <dir>] [--limit <n>] --out <backup.zip|dir>',
+  '                        批量导出多条会话为 .zip 压缩包或归档目录（含 manifest.json + *.ir.json）',
   '  sessionport pull <source> [--out ir.json]',
-  '  sessionport push <source> --to <agent> [options]',
-  '  sessionport sync <source> --to <agent> [options]   # 安全重推：不覆盖目标端新增内容',
+  '  sessionport push <source|archive.zip|dir> --to <agent> [options]  # 支持任意 harness 源、.ir.json、.zip 或批量目录',
+  '  sessionport sync <source|archive.zip|dir> --to <agent> [options]  # 安全重推：不覆盖目标端新增内容',
   '  sessionport merge-back <source> --from <agent> [options]',
   '                        把目标端续写出来的新轮次增量合并回源会话（默认无损尾部追加）',
   '  sessionport undo [<opId>] [--list] [--dry-run] [--state <dir>]',
@@ -60,35 +87,40 @@ const USAGE = [
   '<source> 形式:',
   '  kimi:<目录>            Kimi Code 会话目录（kimi export 解包目录或原生会话目录）',
   '  claude:<路径|id>       Claude Code transcript（~/.claude/projects/.../<uuid>.jsonl）',
-  '  claude-desktop:<路径|id>  Claude Desktop 会话（Code / Cowork，只读）',
+  '  claude-desktop:<路径|id>  Claude Desktop 会话（Code 读写 / Cowork 只读）',
   '  commandcode:<路径>     Command Code transcript（.jsonl）或会话 id',
   '  dsh:<目录>             DSH 会话目录（含 session.v4.jsonl.zstd）',
   '  codex:<路径|id>        Codex rollout（sessions/**/rollout-*.jsonl）或会话 id',
   '  opencode:<路径|id>     opencode 导出 JSON 或会话 id（ses_…）',
   '  cursor:<id>            Cursor composer id（state.vscdb 内的 composerId）',
   '  qoder:<路径|id>        Qoder CN transcript（~/.qoder-cn/projects/.../<uuid>.jsonl）',
-  '  workbuddy:<路径|id>    WorkBuddy transcript（~/.workbuddy/projects/...，只读）',
+  '  workbuddy:<路径|id>    WorkBuddy transcript（~/.workbuddy/projects/...）',
+  '  step-code:<路径|id>    Step Code 会话（~/.stepcode/agent/sessions/--...--/*.jsonl）',
   '  antigravity:<路径|id>  Antigravity 对话（~/.gemini/antigravity/brain/...，兼容 agy CLI，只读）',
   '  <ir.json>              已有 IR 文件',
+  '  <archive.zip|目录>     Sessionport 批量导出归档（.zip 或包含 manifest.json / *.ir.json 的目录）',
   '  <无前缀目录/文件>      按结构自动识别',
   '',
   '目标 agent（--to）:',
-  '  claude-code  |  command-code  |  dsh  |  codex  |  opencode  |  cursor  |  qoder  |  antigravity (上下文交接)',
+  '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  workbuddy  |  step-code  |  antigravity (上下文交接)',
   '',
   '通用选项:',
-  '  --home <dir>           目标数据根目录（claude: 配置目录；command-code: ~/.commandcode；dsh: DSH_HOME；antigravity: ~/.gemini/antigravity）',
-  '  --cwd <dir>            目标会话的工作目录（默认取源会话 cwd）',
+  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；antigravity: ~/.gemini/antigravity）',
+  '  --cwd <dir>            目标会话的工作目录；批量导入且同时有 --map-cwd 时作为未命中规则的回退目录',
+  '  --map-cwd <old=new>    跨机 cwd 前缀重映射（可多次传入，按最长前缀优先，例如 --map-cwd /Users/a=/Users/b）',
+  '  --all                  export: 导出全部已检测且可读的根会话（需配合 --out <backup.zip|dir>）',
+  '  --on-diverged <mode>   批量导入分歧处理策略：skip（默认跳过）| fork | force',
   '  --id <id>              指定目标会话 id',
   '  --model <name>         目标模型名',
   '  --title <text>         目标会话标题',
   '  --dry-run              只生成不落盘',
-  '  --register             写完顺带注册进目标 app：dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json',
+  '  --register             写完顺带注册进目标 app：dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json，kimi-code 写 session_index.jsonl + projects.json，workbuddy 写 workbuddy.db，step-code 写 web-workspaces.json',
   '  --user-data-dir <dir>  command-code 桌面端数据目录覆盖（默认 ~/Library/Application Support/Command Code）',
   '  --write-ir <file>      同时把 IR 落盘',
   '  --json                 输出机器可读 JSON',
   '  --force                sync: 目标端有新增时仍然覆盖（会丢目标端新内容）',
   '  --confirm-real         写 Cursor 真实库时必须显式确认（先用 --dry-run 看计划）',
-  '  --include-children     子代理会话一并导出（dsh / claude-code / command-code / qoder 支持；其余记入损失清单）',
+  '  --include-children     子代理会话一并导出（dsh / claude-code / claude-desktop / kimi-code / command-code / qoder / workbuddy / step-code 支持；其余记入损失清单）',
   '  --synthesize-agent-calls  源端缺触发子代理的调用时，补一对合成的 Agent 调用（claude-code；默认关，会记一条 info 损失）',
   '  --keep-injected        保留源端注入消息（默认在支持的目标上丢弃并记损失）',
   '  --raw-tools            关闭工具语义归一（默认把工具调用改写为目标端原生工具）',
@@ -150,14 +182,22 @@ function detectSource(raw: string): SourceKind {
     return { kind: 'antigravity', target: raw };
   }
   if (existsSync(join(raw, 'session.v4.jsonl.zstd'))) return { kind: 'dsh', target: raw };
+  if (
+    existsSync(join(raw, 'agent', 'sessions')) ||
+    (existsSync(join(raw, 'sessions')) &&
+      (existsSync(join(raw, 'web-workspaces.json')) || raw.includes('.stepcode')))
+  ) {
+    return { kind: 'step-code', target: raw };
+  }
   if (raw.endsWith('.jsonl.zstd')) return { kind: 'dsh', target: raw };
   if (raw.endsWith('.jsonl')) {
-    // rollout 与 Command Code / Antigravity transcript 都是 .jsonl，按首行或文件名区分
+    // rollout 与 Command Code / Step Code / Antigravity transcript 都是 .jsonl，按首行、文件名与特征字段区分
     if (basename(raw) === 'transcript_full.jsonl') {
       return { kind: 'antigravity', target: raw };
     }
     try {
-      const first = readFileSync(raw, 'utf8').split('\n', 1)[0] ?? '';
+      const sample = readFileSync(raw, 'utf8').slice(0, 16384);
+      const first = sample.split('\n', 1)[0] ?? '';
       if (first.includes('"session_meta"')) return { kind: 'codex', target: raw };
       if (first.includes('"session-meta"')) return { kind: 'workbuddy', target: raw };
       if (first.includes('"workspace-directories"')) return { kind: 'qoder', target: raw };
@@ -166,6 +206,23 @@ function detectSource(raw: string): SourceKind {
         (first.includes('"USER_INPUT"') || first.includes('"PLANNER_RESPONSE"') || first.includes('"SYSTEM_MESSAGE"') || first.includes('"CHECKPOINT"'))
       ) {
         return { kind: 'antigravity', target: raw };
+      }
+      if (first.includes('"type":"session"') && first.includes('"version":3')) {
+        if (
+          raw.includes('.stepcode') ||
+          /[/\\]--[^/\\]+--[/\\]/.test(raw) ||
+          /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}.*\.jsonl$/.test(basename(raw)) ||
+          first.includes('"origin":"subagent"') ||
+          first.includes('"parentSessionId"') ||
+          sample.includes('"role":"toolResult"') ||
+          sample.includes('"type":"toolCall"') ||
+          sample.includes('"stopReason"') ||
+          sample.includes('"thinking_level_change"') ||
+          sample.includes('"thinkingSignature"') ||
+          sample.includes('"stepcode.session-import"')
+        ) {
+          return { kind: 'step-code', target: raw };
+        }
       }
       if (first.includes('"parentUuid"') || (first.includes('"sessionId"') && first.includes('"cwd"'))) {
         if (raw.includes('local-agent-mode-sessions') || first.includes('"entrypoint":"claude-desktop')) {
@@ -179,7 +236,7 @@ function detectSource(raw: string): SourceKind {
     return { kind: 'command-code', target: raw };
   }
   if (existsSync(raw) && existsSync(join(raw, 'agents'))) return { kind: 'kimi-code', target: raw };
-  fail('无法识别的 source: ' + raw + '（可以显式加 antigravity: / kimi: / commandcode: / dsh: 前缀）');
+  fail('无法识别的 source: ' + raw + '（可以显式加 step-code: / antigravity: / kimi: / commandcode: / dsh: 前缀）');
 }
 
 async function loadBundle(source: string): Promise<IrBundle> {
@@ -232,12 +289,15 @@ function summarize(bundle: IrBundle): string {
   return lines.join('\n');
 }
 
+type CliValue = string | boolean | string[] | undefined;
+type CliValues = Record<string, CliValue>;
+
 const SUMMARY_PRESETS: Record<string, string> = {
   claude: 'claude -p',
   codex: 'codex exec -',
 };
 
-function resolveSummaryCommand(values: Record<string, string | boolean | undefined>): string | undefined {
+function resolveSummaryCommand(values: CliValues): string | undefined {
   if (typeof values['summary-cmd'] === 'string' && values['summary-cmd'].trim().length > 0) return values['summary-cmd'];
   if (typeof values['summary-llm'] === 'string') {
     const preset = SUMMARY_PRESETS[values['summary-llm'].trim().toLowerCase()];
@@ -247,7 +307,7 @@ function resolveSummaryCommand(values: Record<string, string | boolean | undefin
   return undefined;
 }
 
-function commonTargetOptions(values: Record<string, string | boolean | undefined>): Record<string, unknown> {
+function commonTargetOptions(values: CliValues): Record<string, unknown> {
   return {
     home: typeof values.home === 'string' ? values.home : typeof values['config-dir'] === 'string' ? values['config-dir'] : undefined,
     cwd: typeof values.cwd === 'string' ? values.cwd : undefined,
@@ -337,12 +397,39 @@ async function readTargetBundle(
 function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string | undefined {
   if (!filePath) return undefined;
   const abs = resolve(filePath);
-  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder') {
+  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'workbuddy') {
     // <home>/projects/<slug>/<id>.jsonl
     return dirname(dirname(dirname(abs)));
   }
   if (agent === 'dsh') {
     // <home>/sessions/<id>/session.v4.jsonl.zstd
+    return dirname(dirname(dirname(abs)));
+  }
+  if (agent === 'claude-desktop') {
+    const baseProjectsRoot = dirname(dirname(dirname(abs)));
+    if (basename(dirname(dirname(abs))) === 'projects' && existsSync(join(baseProjectsRoot, 'claude-code-sessions'))) {
+      return baseProjectsRoot;
+    }
+    let cursor = dirname(abs);
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      if (basename(cursor) === 'claude-code-sessions') return parent;
+      cursor = parent;
+    }
+    return undefined;
+  }
+  if (agent === 'kimi-code') {
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return undefined;
+      if (basename(cursor) === 'sessions') return parent;
+      cursor = parent;
+    }
+  }
+  if (agent === 'step-code') {
+    // <agentDir>/sessions/--<cwd>--/<file>.jsonl
     return dirname(dirname(dirname(abs)));
   }
   if (agent === 'codex') {
@@ -361,7 +448,7 @@ function buildBackupCaveats(target: AgentId, opts: Record<string, unknown>): str
     caveats.push('Antigravity 通过 CreateConversation API 创建的新对话位于外部应用进程内，sessionport undo 仅清理本地交接 .md/.ir.json 文件');
   }
   if (opts.register === true || opts.registerWorkspace === true) {
-    caveats.push('--register 写入了目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json），undo 不自动删除索引条目');
+    caveats.push('--register 写入了目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json），undo 不自动删除索引条目');
   }
   return caveats;
 }
@@ -392,7 +479,7 @@ async function writeWithBackup(input: {
     ...input.opts,
     id: lockedId,
     dryRun: false,
-    ...(input.target === 'codex' && typeof input.opts.targetPath !== 'string' && preview.paths[0]
+    ...((input.target === 'codex' || input.target === 'step-code') && typeof input.opts.targetPath !== 'string' && preview.paths[0]
       ? { targetPath: preview.paths[0] }
       : {}),
   };
@@ -451,7 +538,7 @@ function readCliVersion(): string | undefined {
 
 function checkTargetVersionDrift(
   target: AgentId,
-  values: Record<string, string | boolean | undefined>,
+  values: CliValues,
 ): { installedVersion?: string; verifiedVersion?: string; status: string; warning?: string } | undefined {
   if (values['no-version-check'] === true) return undefined;
   const entry = probeHarnessVersion(target);
@@ -469,13 +556,33 @@ function checkTargetVersionDrift(
   };
 }
 
-async function cmdPush(source: string, values: Record<string, string | boolean | undefined>): Promise<void> {
+function extractCwdRemap(values: CliValues): CwdRemapConfig | undefined {
+  const rawMap = values['map-cwd'];
+  const rawList = Array.isArray(rawMap) ? rawMap : typeof rawMap === 'string' ? [rawMap] : [];
+  const rules: CwdRemapRule[] = rawList.map((item) => parseCwdRemapArg(item));
+  const overrideCwd = typeof values.cwd === 'string' && values.cwd.trim().length > 0 ? values.cwd.trim() : undefined;
+  if (rules.length === 0 && overrideCwd === undefined) return undefined;
+  return {
+    ...(rules.length > 0 ? { rules } : {}),
+    ...(overrideCwd !== undefined ? { overrideCwd } : {}),
+    mode: rules.length > 0 ? 'fallback' : 'override-all',
+  };
+}
+
+async function cmdPush(source: string, values: CliValues): Promise<void> {
+  if (isBatchImportSource(source)) {
+    await cmdBatchImport(source, values, 'push');
+    return;
+  }
   const to = typeof values.to === 'string' ? values.to : '';
   if (!to) fail('push 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
   const adapter = await getAdapter(to);
   if (!adapter?.write) fail('不支持的目标 agent: ' + to);
   const versionDrift = checkTargetVersionDrift(to as AgentId, values);
-  const bundle = await loadBundle(source);
+  const rawBundle = await loadBundle(source);
+  const remap = extractCwdRemap(values);
+  const applied = remap ? applyCwdRemapToBundle(rawBundle, remap) : undefined;
+  const bundle = applied ? applied.bundle : rawBundle;
   const totalEvents = bundle.root.events.length + bundle.children.reduce((sum, child) => sum + child.session.events.length, 0);
   if (to === 'dsh' && values.slim !== true && values.compact !== true && totalEvents > 400) {
     process.stderr.write(
@@ -488,6 +595,10 @@ async function cmdPush(source: string, values: Record<string, string | boolean |
     writeFileSync(values['write-ir'] as string, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
   }
   const opts = commonTargetOptions(values);
+  if (applied) {
+    if (applied.remappedCwd !== undefined) opts.cwd = applied.remappedCwd;
+    else delete opts.cwd;
+  }
   opts.stateHome = typeof values.state === 'string' ? values.state : undefined;
   const sourceKey = sourceKeyOf(bundle.root.source, bundle.root.id);
   const id = typeof opts.id === 'string' ? opts.id : undefined;
@@ -578,7 +689,11 @@ async function countTarget(
   return adapter.countTarget(outcome, opts);
 }
 
-async function cmdSync(source: string, values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdSync(source: string, values: CliValues): Promise<void> {
+  if (isBatchImportSource(source)) {
+    await cmdBatchImport(source, values, 'sync');
+    return;
+  }
   const to = typeof values.to === 'string' ? values.to : '';
   if (!to) fail('sync 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
   if (values['merge-back'] === true) {
@@ -594,10 +709,17 @@ async function cmdSync(source: string, values: Record<string, string | boolean |
   if (!adapter?.write) fail('不支持的目标 agent: ' + to);
   checkTargetVersionDrift(to as AgentId, values);
   const detected = detectSource(source);
-  const bundle = await loadBundle(source);
+  const rawBundle = await loadBundle(source);
+  const remap = extractCwdRemap(values);
+  const applied = remap ? applyCwdRemapToBundle(rawBundle, remap) : undefined;
+  const bundle = applied ? applied.bundle : rawBundle;
   const sourceAdapter = await getAdapter(bundle.root.source.agent);
   const canMergeBack = Boolean(sourceAdapter?.write) && sourceAdapter?.supportsInPlaceRewrite !== false;
   const opts = commonTargetOptions(values);
+  if (applied) {
+    if (applied.remappedCwd !== undefined) opts.cwd = applied.remappedCwd;
+    else delete opts.cwd;
+  }
   const stateHome = typeof values.state === 'string' ? values.state : undefined;
   opts.stateHome = stateHome;
   const registry = loadRegistry(stateHome);
@@ -717,7 +839,7 @@ async function cmdSync(source: string, values: Record<string, string | boolean |
   }
 }
 
-async function cmdUndo(values: Record<string, string | boolean | undefined>, positionals: string[]): Promise<void> {
+async function cmdUndo(values: CliValues, positionals: string[]): Promise<void> {
   const stateHome = typeof values.state === 'string' ? values.state : undefined;
   const limit = typeof values.limit === 'string' ? Number(values.limit) : 20;
   if (values.list === true) {
@@ -732,9 +854,10 @@ async function cmdUndo(values: Record<string, string | boolean | undefined>, pos
     }
     for (const r of records) {
       const stateTag = r.undoneAt ? 'undone' : 'active';
+      const batchSuffix = r.batch ? '  batch=' + r.batch.succeeded + '/' + r.batch.total : '';
       process.stdout.write(
         r.id + '  [' + stateTag + ']  ' + r.action + '  ' + r.sourceKey + ' -> ' + r.target + ':' + r.targetId +
-        '  files=' + r.files.length + (r.cursor ? '  cursor' : '') + '\n',
+        '  files=' + r.files.length + batchSuffix + (r.cursor ? '  cursor' : '') + '\n',
       );
     }
     return;
@@ -774,7 +897,7 @@ async function cmdUndo(values: Record<string, string | boolean | undefined>, pos
   for (const c of result.caveats) process.stdout.write('note        ' + c + '\n');
 }
 
-async function cmdMergeBack(source: string, values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
   const from = typeof values.from === 'string' ? values.from : typeof values.to === 'string' ? values.to : '';
   if (!from) fail('merge-back 需要 --from <target>（也可用 --to <target>）');
 
@@ -873,7 +996,18 @@ async function cmdMergeBack(source: string, values: Record<string, string | bool
   let plannedPaths: string[] = [];
   if (sourceAgent !== 'cursor' && sourceAgent !== 'opencode') {
     if (strategy === 'appendDelta' && sourcePath) {
-      plannedPaths = [sourcePath];
+      const previewAppend = await sourceAdapter!.appendDelta!(sourcePath, built.deltaBundle, {
+        id: sourceId,
+        home: sourceHome,
+        cwd: sourceBundle.root.meta.cwd,
+        model: sourceBundle.root.meta.model,
+        normalizeTools: false,
+        dryRun: true,
+      });
+      plannedPaths = collectOutcomePaths(previewAppend);
+      if (existsSync(sourcePath) && statSync(sourcePath).isFile() && !plannedPaths.includes(resolve(sourcePath))) {
+        plannedPaths.unshift(resolve(sourcePath));
+      }
     } else {
       const previewWrite = await sourceAdapter!.write!(built.mergedBundle, {
         id: sourceId,
@@ -1015,6 +1149,7 @@ const AGENT_SOURCE_PREFIX: Record<AgentId, string> = {
   cursor: 'cursor',
   qoder: 'qoder',
   workbuddy: 'workbuddy',
+  'step-code': 'step-code',
   antigravity: 'antigravity',
 };
 
@@ -1048,7 +1183,7 @@ function inferSourceFromRef(ref: ExternalRef): { sourceAgent?: AgentId; sourceId
   };
 }
 
-async function cmdStatus(values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdStatus(values: CliValues): Promise<void> {
   const stateHome = typeof values.state === 'string' ? values.state : undefined;
   const registryFile = join(sessionportHome(stateHome), 'registry.json');
   const registry = loadRegistry(stateHome);
@@ -1184,6 +1319,9 @@ const AGENT_ALIASES: Record<string, AgentId> = {
   qoder: 'qoder',
   workbuddy: 'workbuddy',
   wb: 'workbuddy',
+  'step-code': 'step-code',
+  stepcode: 'step-code',
+  step: 'step-code',
   antigravity: 'antigravity',
   agy: 'antigravity',
 };
@@ -1206,7 +1344,7 @@ function formatListTime(iso: string | undefined): string {
 /** sessionport list：汇总 6 家的会话元数据（不改动任何文件） */
 /** sessionport import：复用目标 app 的官方导入（ZCode/Qoder 有，Cursor 没有） */
 async function cmdOfficialImport(
-  values: Record<string, string | boolean | undefined>,
+  values: CliValues,
   positionals: string[],
 ): Promise<void> {
   const into = typeof values.into === 'string' ? values.into : '';
@@ -1251,7 +1389,7 @@ async function cmdOfficialImport(
     if (!verify.ok) process.exitCode = 2;
   }
 }
-async function cmdDoctor(values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdDoctor(values: CliValues): Promise<void> {
   const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
   const report = runDoctor({
     ...(agentFilter !== undefined ? { agents: [agentFilter] } : {}),
@@ -1305,7 +1443,7 @@ async function cmdDoctor(values: Record<string, string | boolean | undefined>): 
   process.stdout.write('\n提示: 提交 bug 时可运行 `sessionport doctor --report` 生成脱敏环境诊断块。\n');
 }
 
-async function cmdList(values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdList(values: CliValues): Promise<void> {
   const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
   let limit: number | undefined;
   if (typeof values.limit === 'string') {
@@ -1337,9 +1475,9 @@ async function cmdList(values: Record<string, string | boolean | undefined>): Pr
   process.stdout.write('\n共 ' + result.sessions.length + ' 个会话' + (agentFilter === undefined ? '' : '（' + agentFilter + '）') + '\n');
 }
 
-async function cmdVerify(values: Record<string, string | boolean | undefined>): Promise<void> {
+async function cmdVerify(values: CliValues): Promise<void> {
   const agent = typeof values.agent === 'string' ? values.agent : '';
-  if (!agent) fail('verify 需要 --agent（claude-code / command-code / dsh）');
+  if (!agent) fail('verify 需要 --agent（claude-code / command-code / dsh / step-code / ...）');
   const opts = commonTargetOptions(values);
 
   let result: { ok: boolean; checks: Array<{ name: string; ok: boolean; detail?: string }> };
@@ -1351,6 +1489,23 @@ async function cmdVerify(values: Record<string, string | boolean | undefined>): 
     const report = await mod.verifyClaudeSession({ configDir: opts.home as string | undefined, cwd, sessionId: id });
     result = { ok: report.ok, checks: report.checks };
     process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
+  } else if (agent === 'claude-desktop') {
+    const mod = await import('@sessionport/adapter-claude-code');
+    const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+    if (!target) fail('claude-desktop 校验需要 --file 或 --id');
+    const report = await mod.verifyClaudeDesktopSession(target, {
+      home: opts.home as string | undefined,
+      cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+    });
+    result = { ok: report.ok, checks: report.checks };
+    process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
+  } else if (agent === 'kimi-code') {
+    const mod = await import('@sessionport/adapter-kimi-code');
+    const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+    if (!target) fail('kimi-code 校验需要 --file <目录|state.json> 或 --id <session_…>');
+    const report = await mod.verifyKimiSession(target, { home: opts.home as string | undefined });
+    result = { ok: report.ok, checks: report.checks };
+    process.stdout.write('dir: ' + report.sessionDir + '\nwireLines: ' + report.wireLines + '\n');
   } else if (agent === 'command-code') {
     const mod = await import('@sessionport/adapter-command-code');
     const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
@@ -1398,6 +1553,12 @@ async function cmdVerify(values: Record<string, string | boolean | undefined>): 
     const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
     if (!file) fail('antigravity 校验需要 --file 或 --id');
     const report = await mod.verifyAntigravitySession(file, { home: opts.home as string | undefined });
+    result = { ok: report.ok, checks: report.checks };
+  } else if (agent === 'step-code') {
+    const mod = await import('@sessionport/adapter-step-code');
+    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+    if (!file) fail('step-code 校验需要 --file 或 --id');
+    const report = await mod.verifyStepCodeSession({ filePath: file, home: opts.home as string | undefined });
     result = { ok: report.ok, checks: report.checks };
   } else {
     const mod = await import('@sessionport/adapter-dsh');
@@ -1477,6 +1638,33 @@ async function cmdVerify(values: Record<string, string | boolean | undefined>): 
       if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
       process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
       if (!smoke.ok) process.exit(2);
+    } else if (agent === 'kimi-code') {
+      const mod = await import('@sessionport/adapter-kimi-code');
+      const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+      if (!target) fail('kimi-code --resume 冒烟需要 --file 或 --id');
+      const homeOpt = typeof opts.home === 'string' ? opts.home : undefined;
+      const bundle = await mod.readKimiBundle(target, { home: homeOpt });
+      const sid = bundle.root.source.nativeSessionId ?? String(opts.id ?? '');
+      const cwd = (typeof opts.cwd === 'string' ? opts.cwd : bundle.root.meta.cwd) ?? process.cwd();
+      const inferredHome = homeOpt ?? mod.inferKimiHomeFromPath(bundle.root.source.nativePath ?? target);
+      process.stdout.write('\nKimi CLI 离线冒烟测试（session list / fork / export）…\n');
+      const smoke = await mod.kimiCliSmoke(sid, cwd, { home: inferredHome });
+      for (const c of smoke.checks) {
+        process.stdout.write('  ' + (c.ok ? 'PASS' : 'FAIL') + '  ' + c.name + (c.detail ? '  (' + c.detail + ')' : '') + '\n');
+      }
+      process.stdout.write(smoke.ok ? 'KIMI SMOKE: PASS\n' : 'KIMI SMOKE: FAIL\n');
+      if (!smoke.ok) process.exit(2);
+    } else if (agent === 'step-code') {
+      const mod = await import('@sessionport/adapter-step-code');
+      const file = typeof values.file === 'string' ? values.file : undefined;
+      if (!file) fail('step-code --resume 冒烟需要 --file <jsonl>');
+      process.stdout.write('\nStep Code 原生 --export 加载验收…\n');
+      const smoke = await mod.exportSmokeStepCode({ filePath: file });
+      process.stdout.write('command: ' + smoke.command + '\n');
+      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
+      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
+      process.stdout.write(smoke.ok ? 'EXPORT SMOKE: PASS\n' : 'EXPORT SMOKE: FAIL\n');
+      if (!smoke.ok) process.exit(2);
     } else {
       const mod = await import('@sessionport/adapter-dsh');
       process.stdout.write('\nDSH headless resume 冒烟测试…\n');
@@ -1505,6 +1693,590 @@ async function cmdVerify(values: Record<string, string | boolean | undefined>): 
   if (!result.ok) process.exit(2);
 }
 
+function atomicWriteFile(filePath: string, data: Buffer | string): void {
+  const abs = resolve(filePath);
+  mkdirSync(dirname(abs), { recursive: true });
+  const tmpPath = abs + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
+  writeFileSync(tmpPath, data);
+  renameSync(tmpPath, abs);
+}
+
+function normalizeFilterPath(raw: string): string {
+  const slash = raw.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
+  return /^[A-Za-z]:/u.test(slash) || raw.includes('\\') ? slash.toLowerCase() : slash;
+}
+
+function matchesCwdPrefix(sessionCwd: string | undefined, filterCwd: string): boolean {
+  if (!sessionCwd) return false;
+  const hay = normalizeFilterPath(sessionCwd);
+  const needle = normalizeFilterPath(filterCwd);
+  if (needle.length === 0) return true;
+  if (needle === '/') return hay.startsWith('/');
+  return hay === needle || hay.startsWith(needle + '/');
+}
+
+function hasPrefixSpec(raw: string): boolean {
+  for (const [prefix] of prefixTable()) {
+    if (raw.startsWith(prefix + ':')) return true;
+  }
+  return false;
+}
+
+function isBatchImportSource(raw: string): boolean {
+  if (hasPrefixSpec(raw) || !existsSync(raw)) return false;
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(raw);
+  } catch {
+    return false;
+  }
+  if (st.isFile()) {
+    if (raw.toLowerCase().endsWith('.zip')) return true;
+    try {
+      const head = readFileSync(raw).subarray(0, 32);
+      return isZipBuffer(head);
+    } catch {
+      return false;
+    }
+  }
+  if (st.isDirectory()) {
+    if (
+      existsSync(join(raw, 'state.json')) ||
+      existsSync(join(raw, 'agents')) ||
+      existsSync(join(raw, 'session.v4.jsonl.zstd')) ||
+      existsSync(join(raw, '.system_generated')) ||
+      existsSync(join(raw, 'transcript_full.jsonl')) ||
+      existsSync(join(raw, 'agent', 'sessions')) ||
+      existsSync(join(raw, 'web-workspaces.json')) ||
+      (existsSync(join(raw, 'sessions')) && raw.includes('.stepcode'))
+    ) {
+      return false;
+    }
+    if (existsSync(join(raw, 'manifest.json'))) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(raw, 'manifest.json'), 'utf8')) as { format?: unknown };
+        if (parsed.format === ARCHIVE_FORMAT) return true;
+      } catch {
+        // ignore invalid manifest
+      }
+    }
+    const checkDirHasIr = (dir: string): boolean => {
+      if (!existsSync(dir)) return false;
+      try {
+        return readdirSync(dir).some((name) => name.endsWith('.ir.json'));
+      } catch {
+        return false;
+      }
+    };
+    return checkDirHasIr(raw) || checkDirHasIr(join(raw, 'sessions'));
+  }
+  return false;
+}
+
+function loadBatchImportDirectory(dirPath: string): { manifest: ArchiveManifest; bundles: ParsedArchiveBundle[] } {
+  const absDir = resolve(dirPath);
+  const manifestFile = join(absDir, 'manifest.json');
+  const parseBundleFile = (absFile: string, relLabel: string): IrBundle => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(absFile, 'utf8'));
+    } catch (err) {
+      throw new Error('无法解析 IR 文件（' + relLabel + '）: ' + (err as Error).message);
+    }
+    const errors = validateIrBundle(parsed);
+    if (errors.length > 0) {
+      throw new Error('IR 校验失败（' + relLabel + '）: ' + errors.slice(0, 3).join('; '));
+    }
+    return parsed as IrBundle;
+  };
+
+  if (existsSync(manifestFile)) {
+    const raw = JSON.parse(readFileSync(manifestFile, 'utf8')) as Partial<ArchiveManifest>;
+    if (raw.format !== ARCHIVE_FORMAT || raw.archiveVersion !== ARCHIVE_VERSION || !Array.isArray(raw.sessions)) {
+      throw new Error('目录中的 manifest.json 不是合法的 Sessionport 批量归档');
+    }
+    const bundles: ParsedArchiveBundle[] = [];
+    for (const item of raw.sessions) {
+      if (!item || typeof item.path !== 'string') throw new Error('manifest.json 包含无效条目');
+      const resolvedFile = resolve(absDir, item.path);
+      if (resolvedFile !== absDir && !resolvedFile.startsWith(absDir + '/') && !resolvedFile.startsWith(absDir + '\\')) {
+        throw new Error('检测到越界归档路径: ' + item.path);
+      }
+      if (!existsSync(resolvedFile)) throw new Error('归档缺少文件: ' + item.path);
+      const bundle = parseBundleFile(resolvedFile, item.path);
+      bundles.push({ entry: item, bundle });
+    }
+    return { manifest: raw as ArchiveManifest, bundles };
+  }
+
+  const candidatePaths: Array<{ rel: string; abs: string }> = [];
+  const collectDir = (dir: string, prefix: string): void => {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir).sort()) {
+      if (!name.endsWith('.ir.json') || name.startsWith('._')) continue;
+      candidatePaths.push({ rel: prefix ? prefix + '/' + name : name, abs: join(dir, name) });
+    }
+  };
+  collectDir(absDir, '');
+  collectDir(join(absDir, 'sessions'), 'sessions');
+  if (candidatePaths.length === 0) {
+    throw new Error('目录中没有可识别的 *.ir.json 会话文件: ' + absDir);
+  }
+  const bundles: ParsedArchiveBundle[] = candidatePaths.map(({ rel, abs }) => {
+    const bundle = parseBundleFile(abs, rel);
+    return {
+      entry: {
+        id: rel,
+        path: rel,
+        sourceAgent: bundle.root.source.agent,
+        sessionId: bundle.root.source.nativeSessionId ?? bundle.root.id,
+        ...(bundle.root.meta.title !== undefined ? { title: bundle.root.meta.title } : {}),
+        ...(bundle.root.meta.cwd !== undefined ? { cwd: bundle.root.meta.cwd } : {}),
+        events: bundle.root.events.length,
+        totalEvents: bundleEventCount(bundle),
+        children: bundle.children.length,
+      },
+      bundle,
+    };
+  });
+  return {
+    manifest: {
+      format: ARCHIVE_FORMAT,
+      archiveVersion: ARCHIVE_VERSION,
+      createdAt: new Date().toISOString(),
+      exportedCount: bundles.length,
+      sessions: bundles.map((b) => b.entry),
+    },
+    bundles,
+  };
+}
+
+function loadBatchImportSource(source: string): { manifest: ArchiveManifest; bundles: ParsedArchiveBundle[] } {
+  const abs = resolve(source);
+  const st = statSync(abs);
+  if (st.isDirectory()) return loadBatchImportDirectory(abs);
+  return parseSessionArchive(readFileSync(abs));
+}
+
+async function cmdBatchExport(positionals: string[], values: CliValues): Promise<void> {
+  const outRaw = typeof values.out === 'string' ? values.out.trim() : '';
+  if (!outRaw) fail('批量导出需要 --out <backup.zip|目录>');
+
+  const bundles: IrBundle[] = [];
+  const warnings: ArchiveWarning[] = [];
+
+  if (positionals.length > 0) {
+    for (const spec of positionals) {
+      try {
+        bundles.push(await loadBundle(spec));
+      } catch (err) {
+        warnings.push({ reason: spec + ': ' + (err as Error).message });
+      }
+    }
+  } else {
+    const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
+    const home = typeof values.home === 'string' ? values.home : undefined;
+    if (home !== undefined && agentFilter === undefined) {
+      fail('--home 需要配合 --agent 使用（各 agent 的数据根目录规则不同）');
+    }
+    let limit = 0;
+    if (typeof values.limit === 'string') {
+      const parsedLimit = Number(values.limit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 0) fail('--limit 需要非负整数（0 表示不截断）');
+      limit = parsedLimit;
+    }
+    const homes = home !== undefined && agentFilter !== undefined ? ({ [agentFilter]: home } as Partial<Record<AgentId, string>>) : undefined;
+    const listRes = await listAllSessions({
+      agents: agentFilter === undefined ? undefined : [agentFilter],
+      homes,
+      limit,
+    });
+    for (const w of listRes.warnings) warnings.push({ reason: w });
+
+    const cwdFilter = typeof values.cwd === 'string' && values.cwd.trim().length > 0 ? values.cwd.trim() : undefined;
+    const targets = listRes.sessions.filter(
+      (s) => !s.parentSessionId && (cwdFilter === undefined || matchesCwdPrefix(s.cwd, cwdFilter)),
+    );
+    for (const row of targets) {
+      const srcAdapter = await getAdapter(row.agent);
+      if (!srcAdapter?.read) {
+        warnings.push({
+          agent: row.agent,
+          sessionId: row.sessionId,
+          ...(row.title !== undefined ? { title: row.title } : {}),
+          reason: row.agent + ' 暂不支持读取，已跳过',
+        });
+        continue;
+      }
+      try {
+        const bundle = await readTargetBundle(row.agent, row.sessionId, row.nativePath, home);
+        bundles.push(bundle);
+      } catch (err) {
+        warnings.push({
+          agent: row.agent,
+          sessionId: row.sessionId,
+          ...(row.title !== undefined ? { title: row.title } : {}),
+          ...(row.nativePath !== undefined ? { nativePath: row.nativePath } : {}),
+          reason: (err as Error).message,
+        });
+      }
+    }
+  }
+
+  if (bundles.length === 0) {
+    fail('没有可批量导出的会话' + (warnings.length > 0 ? '（' + warnings.map((w) => w.reason).slice(0, 3).join('; ') + '）' : ''));
+  }
+
+  const outAbs = resolve(outRaw);
+  const { buffer, manifest, files } = buildSessionArchive(bundles, { warnings });
+  const isZipOut = outAbs.toLowerCase().endsWith('.zip');
+  if (isZipOut) {
+    atomicWriteFile(outAbs, buffer);
+  } else {
+    mkdirSync(outAbs, { recursive: true });
+    atomicWriteFile(join(outAbs, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    for (const file of files) {
+      atomicWriteFile(join(outAbs, file.path), file.json);
+    }
+  }
+
+  if (values.json === true) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          outPath: outAbs,
+          format: isZipOut ? 'zip' : 'dir',
+          exportedCount: manifest.exportedCount,
+          failedCount: warnings.length,
+          warnings,
+          sessions: manifest.sessions,
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return;
+  }
+
+  process.stdout.write(
+    '已批量导出 ' + manifest.exportedCount + ' 个会话到 ' + outAbs + (isZipOut ? '（.zip 归档）' : '（目录）') + '\n',
+  );
+  if (warnings.length > 0) {
+    process.stderr.write('警告（' + warnings.length + ' 条跳过/失败）:\n');
+    for (const w of warnings) process.stderr.write('  ! ' + (w.agent ? w.agent + ':' : '') + (w.sessionId ?? '') + ' ' + w.reason + '\n');
+  }
+}
+
+async function cmdBatchImport(source: string, values: CliValues, _commandName: 'push' | 'sync'): Promise<void> {
+  const to = typeof values.to === 'string' ? values.to : '';
+  if (!to) fail('批量导入需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const adapter = await getAdapter(to);
+  if (!adapter?.write) fail('不支持的目标 agent: ' + to);
+  const target = to as AgentId;
+
+  const rawDiverged = typeof values['on-diverged'] === 'string' ? values['on-diverged'].trim().toLowerCase() : undefined;
+  let divergedPolicy: 'skip' | 'fork' | 'force';
+  if (rawDiverged !== undefined) {
+    if (rawDiverged === 'skip' || rawDiverged === 'auto') divergedPolicy = 'skip';
+    else if (rawDiverged === 'fork' || rawDiverged === 'force') divergedPolicy = rawDiverged;
+    else fail('未知 --on-diverged 策略: ' + rawDiverged + '（可选 skip / fork / force）');
+  } else if (values.fork === true) {
+    divergedPolicy = 'fork';
+  } else if (values.force === true) {
+    divergedPolicy = 'force';
+  } else {
+    divergedPolicy = 'skip';
+  }
+
+  const versionDrift = checkTargetVersionDrift(target, values);
+  const loaded = loadBatchImportSource(source);
+  if (loaded.bundles.length === 0) fail('归档内没有任何会话可导入');
+
+  const remap = extractCwdRemap(values);
+  const optsBase = commonTargetOptions(values);
+  const stateHome = typeof values.state === 'string' ? values.state : undefined;
+  const targetHome = typeof optsBase.home === 'string' ? optsBase.home : undefined;
+  const dryRun = Boolean(values['dry-run']);
+  const registry = loadRegistry(stateHome);
+
+  const batchHandle: BatchBackupHandle | undefined = dryRun
+    ? undefined
+    : beginBatchBackup({
+        stateHome,
+        target,
+        targetHome,
+        includeRegistry: true,
+        caveats: buildBackupCaveats(target, optsBase),
+        archivePath: resolve(source),
+      });
+
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+  const results: Array<{
+    entryId: string;
+    sourceAgent: AgentId;
+    sourceSessionId: string;
+    title?: string;
+    originalCwd?: string;
+    remappedCwd?: string;
+    status: 'written' | 'dry-run' | 'skipped-up-to-date' | 'skipped-diverged' | 'failed';
+    decision: string;
+    targetId?: string;
+    paths?: string[];
+    error?: string;
+  }> = [];
+
+  for (const { entry, bundle: rawBundle } of loaded.bundles) {
+    const applied = remap ? applyCwdRemapToBundle(rawBundle, remap) : undefined;
+    const effectiveBundle = applied ? applied.bundle : rawBundle;
+    const itemOpts: Record<string, unknown> = { ...optsBase, stateHome };
+    if (applied) {
+      if (applied.remappedCwd !== undefined) itemOpts.cwd = applied.remappedCwd;
+      else delete itemOpts.cwd;
+    } else if (typeof itemOpts.cwd !== 'string' && effectiveBundle.root.meta.cwd !== undefined) {
+      itemOpts.cwd = effectiveBundle.root.meta.cwd;
+    }
+    const remappedCwd = typeof itemOpts.cwd === 'string' ? itemOpts.cwd : effectiveBundle.root.meta.cwd;
+
+    const sourceKey = sourceKeyOf(effectiveBundle.root.source, effectiveBundle.root.id);
+    const extRef = findRef(registry, sourceKey, target);
+    if (extRef !== undefined) itemOpts.targetPath = extRef.targetPath;
+
+    try {
+      const targetIdInput = extRef?.targetId ?? (typeof itemOpts.id === 'string' ? itemOpts.id : undefined);
+      const preview = await writeTarget(target, effectiveBundle, itemOpts, targetIdInput, true);
+      const current = await countTarget(target, preview, itemOpts);
+      const decision: SyncDecision = planSync({
+        ref: extRef,
+        source: { head: effectiveBundle.root.head, events: effectiveBundle.root.events.length },
+        target: { exists: current.exists, units: current.units },
+      });
+
+      if (decision.kind === 'up-to-date') {
+        skipped += 1;
+        results.push({
+          entryId: entry.id,
+          sourceAgent: entry.sourceAgent,
+          sourceSessionId: entry.sessionId,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+          ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+          status: 'skipped-up-to-date',
+          decision: decision.kind,
+          ...(extRef?.targetId !== undefined ? { targetId: extRef.targetId } : {}),
+        });
+        continue;
+      }
+
+      const diverged = decision.kind === 'diverged';
+      if (diverged && divergedPolicy === 'skip') {
+        skipped += 1;
+        results.push({
+          entryId: entry.id,
+          sourceAgent: entry.sourceAgent,
+          sourceSessionId: entry.sessionId,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+          ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+          status: 'skipped-diverged',
+          decision: decision.kind,
+          ...(extRef?.targetId !== undefined ? { targetId: extRef.targetId } : {}),
+        });
+        continue;
+      }
+
+      if (dryRun) {
+        succeeded += 1;
+        results.push({
+          entryId: entry.id,
+          sourceAgent: entry.sourceAgent,
+          sourceSessionId: entry.sessionId,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+          ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+          status: 'dry-run',
+          decision: decision.kind,
+          targetId: preview.targetId,
+          paths: preview.paths,
+        });
+        continue;
+      }
+
+      const useFork = diverged && divergedPolicy === 'fork';
+      const lockedId = useFork ? undefined : targetIdInput;
+      const lockedOpts: Record<string, unknown> = { ...itemOpts };
+      if (useFork) {
+        delete lockedOpts.targetPath;
+        delete lockedOpts.id;
+      }
+      const lockedPreview = useFork
+        ? await writeTarget(target, effectiveBundle, lockedOpts, undefined, true)
+        : preview;
+      const finalId = useFork ? lockedPreview.targetId : (lockedId ?? lockedPreview.targetId);
+      lockedOpts.id = finalId;
+      lockedOpts.dryRun = false;
+      if ((target === 'codex' || target === 'step-code') && typeof lockedOpts.targetPath !== 'string' && lockedPreview.paths[0]) {
+        lockedOpts.targetPath = lockedPreview.paths[0];
+      }
+      if (target === 'cursor') {
+        lockedOpts.confirmReal = Boolean(values['confirm-real']);
+        if (!useFork && extRef !== undefined) lockedOpts.allowOverwrite = true;
+        if (lockedOpts.backupDir === undefined) lockedOpts.backupDir = batchHandle!.cursorBackupDir;
+      }
+      if (target === 'qoder' && !useFork && extRef !== undefined) {
+        lockedOpts.overwrite = true;
+      }
+
+      const plannedPaths =
+        target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
+      batchHandle!.snapshotPaths(plannedPaths);
+
+      const outcome = await adapter.write(effectiveBundle, lockedOpts);
+      const writtenPath = outcome.paths[0] ? resolve(outcome.paths[0]) : '';
+      let targetIrEvents: number | undefined;
+      let targetIrHead: string | null | undefined;
+      let targetIrHeadHash: string | null | undefined;
+      if (target !== 'antigravity' || outcome.report.delivery === 'api') {
+        try {
+          const readBack = await readTargetBundle(target, outcome.targetId, writtenPath, targetHome);
+          targetIrEvents = readBack.root.events.length;
+          targetIrHead = readBack.root.head;
+          targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+        } catch {
+          // ignore
+        }
+      }
+
+      upsertRef(registry, {
+        sourceKey,
+        target,
+        targetId: outcome.targetId,
+        targetPath: writtenPath,
+        unit: outcome.unit,
+        targetUnits: outcome.units,
+        sourceEvents: effectiveBundle.root.events.length,
+        sourceHead: effectiveBundle.root.head,
+        updatedAt: new Date().toISOString(),
+        sourceAgent: effectiveBundle.root.source.agent,
+        ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
+        ...(targetHome !== undefined ? { targetHome } : {}),
+        ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
+        ...(targetIrHead !== undefined ? { targetIrHead } : {}),
+        ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+      });
+      saveRegistry(registry, stateHome);
+
+      const cursorInfo: CursorUndoInfo | undefined =
+        target === 'cursor'
+          ? {
+              dbPath: outcome.paths[0] ?? '',
+              composerId: outcome.targetId,
+              ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
+            }
+          : undefined;
+      const actualPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(outcome);
+      batchHandle!.recordItem({
+        sourceKey,
+        sourceAgent: effectiveBundle.root.source.agent,
+        ...(effectiveBundle.root.meta.title !== undefined ? { title: effectiveBundle.root.meta.title } : {}),
+        targetId: outcome.targetId,
+        actualPaths,
+        ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+        caveats: buildBackupCaveats(target, lockedOpts),
+      });
+
+      succeeded += 1;
+      results.push({
+        entryId: entry.id,
+        sourceAgent: entry.sourceAgent,
+        sourceSessionId: entry.sessionId,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+        ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+        status: 'written',
+        decision: decision.kind,
+        targetId: outcome.targetId,
+        paths: outcome.paths,
+      });
+    } catch (err) {
+      failed += 1;
+      results.push({
+        entryId: entry.id,
+        sourceAgent: entry.sourceAgent,
+        sourceSessionId: entry.sessionId,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
+        ...(remappedCwd !== undefined ? { remappedCwd } : {}),
+        status: 'failed',
+        decision: 'error',
+        error: (err as Error).message,
+      });
+    }
+  }
+
+  let backupRecord: HistoryRecord | undefined;
+  if (batchHandle) {
+    if (succeeded > 0) {
+      backupRecord = batchHandle.finalize({
+        total: loaded.bundles.length,
+        succeeded,
+        skipped,
+        failed,
+      });
+    } else {
+      batchHandle.abort();
+    }
+  }
+
+  if (failed > 0 && succeeded === 0) process.exitCode = 1;
+
+  if (values.json === true) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          target,
+          dryRun,
+          total: loaded.bundles.length,
+          succeeded,
+          skipped,
+          failed,
+          ...(backupRecord !== undefined ? { backupId: backupRecord.id } : {}),
+          ...(versionDrift !== undefined ? { versionDrift } : {}),
+          items: results,
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return;
+  }
+
+  process.stdout.write(
+    '批量导入 -> ' +
+      target +
+      (dryRun ? '  [dry-run]' : '') +
+      '：总数=' + loaded.bundles.length +
+      '，成功=' + succeeded +
+      '，跳过=' + skipped +
+      '，失败=' + failed +
+      '\n',
+  );
+  for (const item of results) {
+    const label = item.title ?? item.sourceSessionId;
+    const cwdNote =
+      item.originalCwd && item.remappedCwd && item.originalCwd !== item.remappedCwd
+        ? '  cwd: ' + item.originalCwd + ' -> ' + item.remappedCwd
+        : '';
+    process.stdout.write(
+      '  [' + item.status + '] ' + item.sourceAgent + '  ' + label + (item.targetId ? ' -> ' + item.targetId : '') + cwdNote + (item.error ? '  error=' + item.error : '') + '\n',
+    );
+  }
+  if (backupRecord) {
+    process.stdout.write('\nbackup      ' + backupRecord.id + '  (可用 sessionport undo 一键撤销整批)\n');
+  }
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const command = argv[0];
@@ -1517,6 +2289,9 @@ async function main(): Promise<void> {
     args: rest,
     allowPositionals: true,
     options: {
+      all: { type: 'boolean' },
+      'map-cwd': { type: 'string', multiple: true },
+      'on-diverged': { type: 'string' },
       to: { type: 'string' },
       out: { type: 'string' },
       agent: { type: 'string' },
@@ -1569,7 +2344,7 @@ async function main(): Promise<void> {
       'no-version-check': { type: 'boolean' },
     },
   });
-  const values = parsed.values as Record<string, string | boolean | undefined>;
+  const values = parsed.values as CliValues;
   const positionals = parsed.positionals;
 
   if (command === 'inspect') {
@@ -1581,13 +2356,21 @@ async function main(): Promise<void> {
     for (const child of bundle.children) printNotices(child.session.notices);
     return;
   }
-  if (command === 'pull') {
+  if (command === 'pull' || command === 'export') {
+    const isBatch =
+      values.all === true ||
+      (positionals.length === 0 && typeof values.agent === 'string') ||
+      positionals.length > 1;
+    if (isBatch) {
+      await cmdBatchExport(positionals, values);
+      return;
+    }
     const source = positionals[0];
-    if (!source) fail('pull 需要 <source>');
+    if (!source) fail(command + ' 需要 <source>（或传 --all / --agent <agent> 进行批量导出）');
     const bundle = await loadBundle(source);
     const body = JSON.stringify(bundle, null, 2);
     if (typeof values.out === 'string') {
-      writeFileSync(values.out, body + '\n', 'utf8');
+      atomicWriteFile(values.out, body + '\n');
       process.stdout.write('IR 已写入 ' + resolve(values.out) + '（' + bundleEventCount(bundle) + ' 事件）\n');
     } else {
       process.stdout.write(body + '\n');

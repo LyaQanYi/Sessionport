@@ -5,13 +5,21 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  exportSessionToFile,
+  exportSessionsToArchive,
   getDoctorReport,
+  inspectImportArchive,
+  inspectIrFile,
   listBackups,
   listSessions,
+  previewImportArchive,
+  previewImportFile,
   previewMergeBack,
   previewMigration,
   readSession,
   readableAgents,
+  runImportArchive,
+  runImportFile,
   runMergeBack,
   runMigration,
   undoBackup,
@@ -19,8 +27,11 @@ import {
 } from '../src/main/services.ts';
 
 test('capabilities：可读/可写 agent 列表', () => {
-  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'workbuddy'].sort());
-  assert.deepEqual(writableAgents().sort(), ['antigravity', 'claude-code', 'command-code', 'codex', 'cursor', 'dsh', 'opencode', 'qoder'].sort());
+  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'step-code', 'workbuddy'].sort());
+  assert.deepEqual(
+    writableAgents().sort(),
+    ['antigravity', 'claude-code', 'claude-desktop', 'command-code', 'codex', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'step-code', 'workbuddy'].sort(),
+  );
 });
 
 test('listSessions 返回结构合法的行（无会话时也应是空数组）', async () => {
@@ -477,14 +488,584 @@ test('antigravity：桌面端 claude-code -> antigravity handoffOnly 迁移与 u
   }
 });
 
-test('getDoctorReport：返回全部 11 个 harness 的基线状态并支持缓存刷新', () => {
+test('getDoctorReport：返回全部 12 个 harness 的基线状态并支持缓存刷新', () => {
   const report = getDoctorReport({ sessionportVersion: '0.1.15', refresh: true });
   assert.equal(report.sessionportVersion, '0.1.15');
-  assert.equal(report.entries.length, 11);
+  assert.equal(report.entries.length, 12);
   for (const entry of report.entries) {
     assert.ok(entry.verifiedLabel.length > 0);
     assert.ok(['match', 'newer', 'older', 'unknown', 'not-installed'].includes(entry.status));
   }
   const cached = getDoctorReport({ sessionportVersion: '0.1.15' });
   assert.equal(cached.generatedAt, report.generatedAt);
+});
+
+test('step-code：桌面端 claude-code -> step-code 迁移、回读、merge-back 与 undo', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-stepcode-'));
+  try {
+    const claudeId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const repoDir = join(dir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    const claudePath = join(dir, 'claude-src', 'projects', '-tmp-repo', claudeId + '.jsonl');
+    mkdirSync(dirname(claudePath), { recursive: true });
+    writeFileSync(
+      claudePath,
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          timestamp: '2026-12-01T08:00:00Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'user', content: 'Inspect package.json' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          timestamp: '2026-12-01T08:00:02Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'package.json', offset: 1, limit: 10 } }],
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'a1',
+          timestamp: '2026-12-01T08:00:03Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '{"name":"demo"}' }],
+          },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'u2',
+          timestamp: '2026-12-01T08:00:04Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Done reading.' }] },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const stateHome = join(dir, 'state');
+    const stepHome = join(dir, 'step-home');
+
+    const preview = await previewMigration('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'step-code', {
+      stateHome,
+      home: stepHome,
+      register: true,
+    });
+    assert.equal(preview.target, 'step-code');
+    assert.ok(preview.losses.some((l) => l.code === 'step-code.tool-normalized'));
+
+    const migrated = await runMigration('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'step-code', {
+      stateHome,
+      home: stepHome,
+      register: true,
+    });
+    assert.equal(migrated.target, 'step-code');
+    assert.equal(migrated.paths.length, 1);
+    const stepFile = migrated.paths[0]!;
+    assert.ok(existsSync(stepFile));
+    assert.ok(existsSync(join(stepHome, 'agent', 'web-workspaces.json')));
+
+    const read = await readSession('step-code', { nativePath: stepFile, sessionId: migrated.sessionId });
+    assert.equal(read.agent, 'step-code');
+    assert.ok(read.events.some((e) => e.kind === 'tool_call' && e.toolName === 'read'));
+
+    // 模拟在 Step Code 里续写一轮，再测试 merge-back 回写到 Claude Code
+    const existing = readFileSync(stepFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { id?: string });
+    const tailId = existing[existing.length - 1]!.id!;
+    appendFileSync(
+      stepFile,
+      [
+        JSON.stringify({
+          type: 'message',
+          id: 'scnew001',
+          parentId: tailId,
+          timestamp: '2026-12-01T08:05:00.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'Continue in Step Code' }], timestamp: 1796112300000 },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'scnew002',
+          parentId: 'scnew001',
+          timestamp: '2026-12-01T08:05:01.000Z',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Continued response.' }], stopReason: 'stop', timestamp: 1796112301000 },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mbPreview = await previewMergeBack('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'step-code', {
+      stateHome,
+      home: join(dir, 'claude-src'),
+      targetHome: stepHome,
+    });
+    assert.equal(mbPreview.decision, 'fast-forward');
+    assert.equal(mbPreview.deltaEvents, 2);
+
+    const mbResult = await runMergeBack('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'step-code', {
+      stateHome,
+      home: join(dir, 'claude-src'),
+      targetHome: stepHome,
+    });
+    assert.equal(mbResult.mergedEvents, 2);
+    assert.ok(readFileSync(claudePath, 'utf8').includes('Continued response.'));
+
+    assert.ok(migrated.backupId);
+    const undoneMb = await undoBackup(mbResult.backupId!, { stateHome });
+    assert.equal(undoneMb.opId, mbResult.backupId);
+    assert.equal(readFileSync(claudePath, 'utf8').includes('Continued response.'), false);
+
+    const undoneMigrate = await undoBackup(migrated.backupId, { stateHome });
+    assert.equal(undoneMigrate.opId, migrated.backupId);
+    assert.equal(existsSync(stepFile), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('kimi-code & claude-desktop：桌面端迁移、merge-back 与多文件 undo 全链路', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-kimi-cd-'));
+  try {
+    const repoDir = join(dir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    const claudeId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const claudePath = join(dir, 'claude-src', 'projects', '-tmp-repo', claudeId + '.jsonl');
+    mkdirSync(dirname(claudePath), { recursive: true });
+    writeFileSync(
+      claudePath,
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          timestamp: '2026-12-03T01:00:00Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'user', content: '检查构建配置' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          timestamp: '2026-12-03T01:00:02Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'tsconfig.json', offset: 1, limit: 15 } }],
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'a1',
+          timestamp: '2026-12-03T01:00:03Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '{}' }],
+          },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'u2',
+          timestamp: '2026-12-03T01:00:04Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'assistant', content: [{ type: 'text', text: '检查完成。' }] },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const stateHome = join(dir, 'state');
+
+    // A) 迁移到 claude-desktop -> 在目标侧迁移回/向 kimi-code -> merge-back 回写 claude-desktop 并验证双文件 undo
+    const cdHome = join(dir, 'Claude-3p');
+    const cdMigrated = await runMigration('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'claude-desktop', {
+      stateHome,
+      home: cdHome,
+      cwd: repoDir,
+      title: '桌面端代码对话',
+    });
+    assert.equal(cdMigrated.target, 'claude-desktop');
+    assert.equal(cdMigrated.paths.length, 2);
+    const cdJsonl = cdMigrated.paths[0]!;
+    const cdMeta = cdMigrated.paths[1]!;
+    assert.ok(existsSync(cdJsonl));
+    assert.ok(existsSync(cdMeta));
+    const cdMetaBefore = readFileSync(cdMeta, 'utf8');
+
+    const cdRead = await readSession('claude-desktop', { nativePath: cdJsonl, sessionId: cdMigrated.sessionId });
+    assert.equal(cdRead.agent, 'claude-desktop');
+    assert.equal(cdRead.title, '桌面端代码对话');
+
+    // B) 从 claude-desktop 迁移到 kimi-code（写实盘）
+    const kimiHomeDir = join(dir, '.kimi-code');
+    const kimiMigrated = await runMigration('claude-desktop', { nativePath: cdJsonl, sessionId: cdMigrated.sessionId }, 'kimi-code', {
+      stateHome,
+      home: kimiHomeDir,
+      cwd: repoDir,
+      register: true,
+    });
+    assert.equal(kimiMigrated.target, 'kimi-code');
+    const kimiStatePath = kimiMigrated.paths[0]!;
+    const kimiWirePath = kimiMigrated.paths[1]!;
+    assert.ok(existsSync(kimiStatePath));
+    assert.ok(existsSync(kimiWirePath));
+    assert.ok(existsSync(join(kimiHomeDir, 'session_index.jsonl')));
+    assert.ok(existsSync(join(kimiHomeDir, 'projects.json')));
+
+    const kimiRead = await readSession('kimi-code', { nativePath: kimiStatePath, sessionId: kimiMigrated.sessionId });
+    assert.equal(kimiRead.agent, 'kimi-code');
+    assert.ok(kimiRead.events.some((e) => e.kind === 'tool_call' && e.toolName === 'Read'));
+
+    // C) 模拟在 Kimi Code 里新增一轮，merge-back 回写到 claude-desktop，验证双文件更新与 undo 字节还原
+    appendFileSync(
+      kimiWirePath,
+      [
+        JSON.stringify({
+          type: 'turn.prompt',
+          promptId: 'msg_km_new',
+          turnId: 2,
+          agentId: 'main',
+          userInput: '补充一项检查',
+          time: Date.parse('2026-12-03T01:10:00Z'),
+        }),
+        JSON.stringify({
+          type: 'context.append_message',
+          message: { id: 'msg_km_new', role: 'user', content: [{ type: 'text', text: '补充一项检查' }] },
+          time: Date.parse('2026-12-03T01:10:00Z'),
+        }),
+        JSON.stringify({
+          type: 'context.append_loop_event',
+          event: { type: 'content.part', turnId: 2, part: { type: 'text', text: '补充检查已完成。' } },
+          time: Date.parse('2026-12-03T01:10:05Z'),
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mbCd = await runMergeBack('claude-desktop', { nativePath: cdJsonl, sessionId: cdMigrated.sessionId }, 'kimi-code', {
+      stateHome,
+      home: cdHome,
+      targetHome: kimiHomeDir,
+    });
+    assert.equal(mbCd.mergedEvents, 2);
+    assert.ok(readFileSync(cdJsonl, 'utf8').includes('补充检查已完成。'));
+    assert.notEqual(readFileSync(cdMeta, 'utf8'), cdMetaBefore);
+
+    // undo merge-back 后 .jsonl 与 local_*.json 都回到合并前状态
+    const undoneMbCd = await undoBackup(mbCd.backupId!, { stateHome });
+    assert.equal(undoneMbCd.opId, mbCd.backupId);
+    assert.equal(readFileSync(cdJsonl, 'utf8').includes('补充检查已完成。'), false);
+    assert.equal(readFileSync(cdMeta, 'utf8'), cdMetaBefore);
+
+    // D) 再从 claude-code (target) 续写并通过 merge-back 写入 kimi-code (source)，验证 kimi 双文件 undo
+    const kimiStateBefore = readFileSync(kimiStatePath, 'utf8');
+    const kimiSessionDir = dirname(kimiStatePath);
+    const reverseRef = await runMigration('kimi-code', { nativePath: kimiSessionDir, sessionId: kimiMigrated.sessionId }, 'claude-code', {
+      stateHome,
+      home: join(dir, 'claude-target'),
+      cwd: repoDir,
+    });
+    const reverseClaudeJsonl = reverseRef.paths[0]!;
+    const existingRows = readFileSync(reverseClaudeJsonl, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { uuid?: string });
+    const tailUuid = existingRows.at(-1)?.uuid ?? null;
+    appendFileSync(
+      reverseClaudeJsonl,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u_km_back_1',
+          parentUuid: tailUuid,
+          sessionId: reverseRef.sessionId,
+          timestamp: '2026-12-03T01:20:00Z',
+          cwd: repoDir,
+          version: '2.1.303',
+          gitBranch: '',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: [{ type: 'text', text: '回写到 Kimi 的新追问' }] },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a_km_back_1',
+          parentUuid: 'u_km_back_1',
+          sessionId: reverseRef.sessionId,
+          timestamp: '2026-12-03T01:20:05Z',
+          cwd: repoDir,
+          version: '2.1.303',
+          gitBranch: '',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'msg_back_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5',
+            content: [{ type: 'text', text: '已安全合并回 Kimi wire。' }],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mbKimi = await runMergeBack('kimi-code', { nativePath: kimiSessionDir, sessionId: kimiMigrated.sessionId }, 'claude-code', {
+      stateHome,
+      home: kimiHomeDir,
+      targetHome: join(dir, 'claude-target'),
+    });
+    assert.equal(mbKimi.mergedEvents, 2);
+    assert.ok(readFileSync(kimiWirePath, 'utf8').includes('已安全合并回 Kimi wire。'));
+
+    await undoBackup(mbKimi.backupId!, { stateHome });
+    assert.equal(readFileSync(kimiWirePath, 'utf8').includes('已安全合并回 Kimi wire。'), false);
+    assert.equal(readFileSync(kimiStatePath, 'utf8'), kimiStateBefore);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('portable .ir.json：导出 -> 校验/报错 -> previewImportFile -> 导入 workbuddy & kimi-code 并支持 undo', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-ir-file-'));
+  try {
+    const repoDir = join(dir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    const claudeId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const claudePath = join(dir, 'claude-src', 'projects', '-tmp-repo', claudeId + '.jsonl');
+    mkdirSync(dirname(claudePath), { recursive: true });
+    writeFileSync(
+      claudePath,
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          timestamp: '2026-12-03T02:00:00Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'user', content: '检查构建并整理清单' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          timestamp: '2026-12-03T02:00:02Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_ir_1', name: 'Read', input: { file_path: 'package.json', offset: 1, limit: 10 } }],
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'a1',
+          timestamp: '2026-12-03T02:00:03Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_ir_1', content: '{"name":"sessionport"}' }],
+          },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'u2',
+          timestamp: '2026-12-03T02:00:04Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'assistant', content: [{ type: 'text', text: '清单已整理。' }] },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const irFile = join(dir, 'exports', 'portable.ir.json');
+    const exported = await exportSessionToFile('claude-code', { nativePath: claudePath, sessionId: claudeId }, irFile);
+    assert.equal(exported.sourceAgent, 'claude-code');
+    assert.equal(exported.sessionId, claudeId);
+    assert.ok(exported.events >= 2);
+    assert.ok(existsSync(irFile));
+
+    const inspected = await inspectIrFile(irFile);
+    assert.equal(inspected.sourceAgent, 'claude-code');
+    assert.equal(inspected.sessionId, claudeId);
+    assert.ok(inspected.events >= 2);
+    assert.ok(inspected.irVersion.length > 0);
+
+    const invalidFile = join(dir, 'exports', 'broken.json');
+    writeFileSync(invalidFile, '{"foo":"bar"}\n', 'utf8');
+    await assert.rejects(
+      () => inspectIrFile(invalidFile),
+      (err: unknown) => (err as { code?: string }).code === 'importFile.invalid',
+    );
+
+    const stateHome = join(dir, 'state');
+    const wbHome = join(dir, 'workbuddy-home');
+    const wbPreview = await previewImportFile(irFile, 'workbuddy', { home: wbHome, stateHome, cwd: repoDir, register: true });
+    assert.equal(wbPreview.sync.decision, 'fresh');
+    assert.equal(wbPreview.source.agent, 'claude-code');
+    assert.equal(wbPreview.target, 'workbuddy');
+
+    const wbRun = await runImportFile(irFile, 'workbuddy', { home: wbHome, stateHome, cwd: repoDir, register: true });
+    assert.equal(wbRun.target, 'workbuddy');
+    assert.equal(wbRun.refused, undefined);
+    assert.ok(wbRun.backupId);
+    assert.ok(wbRun.paths.length >= 1);
+    assert.ok(existsSync(wbRun.paths[0]!));
+
+    const wbRead = await readSession('workbuddy', { nativePath: wbRun.paths[0]!, sessionId: wbRun.sessionId });
+    assert.equal(wbRead.agent, 'workbuddy');
+    assert.ok(wbRead.events.some((e) => e.kind === 'message' && e.role === 'user' && e.text?.includes('检查构建并整理清单')));
+    assert.ok(wbRead.events.some((e) => e.kind === 'tool_call' && e.toolName === 'Read'));
+
+    await undoBackup(wbRun.backupId!, { stateHome });
+    assert.equal(existsSync(wbRun.paths[0]!), false);
+
+    const kimiHome = join(dir, 'kimi-home');
+    const kimiRun = await runImportFile(irFile, 'kimi-code', { home: kimiHome, stateHome, cwd: repoDir, register: true });
+    assert.equal(kimiRun.target, 'kimi-code');
+    assert.equal(kimiRun.refused, undefined);
+    assert.ok(kimiRun.paths.length >= 1);
+    assert.ok(existsSync(kimiRun.paths[0]!));
+    const kimiRead = await readSession('kimi-code', { nativePath: kimiRun.paths[0]!, sessionId: kimiRun.sessionId });
+    assert.equal(kimiRead.agent, 'kimi-code');
+    assert.ok(kimiRead.events.some((e) => e.kind === 'message' && e.role === 'assistant' && e.text?.includes('清单已整理。')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('batch .zip + cwdRemap + atomic batch undo：多会话归档导出 -> 预检 -> 批量导入 workbuddy -> 幂等跳过 -> 单次整批回滚', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-batch-zip-'));
+  try {
+    const oldPrefix = join(dir, 'old-machine');
+    const newPrefix = join(dir, 'new-machine');
+    const oldProjA = join(oldPrefix, 'proj-a');
+    const oldProjB = join(oldPrefix, 'proj-b');
+    const newProjA = join(newPrefix, 'proj-a');
+    const newProjB = join(newPrefix, 'proj-b');
+    mkdirSync(oldProjA, { recursive: true });
+    mkdirSync(oldProjB, { recursive: true });
+    mkdirSync(newProjA, { recursive: true });
+    mkdirSync(newProjB, { recursive: true });
+
+    const seedClaude = (id: string, cwd: string, prompt: string, reply: string): string => {
+      const p = join(dir, 'claude-src', 'projects', id, id + '.jsonl');
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(
+        p,
+        [
+          { type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-12-03T03:00:00Z', cwd, sessionId: id, message: { role: 'user', content: prompt } },
+          { type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-12-03T03:00:02Z', cwd, sessionId: id, message: { role: 'assistant', content: [{ type: 'text', text: reply }] } },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+      return p;
+    };
+
+    const idA = '11111111-1111-4111-8111-111111111111';
+    const idB = '22222222-2222-4222-8222-222222222222';
+    const pathA = seedClaude(idA, oldProjA, '任务 A', '回复 A');
+    const pathB = seedClaude(idB, oldProjB, '任务 B', '回复 B');
+
+    const archiveFile = join(dir, 'exports', 'bundle.zip');
+    const exported = await exportSessionsToArchive(
+      [
+        { agent: 'claude-code', nativePath: pathA, sessionId: idA, title: 'Proj A' },
+        { agent: 'claude-code', nativePath: pathB, sessionId: idB, title: 'Proj B' },
+      ],
+      archiveFile,
+    );
+    assert.equal(exported.exportedCount, 2);
+    assert.equal(exported.failedCount, 0);
+    assert.equal(existsSync(archiveFile), true);
+
+    const info = await inspectImportArchive(archiveFile);
+    assert.equal(info.manifest.sessions.length, 2);
+    assert.deepEqual([...info.uniqueCwds].sort(), [oldProjA, oldProjB].sort());
+
+    const stateHome = join(dir, 'state');
+    const wbHome = join(dir, 'wb-home');
+    const cwdRemap = { rules: [{ from: oldPrefix, to: newPrefix }] };
+
+    const preview = await previewImportArchive(archiveFile, 'workbuddy', { home: wbHome, stateHome, cwdRemap });
+    assert.equal(preview.total, 2);
+    assert.equal(preview.willWriteCount, 2);
+    assert.equal(preview.divergedCount, 0);
+    assert.deepEqual(preview.items.map((i) => i.remappedCwd).sort(), [newProjA, newProjB].sort());
+
+    const runRes = await runImportArchive(archiveFile, 'workbuddy', { home: wbHome, stateHome, cwdRemap, register: true });
+    assert.equal(runRes.succeeded, 2);
+    assert.equal(runRes.skipped, 0);
+    assert.equal(runRes.failed, 0);
+    assert.ok(runRes.backupId);
+
+    for (const item of runRes.items) {
+      assert.equal(item.status, 'written');
+      assert.ok(existsSync(item.paths[0]!));
+      const readBack = await readSession('workbuddy', { nativePath: item.paths[0]!, sessionId: item.targetId });
+      assert.equal(readBack.cwd, item.remappedCwd);
+      assert.ok(readBack.cwd?.startsWith(newPrefix));
+    }
+
+    // 校验历史记录包含 batch-import 与两条明细
+    const backups = listBackups(stateHome);
+    const batchRecord = backups.find((b) => b.id === runRes.backupId);
+    assert.equal(batchRecord?.action, 'batch-import');
+    assert.equal(batchRecord?.batch?.succeeded, 2);
+    assert.equal(batchRecord?.batch?.items.length, 2);
+
+    // 重复导入同一 .zip 应幂等跳过
+    const secondRun = await runImportArchive(archiveFile, 'workbuddy', { home: wbHome, stateHome, cwdRemap });
+    assert.equal(secondRun.succeeded, 0);
+    assert.equal(secondRun.skipped, 2);
+    assert.equal(secondRun.backupId, undefined);
+
+    // 单次 undo 应删除整批写入的所有文件并清空/恢复 registry
+    const undone = await undoBackup(runRes.backupId!, { stateHome });
+    assert.equal(undone.opId, runRes.backupId);
+    assert.equal(existsSync(runRes.items[0]!.paths[0]!), false);
+    assert.equal(existsSync(runRes.items[1]!.paths[0]!), false);
+
+    // 顺带验证单文件 .ir.json 导入也支持 cwdRemap
+    const singleIr = join(dir, 'exports', 'single.ir.json');
+    await exportSessionToFile('claude-code', { nativePath: pathA, sessionId: idA }, singleIr);
+    const singleRun = await runImportFile(singleIr, 'workbuddy', { home: wbHome, stateHome, cwdRemap });
+    assert.equal(singleRun.refused, undefined);
+    const singleRead = await readSession('workbuddy', { nativePath: singleRun.paths[0]!, sessionId: singleRun.sessionId });
+    assert.equal(singleRead.cwd, newProjA);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

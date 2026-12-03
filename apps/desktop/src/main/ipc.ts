@@ -1,28 +1,38 @@
-import { app, ipcMain, shell } from 'electron';
+import { app, dialog, ipcMain, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 
 import { officialAppLaunchTarget } from '@sessionport/core';
 import { AppError } from './errors.ts';
 import {
   detectHomes,
+  exportSessionToFile,
+  exportSessionsToArchive,
   getDoctorReport,
+  inspectImportArchive,
+  inspectIrFile,
   listBackups,
   listSessions,
   officialImports,
   officialVerify,
   pathsInfo,
+  previewImportArchive,
+  previewImportFile,
   previewMergeBack,
   previewMigration,
   readSession,
   readableAgents,
+  runImportArchive,
+  runImportFile,
   runMergeBack,
   runMigration,
   undoBackup,
   writableAgents,
 } from './services.ts';
-import type { MergeBackOptions, MigrationOptions } from './services.ts';
+import type { BatchImportOptions, MergeBackOptions, MigrationOptions } from './services.ts';
 
 const agentSchema = z.enum([
   'claude-code',
@@ -36,14 +46,20 @@ const agentSchema = z.enum([
   'qoder',
   'workbuddy',
   'antigravity',
+  'step-code',
 ]);
 
-const migrateInputSchema = z.object({
-  agent: agentSchema,
-  nativePath: z.string().optional(),
-  sessionId: z.string().optional(),
+const cwdRemapSchema = z.object({
+  rules: z.array(z.object({ from: z.string(), to: z.string() })).optional(),
+  overrideCwd: z.string().optional(),
+  mode: z.enum(['fallback', 'override-all']).optional(),
+});
+
+const migrateTargetOptionsShape = {
   target: agentSchema,
   home: z.string().optional(),
+  cwd: z.string().optional(),
+  cwdRemap: cwdRemapSchema.optional(),
   model: z.string().optional(),
   register: z.boolean().optional(),
   includeChildren: z.boolean().optional(),
@@ -60,11 +76,36 @@ const migrateInputSchema = z.object({
   csrfToken: z.string().optional(),
   projectId: z.string().optional(),
   maxChars: z.number().int().positive().optional(),
+};
+
+const migrateInputSchema = z.object({
+  agent: agentSchema,
+  nativePath: z.string().optional(),
+  sessionId: z.string().optional(),
+  ...migrateTargetOptionsShape,
 });
 
-function extractMigrationOptions(input: z.infer<typeof migrateInputSchema>): MigrationOptions {
+const fileMigrateInputSchema = z.object({
+  filePath: z.string().min(1),
+  ...migrateTargetOptionsShape,
+});
+
+const archiveMigrateInputSchema = z.object({
+  filePath: z.string().min(1),
+  entryIds: z.array(z.string()).optional(),
+  ...migrateTargetOptionsShape,
+});
+
+function extractMigrationOptions(
+  input:
+    | z.infer<typeof migrateInputSchema>
+    | z.infer<typeof fileMigrateInputSchema>
+    | z.infer<typeof archiveMigrateInputSchema>,
+): MigrationOptions {
   return {
     home: input.home,
+    cwd: input.cwd,
+    cwdRemap: input.cwdRemap,
     model: input.model,
     register: input.register,
     includeChildren: input.includeChildren,
@@ -116,8 +157,37 @@ const channelSchemas = {
     /** 读子代理会话时传 IR child session id（不传则读根会话） */
     childId: z.string().optional(),
   }),
+  'sessions:exportFile': z.object({
+    agent: agentSchema,
+    nativePath: z.string().optional(),
+    sessionId: z.string().optional(),
+    defaultFileName: z.string().optional(),
+    outPath: z.string().optional(),
+  }),
+  'sessions:exportArchive': z.object({
+    items: z
+      .array(
+        z.object({
+          agent: agentSchema,
+          nativePath: z.string().optional(),
+          sessionId: z.string().optional(),
+          title: z.string().optional(),
+        }),
+      )
+      .min(1),
+    defaultFileName: z.string().optional(),
+    outPath: z.string().optional(),
+  }),
+  'sessions:inspectFile': z.object({ filePath: z.string().min(1) }),
+  'sessions:inspectArchive': z.object({ filePath: z.string().min(1) }),
+  'dialog:pickIrFile': z.object({}).default({}),
+  'dialog:pickDirectory': z.object({}).default({}),
   'migrate:preview': migrateInputSchema,
   'migrate:run': migrateInputSchema,
+  'migrate:previewFile': fileMigrateInputSchema,
+  'migrate:runFile': fileMigrateInputSchema,
+  'migrate:previewArchive': archiveMigrateInputSchema,
+  'migrate:runArchive': archiveMigrateInputSchema,
   'migrate:mergeBackPreview': mergeBackInputSchema,
   'migrate:mergeBackRun': mergeBackInputSchema,
   'history:list': z.object({
@@ -132,7 +202,7 @@ const channelSchemas = {
   'app:capabilities': z.object({}).default({}),
   'app:paths': z.object({}).default({}),
   'app:doctor': z.object({ refresh: z.boolean().optional() }).default({}),
-  'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'workbuddy', 'antigravity', 'registry']) }),
+  'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'workbuddy', 'antigravity', 'stepCode', 'registry']) }),
   'official:list': z.object({}).default({}),
   'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
   'official:open': z.object({ target: z.enum(['zcode', 'qoder', 'cursor', 'antigravity']) }),
@@ -146,6 +216,70 @@ export function registerIpc(): void {
   ipcMain.handle('sessions:read', async (_event, payload: unknown) => wrap(() => {
     const input = channelSchemas['sessions:read'].parse(payload);
     return readSession(input.agent, { nativePath: input.nativePath, sessionId: input.sessionId }, input.limit, input.childId);
+  }));
+  ipcMain.handle('dialog:pickIrFile', async () => wrap(async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: 'Sessionport IR / Archive', extensions: ['json', 'zip'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true as const };
+    return { canceled: false as const, filePath: res.filePaths[0]! };
+  }));
+  ipcMain.handle('dialog:pickDirectory', async () => wrap(async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true as const };
+    return { canceled: false as const, dirPath: res.filePaths[0]! };
+  }));
+  ipcMain.handle('sessions:exportFile', async (_event, payload: unknown) => wrap(async () => {
+    const input = channelSchemas['sessions:exportFile'].parse(payload);
+    let outPath = input.outPath;
+    if (!outPath) {
+      const baseSlug = (input.defaultFileName ?? `${input.agent}-${input.sessionId ?? 'session'}`)
+        .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+        .replace(/^-+|-+$/gu, '')
+        .slice(0, 64) || 'session';
+      const fileName = baseSlug.endsWith('.ir.json') ? baseSlug : `${baseSlug}.ir.json`;
+      const defaultDir = app.getPath('downloads') || join(homedir(), 'Downloads');
+      const saved = await dialog.showSaveDialog({
+        defaultPath: join(defaultDir, fileName),
+        filters: [{ name: 'Sessionport IR', extensions: ['json'] }],
+      });
+      if (saved.canceled || !saved.filePath) return { canceled: true as const };
+      outPath = saved.filePath;
+    }
+    const exported = await exportSessionToFile(input.agent, { nativePath: input.nativePath, sessionId: input.sessionId }, outPath);
+    return { canceled: false as const, ...exported };
+  }));
+  ipcMain.handle('sessions:exportArchive', async (_event, payload: unknown) => wrap(async () => {
+    const input = channelSchemas['sessions:exportArchive'].parse(payload);
+    let outPath = input.outPath;
+    if (!outPath) {
+      const stamp = new Date().toISOString().slice(0, 10);
+      const baseSlug = (input.defaultFileName ?? `sessionport-backup-${stamp}`)
+        .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+        .replace(/^-+|-+$/gu, '')
+        .slice(0, 64) || 'sessionport-backup';
+      const fileName = baseSlug.endsWith('.zip') ? baseSlug : `${baseSlug}.zip`;
+      const defaultDir = app.getPath('downloads') || join(homedir(), 'Downloads');
+      const saved = await dialog.showSaveDialog({
+        defaultPath: join(defaultDir, fileName),
+        filters: [{ name: 'Sessionport Archive', extensions: ['zip'] }],
+      });
+      if (saved.canceled || !saved.filePath) return { canceled: true as const };
+      outPath = saved.filePath;
+    }
+    const exported = await exportSessionsToArchive(input.items, outPath);
+    return { canceled: false as const, ...exported };
+  }));
+  ipcMain.handle('sessions:inspectFile', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['sessions:inspectFile'].parse(payload);
+    return inspectIrFile(input.filePath);
+  }));
+  ipcMain.handle('sessions:inspectArchive', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['sessions:inspectArchive'].parse(payload);
+    return inspectImportArchive(input.filePath);
   }));
   ipcMain.handle('migrate:preview', async (_event, payload: unknown) => wrap(() => {
     const input = channelSchemas['migrate:preview'].parse(payload);
@@ -164,6 +298,30 @@ export function registerIpc(): void {
       input.target,
       extractMigrationOptions(input),
     );
+  }));
+  ipcMain.handle('migrate:previewFile', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['migrate:previewFile'].parse(payload);
+    return previewImportFile(input.filePath, input.target, extractMigrationOptions(input));
+  }));
+  ipcMain.handle('migrate:runFile', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['migrate:runFile'].parse(payload);
+    return runImportFile(input.filePath, input.target, extractMigrationOptions(input));
+  }));
+  ipcMain.handle('migrate:previewArchive', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['migrate:previewArchive'].parse(payload);
+    const opts: BatchImportOptions = {
+      ...extractMigrationOptions(input),
+      ...(input.entryIds !== undefined ? { entryIds: input.entryIds } : {}),
+    };
+    return previewImportArchive(input.filePath, input.target, opts);
+  }));
+  ipcMain.handle('migrate:runArchive', async (_event, payload: unknown) => wrap(() => {
+    const input = channelSchemas['migrate:runArchive'].parse(payload);
+    const opts: BatchImportOptions = {
+      ...extractMigrationOptions(input),
+      ...(input.entryIds !== undefined ? { entryIds: input.entryIds } : {}),
+    };
+    return runImportArchive(input.filePath, input.target, opts);
   }));
   ipcMain.handle('migrate:mergeBackPreview', async (_event, payload: unknown) => wrap(() => {
     const input = channelSchemas['migrate:mergeBackPreview'].parse(payload);

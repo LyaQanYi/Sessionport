@@ -181,6 +181,61 @@ export const enLossMessages: Record<string, string> = {
     'Subagent / swarm child sessions were summarized in the handoff document instead of creating standalone child threads',
   'antigravity.subagents-dropped':
     'Subagent / swarm child sessions were not included (enable --include-children to summarize them in the handoff)',
+
+  'step-code.image-dropped': 'An IR image reference could not be resolved or is unsupported by Step Code and was dropped',
+  'step-code.assistant-image-dropped': 'Step Code assistant messages do not support inline image blocks; dropped',
+  'step-code.invalid-timestamp': 'An IR event timestamp was not valid ISO 8601; a nearby timestamp was used instead',
+  'step-code.injected-message-dropped':
+    'Target-injected messages (runtime context, skill listings, etc.) were dropped; Step Code injects its own context',
+  'step-code.empty-message-dropped': 'Empty user messages were dropped',
+  'step-code.reasoning-opaque-dropped': 'Opaque reasoning has no plaintext representation in Step Code and was dropped',
+  'step-code.tool-normalized': 'Tool calls were rewritten to Step Code native tools (disable with --raw-tools)',
+  'step-code.tool-unmapped': 'Tool calls with no native equivalent in Step Code kept their source tool names',
+  'step-code.boundary-dropped': 'Conversation boundary events have no equivalent in Step Code and were dropped',
+  'step-code.orphan-tool-result': 'Orphan toolResult (no matching toolCall) was downgraded to a text message',
+  'step-code.tool-result-synthesized':
+    'Tool calls without a matching result were given placeholder toolResult entries so the session can load',
+  'step-code.cross-agent-import':
+    "The session came from another agent and was converted to Step Code's v3 structure and tool format",
+  'step-code.model-omitted':
+    'The IR provided no model; historical assistant rows are marked historical and resumed turns use the configured Step Code model',
+  'step-code.subagent-dropped': 'Subagent sessions were not exported (enable --include-children to export them as child sessions)',
+  'step-code.subagent-events-dropped': 'Subagent session events were not exported',
+  'step-code.source-undo': 'Content undone at the source was already removed in the IR; the target sees the post-undo context',
+  'step-code.workspace-register-failed': 'Failed to update web-workspaces.json (does not affect the session file itself)',
+
+  'kimi.tool-normalized': 'Tool calls were rewritten to native Kimi argument schemas (disable with --raw-tools)',
+  'kimi.tool-unmapped': 'Tool calls with no native equivalent on Kimi kept their source tool names',
+  'kimi.tool-result-synthesized':
+    'Tool calls without a matching result were given placeholder tool.result entries so Kimi can load the session',
+  'kimi.orphan-tool-result': 'Orphan tool_result (no matching tool_call) was downgraded to a text message',
+  'kimi.encrypted-reasoning-dropped': 'Encrypted reasoning signatures cannot be converted to Kimi plaintext think parts; skipped',
+  'kimi.boundary-dropped': 'Conversation boundary events were not replayed as Kimi control events',
+  'kimi.cross-agent-import': "The session came from another agent and was converted to Kimi Code's wire v2 format",
+  'kimi.model-not-mapped': 'Source model was recorded in profile.bind; Kimi CLI may fall back to its configured default model',
+  'kimi.subagent-dropped': 'Subagent sessions were not exported (includeChildren=false; no Kimi subagent wire written)',
+  'kimi.subagent-events-dropped': 'Subagent session events were not exported',
+  'kimi.subagent-empty-skipped': 'Empty subagent session had no writable events and was skipped',
+  'kimi.source-undo': 'Content undone at the source was already removed in the IR; the target sees the post-undo context',
+
+  'workbuddy.tool-normalized': 'Tool calls were rewritten to native WorkBuddy tool names (disable with --raw-tools)',
+  'workbuddy.tool-unmapped': 'Tool calls with no native equivalent in WorkBuddy kept their source tool names',
+  'workbuddy.tool-result-synthesized':
+    'Tool calls without a matching result were given placeholder function_call_result entries so pairing stays valid',
+  'workbuddy.orphan-tool-result': 'Orphan tool_result (no matching tool_call) was downgraded to a text message',
+  'workbuddy.opaque-reasoning-dropped':
+    'Encrypted reasoning signatures cannot be converted to WorkBuddy plaintext reasoning blocks; skipped',
+  'workbuddy.boundary-dropped': 'Conversation boundary events have no direct equivalent in WorkBuddy and were skipped',
+  'workbuddy.cross-agent-import':
+    "The session came from another agent and was converted to WorkBuddy's Responses API JSONL format",
+  'workbuddy.model-not-mapped':
+    'Source model was recorded in providerData; WorkBuddy may fall back to its configured default model',
+  'workbuddy.subagent-dropped':
+    'Subagent sessions were not exported (includeChildren=false; no WorkBuddy subagents transcript written)',
+  'workbuddy.subagent-events-dropped': 'Subagent session events were not exported',
+  'workbuddy.subagent-empty-skipped': 'Empty subagent session had no writable events and was skipped',
+  'workbuddy.source-undo': 'Content undone at the source was already removed in the IR; the target sees the post-undo context',
+  'workbuddy.db-register-failed': 'Failed to update workbuddy.db index (does not affect the JSONL transcript file)',
 };
 
 export const enNoticeMessages: Record<string, string> = {
@@ -353,4 +408,20 @@ export const enNoticeMessages: Record<string, string> = {
   'antigravity.system-messages-skipped': 'SYSTEM_MESSAGE runtime notifications were skipped',
   'antigravity.tool-without-result': 'Tool calls have no matching GENERIC result (in progress or interrupted)',
   'antigravity.unknown-line': 'Unknown step type was skipped',
+
+  'step-code.bad-lines': 'Unparseable JSONL lines were skipped',
+  'step-code.invalid-entries': 'Lines not matching the Step Code v3 entry shape were skipped',
+  'step-code.branch-pruned': 'Walked the active leaf branch and pruned abandoned edit/retry branches',
+  'step-code.image-block': 'Image blocks were kept as data URIs; they may be downgraded when exporting elsewhere',
+  'step-code.empty-thinking-block': 'Empty thinking blocks were skipped',
+  'step-code.deferred-skipped': 'Empty deferred assistant placeholders (stopReason=deferred) were skipped',
+  'step-code.synthetic-user-message': 'User messages wrapped in system runtime context were marked synthetic',
+  'step-code.compact-boundary': 'compaction boundary was mapped to boundary(compact) with raw entry in _native',
+  'step-code.branch-summary': 'branch_summary was mapped to boundary(fork) with raw entry in _native',
+  'step-code.custom-message': 'custom_message was mapped to a synthetic user message',
+  'step-code.thinking-level': 'Source thinkingLevel was not exported (no matching IR field)',
+  'step-code.unknown-block': 'Unmapped content block was skipped',
+  'step-code.tool-without-result': 'Tool calls have no matching result (in progress or interrupted)',
+  'step-code.orphan-tool-result': 'Orphan toolResult entries without a matching toolCall were kept',
+  'step-code.subagents': 'Subagent sessions from the same project directory were attached as children',
 };

@@ -10,9 +10,11 @@
 A conversation started in Kimi Code becomes a Claude Code session you can `/resume`.
 Not a pasted transcript, not a summarized context blob: a native session the target CLI loads by itself.
 
-> **Status: alpha.** Eleven adapters: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`,
-> `cursor`, `qoder` (read/write), `antigravity` (native read + official degraded context handoff write),
-> and `kimi-code`, `workbuddy`, `claude-desktop` (source). Every export prints exactly what it lost.
+> **Status: alpha.** Twelve adapters — **all 12 readable and writable**: `claude-code`,
+> `claude-desktop` (Code read/write, Cowork read-only), `command-code`, `dsh`, `codex`, `opencode`,
+> `kimi-code`, `cursor`, `qoder`, `step-code`, `workbuddy` (read/write), and
+> `antigravity` (native read + official degraded context handoff write). Any harness can also export/import portable `.ir.json` files.
+> Every export prints exactly what it lost.
 > Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/).
 
 ## Why
@@ -82,13 +84,14 @@ State lives in `~/.sessionport/registry.json` (`--state <dir>` to override).
 
 | Agent | Read | Write | Resume verified | Against |
 |---|---|---|---|---|
-| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | — | source only (reader verified on 2.4.0 sessions) | CLI 2.4.0 / format v2 |
+| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 session dir + `--register` index | ✅ offline CLI `session list / fork / export` smoke | CLI 2.8.1 / format v2 |
 | Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ new composer + headers | ✅ app-visible; native tool cards incl. read + edit diff (CDP-verified 2026-10-30) | 3.27.22 |
 | Qoder | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ new transcript file | ✅ Qoder SDK `listSessions/listSubagents` (matrix; desktop task list is server-backed) | 1.1.75-hotfix.1 |
-| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | — | source only | 5.9.3 |
+| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` registration | ✅ structural + native CLI `--export` load smoke | 1.0.0 |
+| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + subagents + `--register` `workbuddy.db` | ✅ structural + roundtrip + `--register` smoke | 5.11.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ degraded context handoff (`.md` + `.ir.json` + optional `CreateConversation` API) | ⚠️ official starter handoff (`App/IDE` + `agy` CLI; no `merge-back`) | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL session files | ✅ `claude --resume` TUI (matrix) | CLI 2.1.312 |
-| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | — | source only (Desktop Code / Cowork) | Desktop (read-only) |
+| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code mode (`jsonl` + `local_*.json`); Cowork read-only | ✅ structural + entrypoint / metadata checks | Desktop (Code read/write) |
 | Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + desktop registration | ✅ `cmd -p --session` (matrix, opt-in smoke) | 1.86.1 |
 | DeepSeek Harness | ✅ multi-frame zstd event log | ✅ native workspace layout | ✅ headless load (matrix) | 0.2.2-rc.1 (format v4) |
 | Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index registration | ✅ `codex exec resume` | 0.167.0 |
@@ -139,33 +142,38 @@ bindings are never migrated; the target keeps its own default model and system p
 [DESIGN.md §6.1](./DESIGN.md).
 
 Tool calls (shell/read/write/edit/grep/glob/list/todo) are rewritten by default to the target's native
-tools (`claude-code`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`), with every rewrite or fallback
+tools (`claude-code`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`, `kimi-code`, `workbuddy`, `step-code`), with every rewrite or fallback
 recorded in the loss list; pass `--raw-tools` to keep source tool names unchanged.
 
 ## Commands
 
 ```
 sessionport inspect <source>
-sessionport pull  <source> [--out ir.json]
-sessionport push  <source> --to <agent> [options]
-sessionport sync  <source> --to <agent> [options]
+sessionport export <source> [--out session.ir.json]   # portable IR export (alias of pull)
+sessionport export --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
+                                                     # batch export multiple sessions into a portable .zip (or folder)
+sessionport pull   <source> [--out ir.json]
+sessionport push   <source|archive.zip|dir> --to <agent> [options]  # accepts harness source, .ir.json, .zip, or folder
+sessionport sync   <source|archive.zip|dir> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
-sessionport undo  [<opId>] [--list] [--dry-run]
+sessionport undo   [<opId>] [--list] [--dry-run]
 sessionport status [--state <dir>] [--json]
 sessionport doctor [--agent <agent>] [--json] [--report]
 sessionport verify --agent <agent> [options]
 ```
 
 Sources: `kimi:<dir>`, `claude:<path|id>`, `claude-desktop:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
-`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, or an IR `.json`.
-Targets: `claude-code`, `command-code`, `dsh`, `codex`, `opencode`, `cursor` (needs `--confirm-real`), `qoder`, `antigravity` (context handoff).
+`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `step-code:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, an `.ir.json` / IR `.json` file, or a `.zip` batch archive.
+Targets: `claude-code`, `claude-desktop`, `command-code`, `dsh`, `codex`, `opencode`, `kimi-code`, `cursor` (needs `--confirm-real`), `qoder`, `step-code`, `workbuddy`, `antigravity` (context handoff).
+
+Cross-machine migration & batch safety: pass repeatable `--map-cwd <oldPrefix=newPrefix>` (with longest-prefix matching and segment boundaries) plus optional `--cwd <fallbackDir>` when importing on a different machine. Batch `push`/`sync` supports `--on-diverged skip|fork|force`, records per-item `sync` anchors, and wraps the entire batch in a single pre-write snapshot so one `sessionport undo` reverts the whole batch cleanly.
 
 Registers into the target app instead of just writing files: `--register` (Command Code desktop list / DSH workspace /
-Codex `threads` + `session_index.jsonl`). Pass `--raw-tools` on `push`/`sync`/`merge-back` to disable cross-agent
+Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json`). Pass `--raw-tools` on `push`/`sync`/`merge-back` to disable cross-agent
 tool normalization. Real writes record a pre-write backup in `~/.sessionport/history/<opId>/` so `sessionport undo`
 can restore modified files, `registry.json`, and Cursor composer keys; `merge-back` (or `sync --merge-back`)
 incrementally merges target-side follow-up turns back into the source session (with lossless native tail-append on
-`claude-code`, `codex`, and `command-code`), and `sessionport status` shows live sync state and suggested next commands across all registered pairs.
+`claude-code`, `codex`, `command-code`, and `step-code`), and `sessionport status` shows live sync state and suggested next commands across all registered pairs.
 
 Large sessions: the `dsh` target supports `--slim` — tool results/call arguments are truncated, older steps keep
 only messages, and reasoning is dropped, so the imported session fits the target model's context window
@@ -223,8 +231,8 @@ The packaged apps are unsigned by default (`mac.identity: null` on macOS, unsign
 on macOS, first launch needs right-click → Open or `xattr -dr com.apple.quarantine`; on Windows, SmartScreen
 may prompt before allowing the installer to run.
 
-Current screens: session browser (all agents), reader (IR events, notices, resume command), migration with
-dry-run loss preview before writing. The reader also lists sub-agent sessions (e.g. Claude Code's on-disk
+Current screens: session browser (all agents, with multi-select batch export to `.zip`), reader (IR events, notices, resume command), and migration with
+dry-run loss preview before writing — supporting portable `.ir.json` single-file export/import, `.zip` batch import with per-session checklist & atomic batch undo, and cross-machine `cwd` path prefix remapping. The reader also lists sub-agent sessions (e.g. Claude Code's on-disk
 subagent transcripts) and lets you drill into each one. Press **⌘K** (Ctrl+K) anywhere for a command palette:
 search sessions across every harness, jump to a page, refresh the list or switch the theme.
 IPC is a small typed allow-list with zod validation in the main process.
@@ -271,17 +279,18 @@ Light and dark themes follow the system. UI design language credits:
 packages/
 ├── core/                 # IR schema, loss collector, sync registry, sync planning
 ├── adapters/
-│   ├── kimi-code/        # read
-│   ├── claude-code/      # read/write/verify + claude-desktop read
+│   ├── kimi-code/        # read/write/verify + index registration
+│   ├── claude-code/      # read/write/verify + claude-desktop read/write
 │   ├── command-code/     # read/write/verify + desktop registration
 │   ├── dsh/              # read/write/verify + workspace registration
 │   ├── codex/            # read/write/verify + threads registration
 │   ├── opencode/         # read/write/verify + import/export
 │   ├── cursor/           # read/write/verify (state.vscdb composerData/bubbleId)
 │   ├── qoder/            # read/write/verify (projects/<slug>/<uuid>.jsonl)
-│   ├── workbuddy/        # read/verify (projects/<slug>/<sessionId>.jsonl)
+│   ├── step-code/        # read/write/verify + workspace registration
+│   ├── workbuddy/        # read/write/verify + workbuddy.db registration
 │   └── antigravity/      # read/write-handoff/verify (transcript_full.jsonl + handoff/API)
-├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / doctor / verify
+├── cli/                  # inspect / export / pull / push / sync / merge-back / undo / status / doctor / verify
 └── e2e fixtures live in each adapter’s test/ folder
 
 apps/

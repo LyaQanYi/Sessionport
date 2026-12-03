@@ -7,7 +7,7 @@ import type { SessionRow } from './api.ts';
 import { AgentGlyph, agentLabel } from './agents.tsx';
 import { CommandPalette } from './CommandPalette.tsx';
 import { nextTheme } from './commandPalette.ts';
-import { HOME_TO_AGENT, useAgentPreferences } from './preferences.ts';
+import { filterSessionsByEnabled, HOME_TO_AGENT, useAgentPreferences } from './preferences.ts';
 import { countRootSessionsByAgent, filterRootSessions } from './sessionTree.ts';
 import { useT } from './i18n/I18nProvider.tsx';
 import { Kbd, WindowChromeProvider, cn } from './ui.tsx';
@@ -49,6 +49,7 @@ export function App() {
   const [view, setView] = useState<View>('sessions');
   const [active, setActive] = useState<SessionRow | null>(null);
   const [agentFilter, setAgentFilter] = useState<string | null>(null);
+  const [migrateIntent, setMigrateIntent] = useState<{ mode: 'local' | 'file'; seq: number } | undefined>(undefined);
   const [collapsed, setCollapsed] = useState(false);
   const [theme, setTheme] = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -79,9 +80,21 @@ export function App() {
   }, [pathsQuery.data]);
 
   const prefs = useAgentPreferences(detected);
+  const prefsReady = prefs.customized || !pathsQuery.isLoading;
+  const enabledAgents = prefs.enabled;
   const allSessions = sessionsQuery.data?.sessions ?? [];
   const rootSessions = useMemo(() => filterRootSessions(allSessions), [allSessions]);
+  const paletteSessions = useMemo(
+    () => filterSessionsByEnabled(rootSessions, enabledAgents, prefsReady),
+    [rootSessions, enabledAgents, prefsReady],
+  );
   const counts = useMemo(() => countRootSessionsByAgent(allSessions), [allSessions]);
+
+  useEffect(() => {
+    if (prefsReady && agentFilter !== null && !enabledAgents.includes(agentFilter)) {
+      setAgentFilter(null);
+    }
+  }, [prefsReady, agentFilter, enabledAgents]);
 
   const themeIcon = useMemo(() => {
     if (theme === 'light') return <Sun className="h-3.5 w-3.5" />;
@@ -110,7 +123,7 @@ export function App() {
       selected ? 'bg-sidebar-selected font-medium text-sidebar-foreground' : 'text-sidebar-muted hover:bg-sidebar-row hover:text-sidebar-foreground',
     );
 
-  const enabledAgents = prefs.enabled;
+  const sidebarActive = active && (!prefsReady || enabledAgents.includes(active.agent)) ? active : null;
 
   return (
     <WindowChromeProvider isMac={isMac} sidebarCollapsed={collapsed} onExpandSidebar={() => setCollapsed(false)}>
@@ -228,17 +241,17 @@ export function App() {
               })}
             </nav>
 
-            {active ? (
+            {sidebarActive ? (
               <button
                 type="button"
                 onClick={() => setView('reader')}
                 className="app-no-drag mt-3 flex w-full items-center gap-2 rounded-control border border-sidebar-border/70 bg-sidebar-row/40 px-2.5 py-2 text-left transition-colors hover:bg-sidebar-row"
-                title={active.nativePath}
+                title={sidebarActive.nativePath}
               >
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ring" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-caption text-sidebar-foreground">{active.title ?? active.sessionId}</span>
-                  <span className="block truncate text-3xs text-sidebar-muted">{agentLabel(active.agent)}</span>
+                  <span className="block truncate text-caption text-sidebar-foreground">{sidebarActive.title ?? sidebarActive.sessionId}</span>
+                  <span className="block truncate text-3xs text-sidebar-muted">{agentLabel(sidebarActive.agent)}</span>
                 </span>
               </button>
             ) : null}
@@ -274,6 +287,7 @@ export function App() {
           {view === 'sessions' ? (
             <SessionsPage
               enabledAgents={enabledAgents}
+              prefsReady={prefsReady}
               agentFilter={agentFilter}
               onAgentFilterChange={setAgentFilter}
               onOpen={(session) => {
@@ -282,6 +296,11 @@ export function App() {
               }}
               onMigrate={(session) => {
                 setActive(session);
+                setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
+                setView('migrate');
+              }}
+              onImportFile={() => {
+                setMigrateIntent((prev) => ({ mode: 'file', seq: (prev?.seq ?? 0) + 1 }));
                 setView('migrate');
               }}
             />
@@ -296,15 +315,29 @@ export function App() {
             />
           ) : null}
           {view === 'reader' && active ? (
-            <ReaderPage session={active} onBack={navBack} onMigrate={() => setView('migrate')} />
+            <ReaderPage
+              session={active}
+              onBack={navBack}
+              onMigrate={() => {
+                setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
+                setView('migrate');
+              }}
+            />
           ) : null}
-          {view === 'migrate' ? <MigratePage initial={active} enabledAgents={enabledAgents} /> : null}
+          {view === 'migrate' ? (
+            <MigratePage
+              initial={active}
+              enabledAgents={enabledAgents}
+              prefsReady={prefsReady}
+              sourceIntent={migrateIntent}
+            />
+          ) : null}
           {view === 'settings' ? <SettingsPage theme={theme} onThemeChange={setTheme} prefs={prefs} /> : null}
         </main>
 
         {paletteOpen ? (
           <CommandPalette
-            sessions={rootSessions}
+            sessions={paletteSessions}
             loading={sessionsQuery.isLoading}
             theme={theme}
             onClose={() => setPaletteOpen(false)}

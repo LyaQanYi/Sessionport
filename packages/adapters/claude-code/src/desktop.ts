@@ -1,5 +1,5 @@
 /**
- * Claude Desktop 会话读写与元数据聚合（仅只读）。
+ * Claude Desktop 会话读写与元数据聚合。
  *
  * 数据来源（实测 macOS ~/Library/Application Support/Claude-3p 与 Claude）：
  * 1. Claude Desktop（Code 模式）：
@@ -7,30 +7,50 @@
  *      且行内 entrypoint 为 "claude-desktop-3p" / "claude-desktop"；
  *    - 标题 / 归档 / worktree / lastActivityAt 等桌面端元数据写在
  *      <ClaudeDesktopDir>/claude-code-sessions/<orgId>/<profileId>/local_*.json。
- * 2. Claude Desktop（Cowork / local-agent 模式）：
+ * 2. Claude Desktop（Cowork / local-agent 模式，只读）：
  *    - 元数据写在 <ClaudeDesktopDir>/local-agent-mode-sessions/<orgId>/<profileId>/local_<uuid>.json；
  *    - 对话 JSONL 独立存放在 <orgId>/<profileId>/<shortId>/.claude/projects/session/<cliSessionId>.jsonl。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
-import { finalizeSessionList } from '@sessionport/core';
-import type { AgentAdapter, IrBundle, ListSessionsOptions, SessionSummary } from '@sessionport/core';
+import { finalizeSessionList, randomUuid } from '@sessionport/core';
+import type {
+  AdapterWriteOptions,
+  AdapterWriteOutcome,
+  AgentAdapter,
+  ExportCaps,
+  IrBundle,
+  ListSessionsOptions,
+  SessionSummary,
+} from '@sessionport/core';
 
 import { readClaudeFileSummary } from './list.ts';
-import { claudeConfigDir, projectsDir } from './paths.ts';
+import { claudeConfigDir, projectsDir, sessionFilePath } from './paths.ts';
 import { readClaudeSession } from './read.ts';
 import type { ReadClaudeOptions } from './read.ts';
+import { verifyClaudeSession } from './verify.ts';
+import type { VerifyCheck, VerifyReport } from './verify.ts';
+import { CLAUDE_CAPS, appendClaudeDelta, writeClaudeSession } from './write.ts';
+import type { AppendClaudeDeltaResult, WriteClaudeOptions, WriteClaudeResult } from './write.ts';
 
 export const CLAUDE_DESKTOP_AGENT_ID = 'claude-desktop' as const;
 export const CLAUDE_DESKTOP_DIR_ENV = 'CLAUDE_DESKTOP_DIR';
+
+export const CLAUDE_DESKTOP_CAPS: ExportCaps = {
+  ...CLAUDE_CAPS,
+  agent: CLAUDE_DESKTOP_AGENT_ID,
+};
 
 export interface ClaudeDesktopSessionMeta {
   desktopSessionId: string;
   cliSessionId: string;
   mode: 'code' | 'cowork';
+  metaPath?: string;
   title?: string;
   cwd?: string;
   createdAt?: string;
@@ -183,6 +203,7 @@ export function scanClaudeDesktopCodeMetadata(desktopDirs: string[]): Map<string
         desktopSessionId,
         cliSessionId,
         mode: 'code',
+        metaPath: jsonPath,
         ...(title !== undefined ? { title } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(createdAt !== undefined ? { createdAt } : {}),
@@ -372,11 +393,23 @@ function rebrandBundleAsClaudeDesktop(bundle: IrBundle, metaOverride?: ClaudeDes
 
 /** 读取 Claude Desktop 会话（支持直接传 .jsonl 路径、cliSessionId、local_<id> 或 'last'） */
 export async function readClaudeDesktopSession(input: string, options: ReadClaudeDesktopOptions = {}): Promise<IrBundle> {
-  const desktopDirs = claudeDesktopDirs(options.desktopHome);
+  const trimmed = input.trim();
+  let inferredRoot: string | undefined;
+  if (trimmed.endsWith('.jsonl') && existsSync(trimmed)) {
+    const abs = resolve(trimmed);
+    const maybeProjects = dirname(dirname(abs));
+    if (basename(maybeProjects) === 'projects') {
+      const parentRoot = dirname(maybeProjects);
+      if (existsSync(join(parentRoot, 'claude-code-sessions'))) {
+        inferredRoot = parentRoot;
+      }
+    }
+  }
+  const desktopDirs = claudeDesktopDirs(options.desktopHome ?? options.home ?? inferredRoot);
   const codeMetaByCliId = scanClaudeDesktopCodeMetadata(desktopDirs);
   const coworkSessions = scanClaudeDesktopCoworkSessions(desktopDirs);
   const configDir = resolveClaudeConfigDirForDesktop({
-    home: options.home ?? options.configDir,
+    home: options.home ?? options.configDir ?? inferredRoot,
     claudeConfigDir: options.claudeConfigDir,
   });
 
@@ -394,7 +427,6 @@ export async function readClaudeDesktopSession(input: string, options: ReadClaud
     return rebrandBundleAsClaudeDesktop(bundle, metaOverride);
   };
 
-  const trimmed = input.trim();
   if (trimmed.endsWith('.jsonl') && existsSync(trimmed)) {
     const cliId = basename(trimmed, '.jsonl');
     const matchedMeta =
@@ -449,11 +481,481 @@ export async function readClaudeDesktopSession(input: string, options: ReadClaud
   throw new Error('找不到 Claude Desktop 会话: ' + input);
 }
 
+export interface WriteClaudeDesktopOptions extends Omit<WriteClaudeOptions, 'configDir' | 'sessionId'> {
+  home?: string;
+  desktopHome?: string;
+  claudeConfigDir?: string;
+  sessionId?: string;
+  desktopSessionId?: string;
+  id?: string;
+  title?: string;
+}
+
+export interface WriteClaudeDesktopResult extends Omit<WriteClaudeResult, 'target'> {
+  target: typeof CLAUDE_DESKTOP_AGENT_ID;
+  cliSessionId: string;
+  desktopSessionId: string;
+  metaPath: string;
+  desktopDir: string;
+  configDir: string;
+}
+
+export interface AppendClaudeDesktopDeltaResult extends Omit<AppendClaudeDeltaResult, 'target'> {
+  target: typeof CLAUDE_DESKTOP_AGENT_ID;
+  cliSessionId: string;
+  desktopSessionId?: string;
+  metaPath?: string;
+}
+
+export interface VerifyClaudeDesktopOptions {
+  home?: string;
+  desktopHome?: string;
+  claudeConfigDir?: string;
+  cwd?: string;
+}
+
+export interface VerifyClaudeDesktopReport extends VerifyReport {
+  cliSessionId: string;
+  desktopSessionId?: string;
+  metaPath?: string;
+}
+
+function parseIsoMs(iso: unknown, fallbackMs: number): number {
+  if (typeof iso !== 'string') return fallbackMs;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
+function desktopEntrypointForDir(desktopDir: string): string {
+  return basename(desktopDir).toLowerCase().endsWith('-3p') ? 'claude-desktop-3p' : 'claude-desktop';
+}
+
+function resolveDesktopWriteLocations(options: {
+  home?: string;
+  desktopHome?: string;
+  claudeConfigDir?: string;
+}): { desktopDir: string; configDir: string } {
+  const defaultDirs = defaultClaudeDesktopDirs().map(expandPath);
+  const explicit = options.desktopHome ?? options.home;
+  if (explicit !== undefined && explicit.length > 0) {
+    const desktopDir = expandPath(explicit);
+    const configDir =
+      options.claudeConfigDir !== undefined && options.claudeConfigDir.length > 0
+        ? expandPath(options.claudeConfigDir)
+        : defaultDirs.includes(desktopDir)
+          ? claudeConfigDir()
+          : desktopDir;
+    return { desktopDir, configDir };
+  }
+  const desktopDir = detectClaudeDesktopDir();
+  const configDir =
+    options.claudeConfigDir !== undefined && options.claudeConfigDir.length > 0
+      ? expandPath(options.claudeConfigDir)
+      : claudeConfigDir();
+  return { desktopDir, configDir };
+}
+
+function pickOrgAndProfileDir(desktopDir: string): string {
+  const sessionsRoot = join(desktopDir, 'claude-code-sessions');
+  let bestDir: string | undefined;
+  let bestScore = -1;
+  if (existsSync(sessionsRoot)) {
+    for (const org of readdirDirentsSafe(sessionsRoot)) {
+      if (!org.isDirectory() || org.name.startsWith('.')) continue;
+      const orgDir = join(sessionsRoot, org.name);
+      for (const profile of readdirDirentsSafe(orgDir)) {
+        if (!profile.isDirectory() || profile.name.startsWith('.')) continue;
+        const profDir = join(orgDir, profile.name);
+        const entries = readdirDirentsSafe(profDir);
+        const hasLocal = entries.some((e) => e.isFile() && e.name.startsWith('local_') && e.name.endsWith('.json'));
+        let mtime = 0;
+        try {
+          mtime = statSync(profDir).mtimeMs;
+        } catch {
+          mtime = 0;
+        }
+        const score = (hasLocal ? 1e15 : 0) + mtime;
+        if (score > bestScore) {
+          bestScore = score;
+          bestDir = profDir;
+        }
+      }
+    }
+  }
+  return (
+    bestDir ??
+    join(sessionsRoot, '00000000-0000-4000-8000-000000000000', '00000000-0000-4000-8000-000000000001')
+  );
+}
+
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
+  await writeFile(tmpPath, content, 'utf8');
+  await rename(tmpPath, filePath);
+}
+
+function countUserTurns(rows: WriteClaudeResult['rows']): number {
+  return rows.filter((row) => {
+    if (row.type !== 'user' || row.isMeta === true) return false;
+    const content = row.message?.content;
+    if (!Array.isArray(content) || content.length === 0) return false;
+    return content.some((block) => (block as { type?: unknown })?.type !== 'tool_result');
+  }).length;
+}
+
+/**
+ * 把 IR Bundle 写成 Claude Desktop（Code 模式）会话：
+ * 1. `<configDir>/projects/<slug>/<cliSessionId>.jsonl`（带 `entrypoint: "claude-desktop"` / `"claude-desktop-3p"`）
+ * 2. `<desktopDir>/claude-code-sessions/<org>/<profile>/local_<uuid>.json`
+ */
+export async function writeClaudeDesktopSession(
+  bundle: IrBundle,
+  options: WriteClaudeDesktopOptions = {},
+): Promise<WriteClaudeDesktopResult> {
+  const { desktopDir, configDir } = resolveDesktopWriteLocations(options);
+  const rawId = textOf(options.sessionId ?? options.id);
+  let cliSessionId: string;
+  let desktopSessionId: string;
+  if (rawId !== undefined && rawId.startsWith('local_')) {
+    desktopSessionId = rawId;
+    cliSessionId = textOf(rawId.slice('local_'.length)) ?? randomUuid();
+  } else {
+    cliSessionId = rawId ?? randomUuid();
+    const existingMeta = scanClaudeDesktopCodeMetadata([desktopDir]).get(cliSessionId);
+    desktopSessionId = textOf(options.desktopSessionId) ?? existingMeta?.desktopSessionId ?? 'local_' + randomUuid();
+  }
+
+  const entrypoint = options.entrypoint ?? desktopEntrypointForDir(desktopDir);
+  const claudeResult = await writeClaudeSession(bundle, {
+    ...options,
+    configDir,
+    sessionId: cliSessionId,
+    entrypoint,
+  });
+
+  const losses =
+    bundle.root.source.agent === CLAUDE_DESKTOP_AGENT_ID
+      ? claudeResult.losses.filter((l) => l.code !== 'claude.cross-agent-import')
+      : claudeResult.losses;
+
+  const existingMeta = scanClaudeDesktopCodeMetadata([desktopDir]).get(cliSessionId);
+  const profileDir = existingMeta?.metaPath !== undefined ? dirname(existingMeta.metaPath) : pickOrgAndProfileDir(desktopDir);
+  const metaPath = existingMeta?.metaPath ?? join(profileDir, desktopSessionId + '.json');
+
+  const nowMs = Date.now();
+  const createdMs = parseIsoMs(bundle.root.meta.createdAt ?? bundle.root.events[0]?.at, nowMs);
+  const updatedMs = parseIsoMs(bundle.root.meta.updatedAt ?? bundle.root.events.at(-1)?.at, nowMs);
+  const title = textOf(options.title) ?? textOf(bundle.root.meta.title);
+  const assistantRows = claudeResult.rows.filter((r) => r.type === 'assistant');
+  const userTurnCount = countUserTurns(claudeResult.rows);
+  const lastAssistantUuid = assistantRows.at(-1)?.uuid;
+  const completedTurns = Math.max(assistantRows.length > 0 ? 1 : 0, userTurnCount);
+
+  const metaRecord: Record<string, unknown> = {
+    sessionId: desktopSessionId,
+    cliSessionId,
+    cwd: claudeResult.cwd,
+    originCwd: claudeResult.cwd,
+    folderPlace: { cwd: claudeResult.cwd, realPath: claudeResult.cwd },
+    lastFocusedAt: updatedMs,
+    createdAt: createdMs,
+    lastActivityAt: updatedMs,
+    lastTurnEdgeAt: updatedMs,
+    indexedAt: nowMs,
+    model: options.model ?? bundle.root.meta.model ?? 'claude-sonnet-5',
+    isArchived: bundle.root.meta.archived === true,
+    ...(title !== undefined ? { title, titleSource: 'user' } : {}),
+    completedTurns,
+    ...(lastAssistantUuid !== undefined
+      ? { lastAssistantUuid, lastAssistantCliSessionId: cliSessionId }
+      : {}),
+    enabledMcpTools: {},
+    remoteMcpServersConfig: [],
+  };
+
+  if (options.dryRun !== true) {
+    await writeFileAtomic(metaPath, JSON.stringify(metaRecord, null, 2) + '\n');
+  }
+
+  return {
+    ...claudeResult,
+    target: CLAUDE_DESKTOP_AGENT_ID,
+    caps: CLAUDE_DESKTOP_CAPS,
+    losses,
+    cliSessionId,
+    desktopSessionId,
+    metaPath,
+    desktopDir,
+    configDir,
+    paths: [claudeResult.filePath, metaPath, ...claudeResult.paths.slice(1)],
+  };
+}
+
+function inferRootFromDesktopJsonl(jsonlPath: string): string | undefined {
+  const abs = resolve(jsonlPath);
+  const maybeProjects = dirname(dirname(abs));
+  if (basename(maybeProjects) !== 'projects') return undefined;
+  const root = dirname(maybeProjects);
+  if (existsSync(join(root, 'claude-code-sessions'))) return root;
+  return undefined;
+}
+
+function inferDesktopRootFromMetaPath(metaPath: string): string | undefined {
+  let cursor = dirname(resolve(metaPath));
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return undefined;
+    if (basename(cursor) === 'claude-code-sessions') return parent;
+    cursor = parent;
+  }
+}
+
+async function resolveDesktopCodePaths(
+  target: string,
+  options: { home?: string; desktopHome?: string; claudeConfigDir?: string },
+): Promise<{ jsonlPath: string; cliSessionId: string; inferredRoot?: string; desktopDirs: string[]; configDir: string }> {
+  const normalizedTarget = target.trim();
+  const absTarget = resolve(normalizedTarget);
+  if (absTarget.replace(/\\/gu, '/').includes('/local-agent-mode-sessions/')) {
+    throw new Error('Claude Desktop Cowork 模式会话暂不支持增量回写或 Code 校验: ' + target);
+  }
+
+  let jsonlPath: string | undefined;
+  let inferredRoot: string | undefined;
+
+  if (normalizedTarget.endsWith('.json') && existsSync(absTarget)) {
+    inferredRoot = inferDesktopRootFromMetaPath(absTarget);
+    const meta = readJsonRecordSafe(absTarget);
+    const cliId = meta ? textOf(meta.cliSessionId) : undefined;
+    const cwd = meta ? textOf(meta.originCwd) ?? textOf(meta.cwd) : undefined;
+    const configDir = resolveDesktopWriteLocations({
+      home: options.home ?? inferredRoot,
+      desktopHome: options.desktopHome,
+      claudeConfigDir: options.claudeConfigDir,
+    }).configDir;
+    if (cliId !== undefined) {
+      if (cwd !== undefined && existsSync(sessionFilePath(configDir, cwd, cliId))) {
+        jsonlPath = sessionFilePath(configDir, cwd, cliId);
+      } else {
+        jsonlPath = findDesktopCodeJsonl(projectsDir(configDir), cliId);
+      }
+    }
+  } else if (normalizedTarget.endsWith('.jsonl') && existsSync(absTarget)) {
+    jsonlPath = absTarget;
+    inferredRoot = inferRootFromDesktopJsonl(absTarget);
+  }
+
+  const desktopDirs = [
+    ...(inferredRoot !== undefined ? [inferredRoot] : []),
+    ...claudeDesktopDirs(options.desktopHome ?? options.home),
+  ];
+  const { configDir } = resolveDesktopWriteLocations({
+    home: options.home ?? inferredRoot,
+    desktopHome: options.desktopHome,
+    claudeConfigDir: options.claudeConfigDir,
+  });
+
+  if (jsonlPath === undefined) {
+    const codeMeta = scanClaudeDesktopCodeMetadata(desktopDirs);
+    const matched =
+      codeMeta.get(normalizedTarget) ??
+      [...codeMeta.values()].find(
+        (m) =>
+          m.desktopSessionId === normalizedTarget ||
+          m.desktopSessionId === 'local_' + normalizedTarget ||
+          m.cliSessionId.startsWith(normalizedTarget),
+      );
+    const targetCliId = matched?.cliSessionId ?? normalizedTarget;
+    jsonlPath = findDesktopCodeJsonl(projectsDir(configDir), targetCliId);
+  }
+
+  if (jsonlPath === undefined || !existsSync(jsonlPath)) {
+    throw new Error('找不到 Claude Desktop Code 模式会话文件: ' + target);
+  }
+  return {
+    jsonlPath,
+    cliSessionId: basename(jsonlPath, '.jsonl'),
+    inferredRoot,
+    desktopDirs: [...new Set(desktopDirs)],
+    configDir,
+  };
+}
+
+/** 仅向已有 Claude Desktop Code 会话尾部追加增量行，并同步刷新 local_<uuid>.json 活跃时间戳 */
+export async function appendClaudeDesktopDelta(
+  targetPath: string,
+  deltaBundle: IrBundle,
+  options: WriteClaudeDesktopOptions = {},
+): Promise<AppendClaudeDesktopDeltaResult> {
+  const { jsonlPath, cliSessionId, desktopDirs, configDir } = await resolveDesktopCodePaths(targetPath, options);
+  const codeMeta = scanClaudeDesktopCodeMetadata(desktopDirs).get(cliSessionId);
+
+  const existingRaw = await readFile(jsonlPath, 'utf8');
+  let detectedEntrypoint: string | undefined;
+  for (const line of existingRaw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { entrypoint?: unknown };
+      if (typeof parsed.entrypoint === 'string' && parsed.entrypoint.length > 0) {
+        detectedEntrypoint = parsed.entrypoint;
+        break;
+      }
+    } catch {
+      // ignore bad line
+    }
+  }
+  const entrypoint =
+    options.entrypoint ?? detectedEntrypoint ?? desktopEntrypointForDir(desktopDirs[0] ?? detectClaudeDesktopDir());
+
+  const appendRes = await appendClaudeDelta(jsonlPath, deltaBundle, {
+    ...options,
+    configDir,
+    entrypoint,
+    dryRun: options.dryRun === true,
+  });
+
+  const metaPath = codeMeta?.metaPath;
+  if (options.dryRun !== true && metaPath !== undefined && existsSync(metaPath)) {
+    const record = readJsonRecordSafe(metaPath);
+    if (record !== undefined) {
+      const nowMs = Date.now();
+      const updatedMs = parseIsoMs(deltaBundle.root.meta.updatedAt ?? deltaBundle.root.events.at(-1)?.at, nowMs);
+      record.lastActivityAt = Math.max(typeof record.lastActivityAt === 'number' ? record.lastActivityAt : 0, updatedMs);
+      record.lastTurnEdgeAt = Math.max(typeof record.lastTurnEdgeAt === 'number' ? record.lastTurnEdgeAt : 0, updatedMs);
+      record.lastFocusedAt = Math.max(typeof record.lastFocusedAt === 'number' ? record.lastFocusedAt : 0, updatedMs);
+      const prevTurns = typeof record.completedTurns === 'number' ? record.completedTurns : 0;
+      const addedUserTurns = countUserTurns(appendRes.rows);
+      const lastAssistantUuid = appendRes.rows.filter((r) => r.type === 'assistant').at(-1)?.uuid;
+      if (addedUserTurns > 0 || lastAssistantUuid !== undefined) {
+        record.completedTurns = prevTurns + Math.max(1, addedUserTurns);
+      }
+      if (lastAssistantUuid !== undefined) {
+        record.lastAssistantUuid = lastAssistantUuid;
+        record.lastAssistantCliSessionId = cliSessionId;
+      }
+      await writeFileAtomic(metaPath, JSON.stringify(record, null, 2) + '\n');
+    }
+  }
+
+  return {
+    ...appendRes,
+    target: CLAUDE_DESKTOP_AGENT_ID,
+    caps: CLAUDE_DESKTOP_CAPS,
+    cliSessionId,
+    desktopSessionId: codeMeta?.desktopSessionId,
+    metaPath,
+    paths: metaPath !== undefined ? [jsonlPath, metaPath] : [jsonlPath],
+  };
+}
+
+export async function verifyClaudeDesktopSession(
+  target: string,
+  options: VerifyClaudeDesktopOptions = {},
+): Promise<VerifyClaudeDesktopReport> {
+  const { jsonlPath, cliSessionId, desktopDirs, configDir } = await resolveDesktopCodePaths(target, options);
+  const raw = await readFile(jsonlPath, 'utf8');
+  let cwd = options.cwd;
+  let hasDesktopEntrypoint = false;
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { cwd?: unknown; entrypoint?: unknown };
+      if (cwd === undefined && typeof parsed.cwd === 'string' && parsed.cwd.length > 0) cwd = parsed.cwd;
+      if (typeof parsed.entrypoint === 'string' && isClaudeDesktopEntrypoint(parsed.entrypoint)) {
+        hasDesktopEntrypoint = true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const base = await verifyClaudeSession({
+    configDir,
+    cwd: cwd ?? process.cwd(),
+    sessionId: cliSessionId,
+  });
+
+  const codeMeta = scanClaudeDesktopCodeMetadata(desktopDirs).get(cliSessionId);
+  const metaExists = codeMeta?.metaPath !== undefined && existsSync(codeMeta.metaPath);
+  const extraChecks: VerifyCheck[] = [
+    {
+      name: 'entrypoint-is-claude-desktop',
+      ok: hasDesktopEntrypoint,
+      detail: hasDesktopEntrypoint ? 'claude-desktop*' : '缺少 claude-desktop* entrypoint',
+    },
+    {
+      name: 'desktop-metadata-exists',
+      ok: metaExists,
+      detail: codeMeta?.metaPath ?? '缺少 local_<uuid>.json 元数据',
+    },
+  ];
+  const checks = [...base.checks, ...extraChecks];
+  return {
+    ...base,
+    ok: checks.every((c) => c.ok),
+    cliSessionId,
+    desktopSessionId: codeMeta?.desktopSessionId,
+    metaPath: codeMeta?.metaPath,
+    checks,
+  };
+}
+
+export async function countClaudeDesktopTarget(
+  outcome: AdapterWriteOutcome,
+): Promise<{ exists: boolean; units: number }> {
+  try {
+    const jsonl = outcome.paths.find((p) => p.endsWith('.jsonl')) ?? outcome.paths[0];
+    if (!jsonl) return { exists: false, units: 0 };
+    const text = readFileSync(jsonl, 'utf8');
+    return { exists: true, units: text.split('\n').filter((line) => line.trim().length > 0).length };
+  } catch {
+    return { exists: false, units: 0 };
+  }
+}
+
 export const claudeDesktopAdapter: AgentAdapter = {
   id: CLAUDE_DESKTOP_AGENT_ID,
   displayName: 'Claude Desktop',
   sourcePrefixes: ['claude-desktop', 'claudedesktop'],
   read(input: string) {
     return readClaudeDesktopSession(input);
+  },
+  async write(bundle, opts: AdapterWriteOptions): Promise<AdapterWriteOutcome> {
+    const report = await writeClaudeDesktopSession(bundle, {
+      ...(opts as object),
+      home: typeof opts.home === 'string' ? opts.home : undefined,
+      id: typeof opts.id === 'string' ? opts.id : undefined,
+      dryRun: opts.dryRun === true,
+    });
+    return {
+      target: CLAUDE_DESKTOP_AGENT_ID,
+      targetId: report.cliSessionId,
+      paths: report.paths,
+      unit: 'rows',
+      units: report.rows.length,
+      report: report as unknown as AdapterWriteOutcome['report'],
+    };
+  },
+  async appendDelta(targetPath, deltaBundle, opts: AdapterWriteOptions): Promise<AdapterWriteOutcome> {
+    const report = await appendClaudeDesktopDelta(targetPath, deltaBundle, {
+      ...(opts as object),
+      home: typeof opts.home === 'string' ? opts.home : undefined,
+      id: typeof opts.id === 'string' ? opts.id : undefined,
+      dryRun: opts.dryRun === true,
+    });
+    return {
+      target: CLAUDE_DESKTOP_AGENT_ID,
+      targetId: report.cliSessionId,
+      paths: report.paths,
+      unit: 'rows',
+      units: report.totalRows,
+      report: report as unknown as AdapterWriteOutcome['report'],
+    };
+  },
+  countTarget(outcome) {
+    return countClaudeDesktopTarget(outcome);
   },
 };

@@ -234,3 +234,135 @@ test('classifyTool：Windows cmd.exe / pwsh.exe 命令数组解析', () => {
     { kind: 'shell', command: 'Get-ChildItem' },
   );
 });
+
+test('classifyTool 与 renderTool：覆盖 Step Code 工具与双向归一', () => {
+  const stepEdit = classifyTool('edit', {
+    path: 'src/app.ts',
+    edits: [{ oldText: 'const a = 1;', newText: 'const a = 2;' }],
+  })!;
+  assert.deepEqual(stepEdit, { kind: 'edit', path: 'src/app.ts', oldText: 'const a = 1;', newText: 'const a = 2;' });
+  assert.deepEqual(renderTool('claude-code', stepEdit), {
+    name: 'Edit',
+    input: { file_path: 'src/app.ts', old_string: 'const a = 1;', new_string: 'const a = 2;' },
+  });
+
+  // 多处 replacement 的 edit 暂不坍缩，保留 unmapped 语义
+  assert.equal(
+    classifyTool('edit', {
+      path: 'src/app.ts',
+      edits: [
+        { oldText: 'a', newText: 'b' },
+        { oldText: 'c', newText: 'd' },
+      ],
+    }),
+    undefined,
+  );
+
+  const stepFind = classifyTool('find', { pattern: '**/*.ts', path: 'packages' })!;
+  assert.deepEqual(stepFind, { kind: 'glob', pattern: '**/*.ts', path: 'packages' });
+  assert.deepEqual(renderTool('step-code', stepFind), {
+    name: 'find',
+    input: { pattern: '**/*.ts', path: 'packages' },
+  });
+
+  const stepGrep = classifyTool('grep', { pattern: 'foo', path: 'src', ignoreCase: true })!;
+  assert.deepEqual(stepGrep, { kind: 'grep', pattern: 'foo', path: 'src', caseInsensitive: true });
+  assert.deepEqual(renderTool('step-code', stepGrep), {
+    name: 'grep',
+    input: { pattern: 'foo', path: 'src', ignoreCase: true },
+  });
+
+  const bashTool = classifyTool('Bash', { command: 'pnpm test', timeout: 5000 })!;
+  assert.deepEqual(renderTool('step-code', bashTool), {
+    name: 'bash',
+    input: { command: 'pnpm test', timeout: 5 },
+  });
+
+  assert.equal(isNativeToolName('step-code', 'find'), true);
+  assert.equal(isNativeToolName('step-code', 'edit'), true);
+});
+
+test('classifyTool 与 renderTool：覆盖 Kimi Code 工具与双向归一', () => {
+  const kimiRead = classifyTool('Read', { path: 'src/a.ts', line_offset: 10, n_lines: 25 })!;
+  assert.deepEqual(kimiRead, { kind: 'read', path: 'src/a.ts', offset: 10, limit: 25 });
+  assert.deepEqual(renderTool('claude-code', kimiRead), {
+    name: 'Read',
+    input: { file_path: 'src/a.ts', offset: 10, limit: 25 },
+  });
+  assert.deepEqual(renderTool('kimi-code', kimiRead), {
+    name: 'Read',
+    input: { path: 'src/a.ts', line_offset: 10, n_lines: 25 },
+  });
+
+  const claudeEdit = classifyTool('Edit', {
+    file_path: 'src/app.ts',
+    old_string: 'old',
+    new_string: 'new',
+    replace_all: true,
+  })!;
+  assert.deepEqual(renderTool('kimi-code', claudeEdit), {
+    name: 'Edit',
+    input: { path: 'src/app.ts', old_string: 'old', new_string: 'new', replace_all: true },
+  });
+
+  const todoTool = classifyTool('TodoList', {
+    todos: [
+      { title: '写测试', status: 'in_progress' },
+      { title: '完成迁移', status: 'done' },
+    ],
+  })!;
+  assert.deepEqual(todoTool, {
+    kind: 'todo',
+    todos: [
+      { content: '写测试', status: 'in_progress' },
+      { content: '完成迁移', status: 'completed' },
+    ],
+  });
+  assert.deepEqual(renderTool('kimi-code', todoTool), {
+    name: 'TodoList',
+    input: {
+      todos: [
+        { title: '写测试', status: 'in_progress' },
+        { title: '完成迁移', status: 'done' },
+      ],
+    },
+  });
+
+  const grepTool = classifyTool('Grep', { pattern: 'foo', output_mode: 'count_matches', '-i': true })!;
+  assert.deepEqual(grepTool, { kind: 'grep', pattern: 'foo', caseInsensitive: true, outputMode: 'count' });
+  assert.deepEqual(renderTool('kimi-code', grepTool), {
+    name: 'Grep',
+    input: { pattern: 'foo', output_mode: 'count_matches', '-i': true },
+  });
+
+  const bashTool = classifyTool('Bash', { command: 'npm test', cwd: '/repo', timeout: 5000 })!;
+  assert.deepEqual(renderTool('kimi-code', bashTool), {
+    name: 'Bash',
+    input: { command: 'npm test', cwd: '/repo', timeout: 5 },
+  });
+
+  assert.equal(isNativeToolName('kimi-code', 'TodoList'), true);
+  assert.equal(isNativeToolName('kimi-code', 'Read'), true);
+  assert.deepEqual(
+    normalizeToolCall({ target: 'kimi-code', sourceAgent: 'claude-code', name: 'Read', input: { file_path: 'a.ts', offset: 3 } }),
+    { name: 'Read', input: { path: 'a.ts', line_offset: 3 }, status: 'normalized' },
+  );
+});
+
+test('classifyTool 与 renderTool：覆盖 WorkBuddy 工具与 Claude 风格归一', () => {
+  const execTool = classifyTool('exec_command', { cmd: 'git status' })!;
+  assert.deepEqual(renderTool('workbuddy', execTool), {
+    name: 'Bash',
+    input: { command: 'git status' },
+  });
+  assert.equal(isNativeToolName('workbuddy', 'TaskCreate'), true);
+  assert.equal(isNativeToolName('workbuddy', 'present_files'), true);
+  assert.deepEqual(
+    normalizeToolCall({ target: 'workbuddy', sourceAgent: 'codex', name: 'TaskCreate', input: { subject: 'init' } }),
+    { name: 'TaskCreate', input: { subject: 'init' }, status: 'native' },
+  );
+  assert.deepEqual(
+    normalizeToolCall({ target: 'workbuddy', sourceAgent: 'kimi-code', name: 'Read', input: { path: 'src/a.ts', line_offset: 2 } }),
+    { name: 'Read', input: { file_path: 'src/a.ts', offset: 2 }, status: 'normalized' },
+  );
+});

@@ -18,7 +18,7 @@ import type { AdapterWriteOutcome } from './adapter.ts';
 import type { AgentId } from './ir.ts';
 import { registryPath, sessionportHome } from './registry.ts';
 
-export type HistoryAction = 'push' | 'sync' | 'merge-back' | 'desktop-migrate';
+export type HistoryAction = 'push' | 'sync' | 'merge-back' | 'desktop-migrate' | 'batch-import';
 
 export interface FileSnapshot {
   path: string;
@@ -39,6 +39,23 @@ export interface CursorUndoInfo {
   backupPath?: string;
 }
 
+export interface BatchHistoryItem {
+  sourceKey: string;
+  sourceAgent?: AgentId;
+  title?: string;
+  targetId: string;
+  paths: string[];
+}
+
+export interface BatchHistorySummary {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  archivePath?: string;
+  items: BatchHistoryItem[];
+}
+
 export interface HistoryRecord {
   version: 1;
   id: string;
@@ -51,6 +68,8 @@ export interface HistoryRecord {
   files: FileSnapshot[];
   registry?: RegistrySnapshot;
   cursor?: CursorUndoInfo;
+  cursorBackups?: CursorUndoInfo[];
+  batch?: BatchHistorySummary;
   caveats: string[];
   undoneAt?: string;
 }
@@ -102,6 +121,36 @@ export interface BackupHandle {
   cursorBackupDir: string;
   record: HistoryRecord;
   finalize(extra?: FinalizeBackupExtra): HistoryRecord;
+  abort(): void;
+}
+
+export interface BeginBatchBackupOptions {
+  stateHome?: string;
+  target: AgentId;
+  targetHome?: string;
+  includeRegistry?: boolean;
+  caveats?: string[];
+  archivePath?: string;
+}
+
+export interface BatchRecordItemInput {
+  sourceKey: string;
+  sourceAgent?: AgentId;
+  title?: string;
+  targetId: string;
+  actualPaths?: string[];
+  cursor?: CursorUndoInfo;
+  caveats?: string[];
+}
+
+export interface BatchBackupHandle {
+  id: string;
+  dir: string;
+  cursorBackupDir: string;
+  record: HistoryRecord;
+  snapshotPaths(plannedPaths: readonly string[]): void;
+  recordItem(item: BatchRecordItemInput): void;
+  finalize(summary: Omit<BatchHistorySummary, 'items' | 'archivePath'>): HistoryRecord;
   abort(): void;
 }
 
@@ -184,7 +233,14 @@ export function collectOutcomePaths(outcome: AdapterWriteOutcome): string[] {
   return resolved;
 }
 
-export function beginBackup(opts: BeginBackupOptions): BackupHandle {
+function createBackupScaffold(opts: { stateHome?: string; includeRegistry?: boolean }): {
+  id: string;
+  now: Date;
+  dir: string;
+  filesDir: string;
+  cursorBackupDir: string;
+  registry?: RegistrySnapshot;
+} {
   const now = nextMonotonicDate();
   const root = historyRootDir(opts.stateHome);
   let id = createOperationId(now);
@@ -197,30 +253,6 @@ export function beginBackup(opts: BeginBackupOptions): BackupHandle {
   const cursorBackupDir = join(dir, 'cursor-backup');
   mkdirSync(filesDir, { recursive: true });
 
-  const resolvedPlanned: string[] = [];
-  const seenPaths = new Set<string>();
-  for (const p of opts.plannedPaths) {
-    if (typeof p !== 'string' || p.length === 0) continue;
-    const abs = resolve(p);
-    if (seenPaths.has(abs)) continue;
-    seenPaths.add(abs);
-    resolvedPlanned.push(abs);
-  }
-
-  const files: FileSnapshot[] = [];
-  resolvedPlanned.forEach((absPath, idx) => {
-    if (existsSync(absPath)) {
-      const stat = statSync(absPath);
-      if (stat.isFile()) {
-        const backupFile = String(idx) + '.bak';
-        copyFileSync(absPath, join(filesDir, backupFile));
-        files.push({ path: absPath, existed: true, backupFile, bytes: stat.size });
-        return;
-      }
-    }
-    files.push({ path: absPath, existed: false });
-  });
-
   let registry: RegistrySnapshot | undefined;
   if (opts.includeRegistry === true) {
     const regFile = registryPath(opts.stateHome);
@@ -231,53 +263,166 @@ export function beginBackup(opts: BeginBackupOptions): BackupHandle {
       registry = { existed: false };
     }
   }
+  return { id, now, dir, filesDir, cursorBackupDir, ...(registry !== undefined ? { registry } : {}) };
+}
+
+function appendPlannedSnapshots(
+  files: FileSnapshot[],
+  seenPaths: Set<string>,
+  filesDir: string,
+  plannedPaths: readonly string[],
+): void {
+  for (const p of plannedPaths) {
+    if (typeof p !== 'string' || p.length === 0) continue;
+    const absPath = resolve(p);
+    if (seenPaths.has(absPath)) continue;
+    seenPaths.add(absPath);
+
+    if (existsSync(absPath)) {
+      const stat = statSync(absPath);
+      if (stat.isFile()) {
+        const backupFile = String(files.length) + '.bak';
+        copyFileSync(absPath, join(filesDir, backupFile));
+        files.push({ path: absPath, existed: true, backupFile, bytes: stat.size });
+        continue;
+      }
+    }
+    files.push({ path: absPath, existed: false });
+  }
+}
+
+function appendActualNewPaths(
+  files: FileSnapshot[],
+  seenPaths: Set<string>,
+  actualPaths: readonly string[],
+): void {
+  for (const p of actualPaths) {
+    if (typeof p !== 'string' || p.length === 0) continue;
+    const abs = resolve(p);
+    if (seenPaths.has(abs)) continue;
+    seenPaths.add(abs);
+    files.push({ path: abs, existed: false });
+  }
+}
+
+export function beginBackup(opts: BeginBackupOptions): BackupHandle {
+  const scaffold = createBackupScaffold({ stateHome: opts.stateHome, includeRegistry: opts.includeRegistry });
+  const files: FileSnapshot[] = [];
+  const seenPaths = new Set<string>();
+  appendPlannedSnapshots(files, seenPaths, scaffold.filesDir, opts.plannedPaths);
 
   const record: HistoryRecord = {
     version: 1,
-    id,
-    createdAt: now.toISOString(),
+    id: scaffold.id,
+    createdAt: scaffold.now.toISOString(),
     action: opts.action,
     sourceKey: opts.sourceKey,
     target: opts.target,
     targetId: opts.targetId,
     ...(opts.targetHome !== undefined ? { targetHome: opts.targetHome } : {}),
     files,
-    ...(registry !== undefined ? { registry } : {}),
+    ...(scaffold.registry !== undefined ? { registry: scaffold.registry } : {}),
     caveats: dedupeStrings(opts.caveats ?? []),
   };
 
   let closed = false;
   return {
-    id,
-    dir,
-    cursorBackupDir,
+    id: scaffold.id,
+    dir: scaffold.dir,
+    cursorBackupDir: scaffold.cursorBackupDir,
     record,
     finalize(extra: FinalizeBackupExtra = {}): HistoryRecord {
       if (closed) return record;
       closed = true;
       if (extra.targetId !== undefined) record.targetId = extra.targetId;
       if (Array.isArray(extra.actualPaths)) {
-        const tracked = new Set(record.files.map((item) => item.path));
-        for (const p of extra.actualPaths) {
-          if (typeof p !== 'string' || p.length === 0) continue;
-          const abs = resolve(p);
-          if (tracked.has(abs)) continue;
-          tracked.add(abs);
-          record.files.push({ path: abs, existed: false });
-        }
+        appendActualNewPaths(record.files, seenPaths, extra.actualPaths);
       }
       if (extra.cursor !== undefined) record.cursor = extra.cursor;
       if (Array.isArray(extra.caveats) && extra.caveats.length > 0) {
         record.caveats = dedupeStrings([...record.caveats, ...extra.caveats]);
       }
-      writeJsonAtomic(join(dir, 'manifest.json'), record);
+      writeJsonAtomic(join(scaffold.dir, 'manifest.json'), record);
       pruneHistory(opts.stateHome, 50);
       return record;
     },
     abort(): void {
       if (closed) return;
       closed = true;
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(scaffold.dir, { recursive: true, force: true });
+    },
+  };
+}
+
+export function beginBatchBackup(opts: BeginBatchBackupOptions): BatchBackupHandle {
+  const scaffold = createBackupScaffold({ stateHome: opts.stateHome, includeRegistry: opts.includeRegistry });
+  const files: FileSnapshot[] = [];
+  const seenPaths = new Set<string>();
+  const batchItems: BatchHistoryItem[] = [];
+  const cursorBackups: CursorUndoInfo[] = [];
+
+  const record: HistoryRecord = {
+    version: 1,
+    id: scaffold.id,
+    createdAt: scaffold.now.toISOString(),
+    action: 'batch-import',
+    sourceKey: 'batch:pending',
+    target: opts.target,
+    targetId: 'batch(0)',
+    ...(opts.targetHome !== undefined ? { targetHome: opts.targetHome } : {}),
+    files,
+    ...(scaffold.registry !== undefined ? { registry: scaffold.registry } : {}),
+    caveats: dedupeStrings(opts.caveats ?? []),
+  };
+
+  let closed = false;
+  return {
+    id: scaffold.id,
+    dir: scaffold.dir,
+    cursorBackupDir: scaffold.cursorBackupDir,
+    record,
+    snapshotPaths(plannedPaths: readonly string[]): void {
+      if (closed) return;
+      appendPlannedSnapshots(files, seenPaths, scaffold.filesDir, plannedPaths);
+    },
+    recordItem(item: BatchRecordItemInput): void {
+      if (closed) return;
+      const actualPaths = dedupeStrings((item.actualPaths ?? []).filter((p) => p.length > 0).map((p) => resolve(p)));
+      appendActualNewPaths(files, seenPaths, actualPaths);
+      if (item.cursor !== undefined) {
+        cursorBackups.push(item.cursor);
+        if (record.cursor === undefined) record.cursor = item.cursor;
+      }
+      if (item.caveats && item.caveats.length > 0) {
+        record.caveats = dedupeStrings([...record.caveats, ...item.caveats]);
+      }
+      batchItems.push({
+        sourceKey: item.sourceKey,
+        ...(item.sourceAgent !== undefined ? { sourceAgent: item.sourceAgent } : {}),
+        ...(item.title !== undefined ? { title: item.title } : {}),
+        targetId: item.targetId,
+        paths: actualPaths,
+      });
+    },
+    finalize(summary: Omit<BatchHistorySummary, 'items' | 'archivePath'>): HistoryRecord {
+      if (closed) return record;
+      closed = true;
+      record.sourceKey = 'batch:' + summary.succeeded + '/' + summary.total;
+      record.targetId = 'batch(' + summary.succeeded + ')';
+      if (cursorBackups.length > 0) record.cursorBackups = cursorBackups;
+      record.batch = {
+        ...summary,
+        ...(opts.archivePath !== undefined ? { archivePath: opts.archivePath } : {}),
+        items: batchItems,
+      };
+      writeJsonAtomic(join(scaffold.dir, 'manifest.json'), record);
+      pruneHistory(opts.stateHome, 50);
+      return record;
+    },
+    abort(): void {
+      if (closed) return;
+      closed = true;
+      rmSync(scaffold.dir, { recursive: true, force: true });
     },
   };
 }
@@ -338,13 +483,14 @@ export function planUndo(record: HistoryRecord): UndoPlan {
     if (file.existed) filesToRestore.push(file.path);
     else filesToDelete.push(file.path);
   }
+  const firstCursorPath = record.cursor?.backupPath ?? record.cursorBackups?.find((c) => c.backupPath !== undefined)?.backupPath;
   return {
     opId: record.id,
     filesToRestore,
     filesToDelete,
     restoreRegistry: record.registry?.existed === true,
     deleteRegistry: record.registry?.existed === false,
-    ...(record.cursor?.backupPath !== undefined ? { cursorBackupPath: record.cursor.backupPath } : {}),
+    ...(firstCursorPath !== undefined ? { cursorBackupPath: firstCursorPath } : {}),
     caveats: [...record.caveats],
   };
 }
@@ -400,11 +546,15 @@ export async function applyUndo(
   const missingFiles: string[] = [];
 
   for (const file of record.files) {
-    if (file.existed) {
-      const backupFile = join(filesDir, file.backupFile!);
-      copyFileAtomic(backupFile, file.path);
-      restoredFiles.push(file.path);
-    } else if (existsSync(file.path)) {
+    if (!file.existed) continue;
+    const backupFile = join(filesDir, file.backupFile!);
+    copyFileAtomic(backupFile, file.path);
+    restoredFiles.push(file.path);
+  }
+  // 逆序删除新建文件，确保嵌套子文件先删、父空目录可顺利清理
+  for (const file of [...record.files].reverse()) {
+    if (file.existed) continue;
+    if (existsSync(file.path)) {
       unlinkSync(file.path);
       deletedFiles.push(file.path);
       try {
@@ -431,12 +581,23 @@ export async function applyUndo(
   }
 
   let cursorRestored = false;
-  if (record.cursor?.backupPath !== undefined) {
+  const cursorEntries =
+    record.cursorBackups && record.cursorBackups.length > 0
+      ? record.cursorBackups
+      : record.cursor?.backupPath !== undefined
+        ? [record.cursor]
+        : [];
+  const cursorBackupPaths = cursorEntries
+    .map((entry) => entry.backupPath)
+    .filter((p): p is string => typeof p === 'string' && p.length > 0);
+  if (cursorBackupPaths.length > 0) {
     if (opts.restoreCursor) {
-      await opts.restoreCursor(record.cursor.backupPath);
+      for (const backupPath of [...cursorBackupPaths].reverse()) {
+        await opts.restoreCursor(backupPath);
+      }
       cursorRestored = true;
     } else {
-      caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + record.cursor.backupPath);
+      caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + cursorBackupPaths.join(', '));
     }
   }
 

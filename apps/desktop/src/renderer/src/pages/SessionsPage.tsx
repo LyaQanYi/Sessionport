@@ -2,23 +2,30 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertTriangle,
   ArrowLeftRight,
+  CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
+  Download,
   Folder,
   GitBranch,
   Hash,
+  Loader2,
   MessagesSquare,
   RefreshCw,
+  Upload,
   X,
 } from 'lucide-react';
 
 import { api } from '../api.ts';
 import type { SessionRow } from '../api.ts';
 import { AgentGlyph, AGENT_META, agentLabel } from '../agents.tsx';
+import { filterSessionsByEnabled } from '../preferences.ts';
 import {
   buildSessionForest,
   filterSessionForest,
@@ -125,8 +132,12 @@ function highlight(text: string, query: string) {
   );
 }
 
+function sessionSelectionKey(session: SessionRow): string {
+  return session.agent + '|' + session.sessionId + '|' + session.nativePath;
+}
+
 type Row =
-  | { kind: 'header'; key: string; label: string; count: number }
+  | { kind: 'header'; key: string; groupId: string; label: string; count: number }
   | {
       kind: 'session';
       key: string;
@@ -142,10 +153,12 @@ type Row =
 
 export function SessionsPage(props: {
   enabledAgents: string[];
+  prefsReady?: boolean;
   agentFilter: string | null;
   onAgentFilterChange: (agent: string | null) => void;
   onOpen: (session: SessionRow) => void;
   onMigrate: (session: SessionRow) => void;
+  onImportFile?: () => void;
 }) {
   const { locale, t, tError, formatTime } = useT();
   const [query, setQuery] = useState('');
@@ -154,6 +167,15 @@ export function SessionsPage(props: {
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(readExpandedNodes);
   const [searchCollapsed, setSearchCollapsed] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [exportState, setExportState] = useState<
+    | { status: 'idle' }
+    | { status: 'pending' }
+    | { status: 'done'; path: string; events: number }
+    | { status: 'batch-done'; path: string; count: number; failed: number }
+    | { status: 'error'; error: unknown }
+  >({ status: 'idle' });
   const copyTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const { data, isLoading, error, refetch, isFetching } = useQuery({ queryKey: ['sessions'], queryFn: api.listSessions });
@@ -169,11 +191,12 @@ export function SessionsPage(props: {
   }, [query]);
 
   const all = data?.sessions ?? [];
+  const ready = props.prefsReady !== false;
   const warnings = (data?.warnings ?? []).map((warning) => (locale === 'zh-CN' ? warning : warningText(warning, t)));
-  const enabledSessions = useMemo(() => {
-    if (props.enabledAgents.length === 0) return all;
-    return all.filter((row) => props.enabledAgents.includes(row.agent));
-  }, [all, props.enabledAgents]);
+  const enabledSessions = useMemo(
+    () => filterSessionsByEnabled(all, props.enabledAgents, ready),
+    [all, props.enabledAgents, ready],
+  );
 
   const forest = useMemo(() => buildSessionForest(enabledSessions), [enabledSessions]);
 
@@ -205,7 +228,12 @@ export function SessionsPage(props: {
     return next;
   }, [isSearching, expandedNodes, filteredForest.autoExpandKeys, searchCollapsed]);
 
-  const { rows, groupKeys } = useMemo<{ rows: Row[]; groupKeys: string[] }>(() => {
+  const { rows, groupKeys, groupReadableKeys, visibleReadableKeys } = useMemo<{
+    rows: Row[];
+    groupKeys: string[];
+    groupReadableKeys: Map<string, string[]>;
+    visibleReadableKeys: string[];
+  }>(() => {
     const groups = new Map<string, { label: string; nodes: SessionTreeNode<SessionRow>[]; latest: string }>();
     for (const root of filteredForest.roots) {
       const stamp = root.latestActivity || root.session.updatedAt || '';
@@ -221,11 +249,17 @@ export function SessionsPage(props: {
         : [...groups.entries()]; // 时间桶保持「今天/昨天/…」的自然插入顺序
     const result: Row[] = [];
     const keys: string[] = [];
+    const byGroup = new Map<string, string[]>();
+    const allKeys: string[] = [];
     for (const [key, entry] of ordered) {
-      keys.push(groupMode + ':' + key);
+      const gid = groupMode + ':' + key;
+      keys.push(gid);
+      const readableInGroup = entry.nodes.filter((n) => n.session.readable).map((n) => sessionSelectionKey(n.session));
+      byGroup.set(gid, readableInGroup);
+      allKeys.push(...readableInGroup);
       rowGroup(result, key, entry.label, entry.nodes, groupMode, collapsed, effectiveExpanded);
     }
-    return { rows: result, groupKeys: keys };
+    return { rows: result, groupKeys: keys, groupReadableKeys: byGroup, visibleReadableKeys: allKeys };
   }, [filteredForest.roots, groupMode, collapsed, effectiveExpanded, t]);
 
   const allCollapsed = groupKeys.length > 0 && groupKeys.every((key) => collapsed.has(key));
@@ -307,6 +341,83 @@ export function SessionsPage(props: {
     copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1400);
   };
 
+  const selectedSessionsCount = useMemo(
+    () => enabledSessions.filter((s) => s.readable && !s.parentSessionId && selectedKeys.has(sessionSelectionKey(s))).length,
+    [enabledSessions, selectedKeys],
+  );
+
+  const toggleSelectKey = (key: string): void => {
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleGroupSelection = (groupId: string): void => {
+    const groupItems = groupReadableKeys.get(groupId) ?? [];
+    if (groupItems.length === 0) return;
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      const allSelected = groupItems.every((k) => next.has(k));
+      for (const k of groupItems) {
+        if (allSelected) next.delete(k);
+        else next.add(k);
+      }
+      return next;
+    });
+  };
+
+  const handleExport = async (session: SessionRow): Promise<void> => {
+    setExportState({ status: 'pending' });
+    try {
+      const res = await api.exportSessionFile({
+        agent: session.agent,
+        nativePath: session.nativePath,
+        sessionId: session.sessionId,
+        defaultFileName: `${session.agent}-${session.sessionId}.ir.json`,
+      });
+      if (res.canceled || !res.filePath) {
+        setExportState({ status: 'idle' });
+        return;
+      }
+      setExportState({ status: 'done', path: res.filePath, events: res.events ?? 0 });
+    } catch (err) {
+      setExportState({ status: 'error', error: err });
+    }
+  };
+
+  const handleBatchExport = async (): Promise<void> => {
+    const chosen = enabledSessions.filter((s) => s.readable && !s.parentSessionId && selectedKeys.has(sessionSelectionKey(s)));
+    if (chosen.length === 0) return;
+    setExportState({ status: 'pending' });
+    try {
+      const res = await api.exportSessionsArchive({
+        items: chosen.map((s) => ({
+          agent: s.agent,
+          nativePath: s.nativePath,
+          sessionId: s.sessionId,
+          title: s.title,
+        })),
+      });
+      if (res.canceled || !res.filePath) {
+        setExportState({ status: 'idle' });
+        return;
+      }
+      setExportState({
+        status: 'batch-done',
+        path: res.filePath,
+        count: res.exportedCount ?? chosen.length,
+        failed: res.failedCount ?? 0,
+      });
+      setSelectMode(false);
+      setSelectedKeys(new Set());
+    } catch (err) {
+      setExportState({ status: 'error', error: err });
+    }
+  };
+
   return (
     <div className="flex h-full flex-col">
       <Topbar
@@ -316,6 +427,25 @@ export function SessionsPage(props: {
         actions={
           <>
             <SearchField value={query} onChange={setQuery} placeholder={t('sessions.searchPlaceholder')} className="w-56" />
+            <Button
+              variant={selectMode ? 'default' : 'outline'}
+              size="sm"
+              onClick={() => {
+                setSelectMode((prev) => {
+                  if (prev) setSelectedKeys(new Set());
+                  return !prev;
+                });
+              }}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              {t(selectMode ? 'sessions.batchExit' : 'sessions.batchSelect')}
+            </Button>
+            {props.onImportFile ? (
+              <Button variant="outline" size="sm" onClick={props.onImportFile}>
+                <Upload className="h-3.5 w-3.5" />
+                {t('sessions.importFile')}
+              </Button>
+            ) : null}
             <Button variant="outline" size="icon" onClick={() => void refetch()} title={t('common.refresh')} aria-label={t('common.refresh')}>
               <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
             </Button>
@@ -369,6 +499,94 @@ export function SessionsPage(props: {
         </div>
       </div>
 
+      {selectMode ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-subtle/60 px-4 py-2 text-caption">
+          <span className="font-medium text-fg-1 tabular-nums">
+            {t('sessions.batchSelected', { count: selectedSessionsCount })}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-caption"
+            disabled={visibleReadableKeys.length === 0}
+            onClick={() => {
+              setSelectedKeys((current) => {
+                const next = new Set(current);
+                for (const key of visibleReadableKeys) next.add(key);
+                return next;
+              });
+            }}
+          >
+            {t('sessions.batchSelectAll')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-caption"
+            disabled={selectedKeys.size === 0}
+            onClick={() => setSelectedKeys(new Set())}
+          >
+            {t('sessions.batchClear')}
+          </Button>
+          <Button
+            size="sm"
+            className="ml-auto h-7"
+            disabled={selectedSessionsCount === 0 || exportState.status === 'pending'}
+            onClick={() => void handleBatchExport()}
+          >
+            {exportState.status === 'pending' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            {t(exportState.status === 'pending' ? 'sessions.batchExporting' : 'sessions.batchExport')}
+          </Button>
+        </div>
+      ) : null}
+
+      {exportState.status === 'done' ? (
+        <div className="flex shrink-0 items-center gap-2 border-b border-success/30 bg-success/10 px-4 py-1.5 text-caption text-success">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate" title={exportState.path}>
+            {t('sessions.exportDone', { events: exportState.events, path: exportState.path })}
+          </span>
+          <button
+            type="button"
+            onClick={() => setExportState({ status: 'idle' })}
+            className="text-fg-2 hover:text-fg-1"
+            aria-label={t('common.clear')}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : exportState.status === 'batch-done' ? (
+        <div className="flex shrink-0 items-center gap-2 border-b border-success/30 bg-success/10 px-4 py-1.5 text-caption text-success">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate" title={exportState.path}>
+            {exportState.failed > 0
+              ? t('sessions.batchExportDoneWithFailures', { count: exportState.count, failed: exportState.failed, path: exportState.path })
+              : t('sessions.batchExportDone', { count: exportState.count, path: exportState.path })}
+          </span>
+          <button
+            type="button"
+            onClick={() => setExportState({ status: 'idle' })}
+            className="text-fg-2 hover:text-fg-1"
+            aria-label={t('common.clear')}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : exportState.status === 'error' ? (
+        <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-caption text-destructive">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{tError(exportState.error)}</span>
+          <button
+            type="button"
+            onClick={() => setExportState({ status: 'idle' })}
+            className="text-fg-2 hover:text-fg-1"
+            aria-label={t('common.clear')}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : null}
+
       {isLoading ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-body text-fg-2">
           <Spinner /> {t('sessions.loading')}
@@ -387,16 +605,31 @@ export function SessionsPage(props: {
               {rowVirtualizer.getVirtualItems().map((virtualRow) => {
                 const row = rows[virtualRow.index]!;
                 if (row.kind === 'header') {
+                  const groupItems = groupReadableKeys.get(row.groupId) ?? [];
+                  const groupAllSelected = groupItems.length > 0 && groupItems.every((k) => selectedKeys.has(k));
                   return (
                     <div
                       key={row.key}
                       style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: 'translateY(' + virtualRow.start + 'px)' }}
                       className="flex h-[34px] items-center border-b border-border bg-subtle/70"
                     >
+                      {selectMode && groupItems.length > 0 ? (
+                        <input
+                          type="checkbox"
+                          checked={groupAllSelected}
+                          onChange={() => toggleGroupSelection(row.groupId)}
+                          title={t('sessions.batchSelectGroup')}
+                          aria-label={t('sessions.batchSelectGroup')}
+                          className="ml-4 h-3.5 w-3.5 shrink-0 cursor-pointer accent-ring"
+                        />
+                      ) : null}
                       <button
                         type="button"
                         onClick={() => toggleGroup(row.key)}
-                        className="group flex h-full w-full items-center gap-2 px-4 text-left text-caption font-medium text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1"
+                        className={cn(
+                          'group flex h-full w-full items-center gap-2 pr-4 text-left text-caption font-medium text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1',
+                          selectMode && groupItems.length > 0 ? 'pl-2' : 'px-4',
+                        )}
                       >
                         {collapsed.has(row.key) ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />}
                         <span className="truncate">{row.label}</span>
@@ -406,6 +639,9 @@ export function SessionsPage(props: {
                   );
                 }
                 const session = row.session;
+                const selKey = sessionSelectionKey(session);
+                const canSelect = selectMode && row.depth === 0 && session.readable;
+                const isSelected = canSelect && selectedKeys.has(selKey);
                 const resumeCopied = copiedKey === row.key + ':resume';
                 const idCopied = copiedKey === row.key + ':id';
                 const anyCopied = resumeCopied || idCopied;
@@ -454,13 +690,31 @@ export function SessionsPage(props: {
                     ) : (
                       <span className={cn('shrink-0', isNested ? 'mr-0.5 w-4' : 'mr-0.5 w-5')} aria-hidden="true" />
                     )}
+                    {selectMode && row.depth === 0 ? (
+                      <input
+                        type="checkbox"
+                        disabled={!session.readable}
+                        checked={isSelected}
+                        onChange={() => {
+                          if (canSelect) toggleSelectKey(selKey);
+                        }}
+                        aria-label={session.title ?? session.sessionId}
+                        className="mr-2 h-3.5 w-3.5 shrink-0 cursor-pointer accent-ring disabled:cursor-not-allowed disabled:opacity-40"
+                      />
+                    ) : null}
                     <button
                       type="button"
                       data-session-row="true"
                       data-depth={row.depth}
                       disabled={!session.readable}
                       title={session.readable ? undefined : t('sessions.readableHint')}
-                      onClick={() => props.onOpen(session)}
+                      onClick={() => {
+                        if (selectMode) {
+                          if (canSelect) toggleSelectKey(selKey);
+                          return;
+                        }
+                        props.onOpen(session);
+                      }}
                       className={cn(
                         'flex h-full min-w-0 flex-1 items-center gap-2.5 pr-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
                         session.readable ? 'cursor-pointer' : 'cursor-not-allowed',
@@ -500,9 +754,14 @@ export function SessionsPage(props: {
                       ) : null}
                       <div className={cn('items-center gap-0.5', anyCopied ? 'flex' : 'hidden group-hover:flex group-focus-within:flex')}>
                         {session.readable ? (
-                          <RowAction label={t('sessions.migrate')} onClick={() => props.onMigrate(session)}>
-                            <ArrowLeftRight className="h-3.5 w-3.5" />
-                          </RowAction>
+                          <>
+                            <RowAction label={t('sessions.migrate')} onClick={() => props.onMigrate(session)}>
+                              <ArrowLeftRight className="h-3.5 w-3.5" />
+                            </RowAction>
+                            <RowAction label={t('sessions.exportFile')} onClick={() => void handleExport(session)}>
+                              <Download className="h-3.5 w-3.5" />
+                            </RowAction>
+                          </>
                         ) : null}
                         {session.resumeHint ? (
                           <RowAction
@@ -559,7 +818,8 @@ function rowGroup(
   collapsed: Set<string>,
   expandedNodes: ReadonlySet<string>,
 ): void {
-  target.push({ kind: 'header', key: 'header|' + groupMode + ':' + key, label, count: nodes.length });
+  const groupId = groupMode + ':' + key;
+  target.push({ kind: 'header', key: 'header|' + groupId, groupId, label, count: nodes.length });
   if (collapsed.has(groupMode + ':' + key)) return;
   const flat = flattenVisibleTree(nodes, expandedNodes);
   for (const item of flat) {

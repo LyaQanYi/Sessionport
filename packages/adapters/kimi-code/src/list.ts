@@ -8,22 +8,17 @@
  * 容错：目录不存在返回 []；单个 state.json 解析失败只跳过该会话。
  */
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
-import { expandHome, finalizeSessionList } from '@sessionport/core';
+import { finalizeSessionList } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
+
+import { kimiHome, msToIso } from './wire.ts';
+import type { KimiIndexEntry } from './wire.ts';
 
 /** Kimi 数据根目录（含 sessions/ 与 session_index.jsonl）：显式参数 > ~/.kimi-code */
 export function kimiListHome(explicit?: string): string {
-  if (explicit !== undefined && explicit.length > 0) return resolve(expandHome(explicit));
-  return join(homedir(), '.kimi-code');
-}
-
-interface KimiIndexEntry {
-  sessionId?: string;
-  sessionDir?: string;
-  workDir?: string;
+  return kimiHome(explicit);
 }
 
 export async function listKimiSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
@@ -112,11 +107,6 @@ async function readdirSafe(dir: string): Promise<Array<{ name: string; isDirecto
   } catch {
     return [];
   }
-}
-
-function msToIso(value: unknown): string | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-  return new Date(value).toISOString();
 }
 
 function firstString(value: unknown): string | undefined {

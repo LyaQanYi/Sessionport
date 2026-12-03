@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
+import { parseSessionArchive } from '@sessionport/core';
 import { sessionFilePath, verifyClaudeSession } from '../../adapters/claude-code/src/index.ts';
 import { readCodexSession } from '../../adapters/codex/src/index.ts';
+import { listWorkBuddyTranscripts, verifyWorkBuddySession } from '../../adapters/workbuddy/src/index.ts';
 
 const CLI = join(import.meta.dirname, '..', 'src', 'index.ts');
 
@@ -296,6 +298,152 @@ test('CLI status 实时报告 empty / up-to-date / diverged (+merge-back 建议)
       items: Array<{ state: string }>;
     };
     assert.equal(parsedRestored.items[0]?.state, 'up-to-date');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI export → .ir.json → push --to workbuddy --register + verifyWorkBuddySession', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-cli-export-wb-'));
+  try {
+    const claudeHome = join(dir, 'claude-src');
+    const wbHome = join(dir, 'workbuddy-home');
+    const stateHome = join(dir, 'state');
+    const cwd = join(dir, 'repo');
+    mkdirSync(cwd, { recursive: true });
+    const seedId = '99999999-9999-4999-8999-999999999999';
+    const seedFile = writeClaudeSeed(claudeHome, seedId, cwd);
+    const irFile = join(dir, 'exports', 'portable.ir.json');
+    mkdirSync(dirname(irFile), { recursive: true });
+
+    const exp = await runCli(['export', 'claude:' + seedFile, '--out', irFile], dir);
+    assert.equal(exp.code, 0, exp.stderr);
+    assert.equal(existsSync(irFile), true);
+    const irJson = JSON.parse(readFileSync(irFile, 'utf8')) as {
+      irVersion?: string;
+      root?: { source?: { agent?: string } };
+    };
+    assert.ok(typeof irJson.irVersion === 'string' && irJson.irVersion.length > 0);
+    assert.equal(irJson.root?.source?.agent, 'claude-code');
+
+    const pushed = await runCli(
+      ['push', irFile, '--to', 'workbuddy', '--home', wbHome, '--state', stateHome, '--cwd', cwd, '--register'],
+      dir,
+    );
+    assert.equal(pushed.code, 0, pushed.stderr);
+
+    const transcripts = listWorkBuddyTranscripts(wbHome);
+    assert.equal(transcripts.length, 1);
+    const verified = await verifyWorkBuddySession(transcripts[0]!.path, { home: wbHome });
+    assert.equal(verified.ok, true, JSON.stringify(verified.checks, null, 2));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI 批量导出 .zip → push --map-cwd → 幂等跳过 → 单次 undo 整批回滚', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-cli-batch-'));
+  try {
+    const claudeHome = join(dir, 'claude-src');
+    const wbHome = join(dir, 'workbuddy-home');
+    const stateHome = join(dir, 'state');
+    const oldPrefix = join(dir, 'old-ws');
+    const newPrefix = join(dir, 'new-ws');
+    const oldProjA = join(oldPrefix, 'proj-a');
+    const oldProjB = join(oldPrefix, 'proj-b');
+    mkdirSync(oldProjA, { recursive: true });
+    mkdirSync(oldProjB, { recursive: true });
+    mkdirSync(join(newPrefix, 'proj-a'), { recursive: true });
+    mkdirSync(join(newPrefix, 'proj-b'), { recursive: true });
+
+    writeClaudeSeed(claudeHome, 'aaaaaaaa-1111-4111-8111-111111111111', oldProjA);
+    writeClaudeSeed(claudeHome, 'bbbbbbbb-2222-4222-8222-222222222222', oldProjB);
+
+    const zipOut = join(dir, 'exports', 'batch.zip');
+    const exp = await runCli(
+      ['export', '--agent', 'claude-code', '--home', claudeHome, '--out', zipOut, '--json'],
+      dir,
+    );
+    assert.equal(exp.code, 0, exp.stderr);
+    assert.equal(existsSync(zipOut), true);
+    const expJson = JSON.parse(exp.stdout) as { exportedCount: number; format: string };
+    assert.equal(expJson.exportedCount, 2);
+    assert.equal(expJson.format, 'zip');
+
+    const parsedZip = parseSessionArchive(readFileSync(zipOut));
+    assert.equal(parsedZip.bundles.length, 2);
+
+    const pushed = await runCli(
+      [
+        'push',
+        zipOut,
+        '--to',
+        'workbuddy',
+        '--home',
+        wbHome,
+        '--state',
+        stateHome,
+        '--map-cwd',
+        oldPrefix + '=' + newPrefix,
+        '--register',
+        '--json',
+      ],
+      dir,
+    );
+    assert.equal(pushed.code, 0, pushed.stderr);
+    const pushJson = JSON.parse(pushed.stdout) as {
+      total: number;
+      succeeded: number;
+      skipped: number;
+      failed: number;
+      backupId?: string;
+      items: Array<{ status: string; remappedCwd?: string }>;
+    };
+    assert.equal(pushJson.total, 2);
+    assert.equal(pushJson.succeeded, 2);
+    assert.equal(pushJson.skipped, 0);
+    assert.equal(pushJson.failed, 0);
+    assert.ok(pushJson.backupId && pushJson.backupId.length > 0);
+    assert.deepEqual(pushJson.items.map((i) => i.remappedCwd).sort(), [join(newPrefix, 'proj-a'), join(newPrefix, 'proj-b')].sort());
+
+    const transcripts = listWorkBuddyTranscripts(wbHome);
+    assert.equal(transcripts.length, 2);
+    for (const item of transcripts) {
+      const v = await verifyWorkBuddySession(item.path, { home: wbHome });
+      assert.equal(v.ok, true, JSON.stringify(v.checks, null, 2));
+      assert.ok(v.bundle?.root.meta.cwd?.startsWith(newPrefix));
+    }
+
+    // 二次导入同一个 zip 应幂等跳过全部 2 条
+    const secondPush = await runCli(
+      [
+        'push',
+        zipOut,
+        '--to',
+        'workbuddy',
+        '--home',
+        wbHome,
+        '--state',
+        stateHome,
+        '--map-cwd',
+        oldPrefix + '=' + newPrefix,
+        '--json',
+      ],
+      dir,
+    );
+    assert.equal(secondPush.code, 0, secondPush.stderr);
+    const secondJson = JSON.parse(secondPush.stdout) as { succeeded: number; skipped: number; backupId?: string };
+    assert.equal(secondJson.succeeded, 0);
+    assert.equal(secondJson.skipped, 2);
+    assert.equal(secondJson.backupId, undefined);
+
+    // 运行一次 undo 应整批删除两个目标文件
+    const undone = await runCli(['undo', '--state', stateHome, '--json'], dir);
+    assert.equal(undone.code, 0, undone.stderr);
+    const undoJson = JSON.parse(undone.stdout) as { opId: string; deletedFiles: string[] };
+    assert.equal(undoJson.opId, pushJson.backupId);
+    assert.equal(undoJson.deletedFiles.length, 2);
+    assert.equal(listWorkBuddyTranscripts(wbHome).length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -59,6 +59,8 @@ export interface WriteClaudeOptions {
   synthesizeAgentCalls?: boolean;
   /** 是否把跨源工具调用改写为 Claude 原生工具（默认 true；--raw-tools 可关闭） */
   normalizeTools?: boolean;
+  /** 写入行的 entrypoint（Claude Desktop Code 模式用 'claude-desktop' / 'claude-desktop-3p'） */
+  entrypoint?: string;
 }
 
 /** 子代理 meta.json 内容（字段对齐真实 Claude Code 2.1.303） */
@@ -567,7 +569,13 @@ export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeO
       : { session, children: bundle.children, synthesized: 0 };
   const effectiveSession = agentCalls.session;
   const children = agentCalls.children;
-  const ctx: RowContext = { cwd, sessionId, version, gitBranch };
+  const ctx: RowContext = {
+    cwd,
+    sessionId,
+    version,
+    gitBranch,
+    ...(options.entrypoint !== undefined ? { entrypoint: options.entrypoint } : {}),
+  };
   const built = buildChunks(effectiveSession, options, losses);
   const chunks = repairToolPairs(built.chunks, losses);
   const rows = materialize(chunks, ctx, model);
@@ -609,7 +617,13 @@ export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeO
     for (const child of children) {
       const agentId = normalizeAgentId(child, usedAgentIds);
       const childCwd = nonEmptyText(child.session.meta.cwd) ?? cwd;
-      const childCtx: RowContext = { cwd: childCwd, sessionId, version, gitBranch };
+      const childCtx: RowContext = {
+        cwd: childCwd,
+        sessionId,
+        version,
+        gitBranch,
+        ...(options.entrypoint !== undefined ? { entrypoint: options.entrypoint } : {}),
+      };
       const childModel = options.model ?? nonEmptyText(child.session.meta.model) ?? model;
       const childBuilt = buildChunks(child.session, options, losses);
       const childChunks = repairToolPairs(childBuilt.chunks, losses);
@@ -738,6 +752,7 @@ export async function appendClaudeDelta(
   let cwd = options.cwd;
   let version = options.version;
   let gitBranch = options.gitBranch;
+  let entrypoint = options.entrypoint;
   for (const rawLine of existingLines) {
     try {
       const parsed = JSON.parse(rawLine) as {
@@ -747,6 +762,7 @@ export async function appendClaudeDelta(
         cwd?: unknown;
         version?: unknown;
         gitBranch?: unknown;
+        entrypoint?: unknown;
       };
       if (sessionId === undefined && typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0) {
         sessionId = parsed.sessionId;
@@ -759,6 +775,9 @@ export async function appendClaudeDelta(
       }
       if (gitBranch === undefined && typeof parsed.gitBranch === 'string') {
         gitBranch = parsed.gitBranch;
+      }
+      if (entrypoint === undefined && typeof parsed.entrypoint === 'string' && parsed.entrypoint.length > 0) {
+        entrypoint = parsed.entrypoint;
       }
       if ((parsed.type === 'user' || parsed.type === 'assistant') && typeof parsed.uuid === 'string' && parsed.uuid.length > 0) {
         lastUuid = parsed.uuid;
@@ -774,6 +793,7 @@ export async function appendClaudeDelta(
     cwd,
     version,
     gitBranch,
+    ...(entrypoint !== undefined ? { entrypoint } : {}),
     includeChildren: false,
     dryRun: true,
   });

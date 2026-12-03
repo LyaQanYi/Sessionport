@@ -1,5 +1,5 @@
 /** renderer 侧的类型化 API（与主进程 services.ts 的 DTO 对齐） */
-export type AgentId = 'claude-code' | 'claude-desktop' | 'command-code' | 'dsh' | 'codex' | 'opencode' | 'kimi-code' | 'cursor' | 'qoder' | 'workbuddy' | 'antigravity';
+export type AgentId = 'claude-code' | 'claude-desktop' | 'command-code' | 'dsh' | 'codex' | 'opencode' | 'kimi-code' | 'cursor' | 'qoder' | 'workbuddy' | 'antigravity' | 'step-code';
 
 export interface SessionRow {
   agent: AgentId;
@@ -142,11 +142,28 @@ export interface MigrationResult {
   refused?: { reason: string; code?: string; params?: Record<string, unknown> };
 }
 
+export interface BatchHistoryItem {
+  sourceKey: string;
+  sourceAgent?: AgentId;
+  title?: string;
+  targetId: string;
+  paths: string[];
+}
+
+export interface BatchHistorySummary {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  archivePath?: string;
+  items: BatchHistoryItem[];
+}
+
 export interface HistoryRecordSummary {
   version: 1;
   id: string;
   createdAt: string;
-  action: 'push' | 'sync' | 'merge-back' | 'desktop-migrate';
+  action: 'push' | 'sync' | 'merge-back' | 'desktop-migrate' | 'batch-import';
   sourceKey: string;
   target: AgentId;
   targetId: string;
@@ -154,6 +171,8 @@ export interface HistoryRecordSummary {
   caveats: string[];
   files: Array<{ path: string; existed: boolean; bytes?: number }>;
   cursor?: { dbPath: string; composerId: string; backupPath?: string };
+  cursorBackups?: Array<{ dbPath: string; composerId: string; backupPath?: string }>;
+  batch?: BatchHistorySummary;
 }
 
 export interface UndoResult {
@@ -201,10 +220,23 @@ export interface MergeBackResult {
 
 export type DivergedMode = 'auto' | 'force' | 'fork';
 
+export interface CwdRemapRule {
+  from: string;
+  to: string;
+}
+
+export interface CwdRemapConfig {
+  rules?: CwdRemapRule[];
+  overrideCwd?: string;
+  mode?: 'fallback' | 'override-all';
+}
+
 export interface MigrationOptions {
   register?: boolean;
   includeChildren?: boolean;
   home?: string;
+  cwd?: string;
+  cwdRemap?: CwdRemapConfig;
   model?: string;
   stateHome?: string;
   onDiverged?: DivergedMode;
@@ -314,14 +346,172 @@ export function sessionRefOf(row: SessionRow): SessionRef {
   return { nativePath: row.nativePath, sessionId: row.sessionId };
 }
 
+export interface ExportFileResult {
+  canceled: boolean;
+  filePath?: string;
+  sourceAgent?: AgentId;
+  sessionId?: string;
+  title?: string;
+  events?: number;
+  children?: number;
+}
+
+export interface PickIrFileResult {
+  canceled: boolean;
+  filePath?: string;
+}
+
+export interface PickDirectoryResult {
+  canceled: boolean;
+  dirPath?: string;
+}
+
+export interface ImportedFileInfo {
+  filePath: string;
+  irVersion: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  updatedAt?: string;
+  events: number;
+  totalEvents: number;
+  children: number;
+}
+
+export interface ArchiveWarning {
+  agent?: AgentId;
+  sessionId?: string;
+  title?: string;
+  nativePath?: string;
+  reason: string;
+}
+
+export interface ArchiveSessionEntry {
+  id: string;
+  path: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  events: number;
+  totalEvents: number;
+  children: number;
+}
+
+export interface ArchiveManifest {
+  format: 'sessionport-archive';
+  archiveVersion: '1';
+  createdAt: string;
+  exportedCount: number;
+  sessions: ArchiveSessionEntry[];
+  warnings?: ArchiveWarning[];
+}
+
+export interface BatchExportItem {
+  agent: AgentId;
+  nativePath?: string;
+  sessionId?: string;
+  title?: string;
+}
+
+export interface BatchExportResult {
+  canceled: boolean;
+  filePath?: string;
+  exportedCount?: number;
+  failedCount?: number;
+  warnings?: ArchiveWarning[];
+  sessions?: ArchiveSessionEntry[];
+}
+
+export interface ImportedArchiveInfo {
+  filePath: string;
+  manifest: ArchiveManifest;
+  uniqueCwds: string[];
+}
+
+export interface BatchImportPreviewItem {
+  entryId: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  originalCwd?: string;
+  remappedCwd?: string;
+  events: number;
+  children: number;
+  decision: 'fresh' | 'up-to-date' | 'refresh' | 'diverged' | 'error';
+  targetExtra?: number;
+  targetId?: string;
+  targetPath?: string;
+  error?: string;
+}
+
+export interface BatchImportPreview {
+  filePath: string;
+  target: AgentId;
+  total: number;
+  willWriteCount: number;
+  upToDateCount: number;
+  divergedCount: number;
+  errorCount: number;
+  losses: LossEntry[];
+  caps: Record<string, unknown>;
+  versionDrift: VersionDriftInfo;
+  items: BatchImportPreviewItem[];
+}
+
+export interface BatchImportItemResult {
+  entryId: string;
+  sourceAgent: AgentId;
+  sessionId: string;
+  title?: string;
+  originalCwd?: string;
+  remappedCwd?: string;
+  status: 'written' | 'skipped-up-to-date' | 'skipped-diverged' | 'failed';
+  decision?: 'fresh' | 'up-to-date' | 'refresh' | 'diverged';
+  targetId?: string;
+  paths: string[];
+  error?: string;
+}
+
+export interface BatchImportResult {
+  filePath: string;
+  target: AgentId;
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  backupId?: string;
+  losses: LossEntry[];
+  items: BatchImportItemResult[];
+}
+
 export const api = {
   listSessions: () => invoke<ListResult>('sessions:list'),
   readSession: (agent: AgentId, ref: SessionRef, limit?: number, childId?: string) =>
     invoke<ReadResult>('sessions:read', { agent, ...ref, limit, childId }),
+  pickIrFile: () => invoke<PickIrFileResult>('dialog:pickIrFile'),
+  pickDirectory: () => invoke<PickDirectoryResult>('dialog:pickDirectory'),
+  exportSessionFile: (payload: { agent: AgentId; nativePath?: string; sessionId?: string; defaultFileName?: string; outPath?: string }) =>
+    invoke<ExportFileResult>('sessions:exportFile', payload),
+  exportSessionsArchive: (payload: { items: BatchExportItem[]; defaultFileName?: string; outPath?: string }) =>
+    invoke<BatchExportResult>('sessions:exportArchive', payload),
+  inspectIrFile: (filePath: string) => invoke<ImportedFileInfo>('sessions:inspectFile', { filePath }),
+  inspectImportArchive: (filePath: string) => invoke<ImportedArchiveInfo>('sessions:inspectArchive', { filePath }),
   previewMigration: (agent: AgentId, ref: SessionRef, target: AgentId, options: MigrationOptions = {}) =>
     invoke<MigrationPreview>('migrate:preview', { agent, ...ref, target, ...options }),
   runMigration: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MigrationOptions) =>
     invoke<MigrationResult>('migrate:run', { ...payload, ...payload.ref, agent: payload.agent, target: payload.target }),
+  previewImportFile: (filePath: string, target: AgentId, options: MigrationOptions = {}) =>
+    invoke<MigrationPreview>('migrate:previewFile', { filePath, target, ...options }),
+  runImportFile: (payload: { filePath: string; target: AgentId } & MigrationOptions) =>
+    invoke<MigrationResult>('migrate:runFile', payload),
+  previewImportArchive: (filePath: string, target: AgentId, options: MigrationOptions & { entryIds?: string[] } = {}) =>
+    invoke<BatchImportPreview>('migrate:previewArchive', { filePath, target, ...options }),
+  runImportArchive: (payload: { filePath: string; target: AgentId; entryIds?: string[] } & MigrationOptions) =>
+    invoke<BatchImportResult>('migrate:runArchive', payload),
   previewMergeBack: (agent: AgentId, ref: SessionRef, target: AgentId, options: MergeBackOptions = {}) =>
     invoke<MergeBackPreview>('migrate:mergeBackPreview', { agent, ...ref, target, ...options }),
   runMergeBack: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MergeBackOptions) =>

@@ -11,17 +11,22 @@ const LOADERS: Record<AgentId, () => Promise<AgentAdapter>> = {
   'kimi-code': async () => (await import('@sessionport/adapter-kimi-code')).kimiCodeAdapter,
   opencode: async () => (await import('@sessionport/adapter-opencode')).opencodeAdapter,
   qoder: async () => (await import('@sessionport/adapter-qoder')).qoderAdapter,
+  'step-code': async () => (await import('@sessionport/adapter-step-code')).stepCodeAdapter,
   workbuddy: async () => (await import('@sessionport/adapter-workbuddy')).workbuddyAdapter,
 };
 
 export const WRITE_TARGETS = [
   'claude-code',
+  'claude-desktop',
   'command-code',
   'dsh',
   'codex',
   'opencode',
+  'kimi-code',
   'cursor',
   'qoder',
+  'workbuddy',
+  'step-code',
   'antigravity',
 ] as const;
 
@@ -40,6 +45,9 @@ const PREFIXES: ReadonlyArray<[string, AgentId]> = [
   ['opencode', 'opencode'],
   ['cursor', 'cursor'],
   ['qoder', 'qoder'],
+  ['step-code', 'step-code'],
+  ['stepcode', 'step-code'],
+  ['step', 'step-code'],
   ['workbuddy', 'workbuddy'],
   ['wb', 'workbuddy'],
 ];

@@ -139,3 +139,14 @@ export function AntigravityIcon({ className }: { className?: string }): ReactNod
     />
   );
 }
+
+export function StepCodeIcon({ className }: { className?: string }): ReactNode {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cn('shrink-0', className)}>
+      <path
+        clipRule="evenodd"
+        d="M12 0A12 12 0 1 0 12 24A12 12 0 1 0 12 0ZM9.95 4.85h4.1v4.1h-4.1ZM15.05 4.85h4.1v4.1h-4.1ZM9.95 9.95h4.1v4.1h-4.1ZM4.85 15.05h4.1v4.1h-4.1ZM9.95 15.05h4.1v4.1h-4.1Z"
+      />
+    </svg>
+  );
+}

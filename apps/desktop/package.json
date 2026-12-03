@@ -51,6 +51,7 @@
     "react-dom": "^18.3.1",
     "@sessionport/adapter-cursor": "workspace:*",
     "@sessionport/adapter-qoder": "workspace:*",
+    "@sessionport/adapter-step-code": "workspace:*",
     "@sessionport/adapter-workbuddy": "workspace:*"
   },
   "description": "Move a live AI coding-agent session between CLIs and keep going",

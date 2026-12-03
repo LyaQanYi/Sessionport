@@ -10,9 +10,9 @@
 在 Kimi Code 里开始的对话，可以变成 Claude Code 里能用 `/resume` 接着聊的原生会话。
 不是粘贴转录，也不是注入一段摘要：目标 CLI 会像对待自己的会话一样把它加载起来。
 
-> **状态：alpha。** 十一个适配器：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、
-> `cursor`、`qoder`（读写），`antigravity`（原生读取 + 官方安全上下文交接写入），以及
-> `kimi-code`、`workbuddy`、`claude-desktop`（只读源）。每次导出都会明确列出丢了什么。
+> **状态：alpha。** 十二个适配器——**12 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`command-code`、
+> `dsh`、`codex`、`opencode`、`kimi-code`、`cursor`、`qoder`、`step-code`、`workbuddy`（读写），以及
+> `antigravity`（原生读取 + 官方安全上下文交接写入）；任意 harness 均可导出/导入可移植的 `.ir.json` 文件。每次导出都会明确列出丢了什么。
 > 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。
 
 ## 为什么
@@ -81,13 +81,14 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 
 | Agent | 读 | 写 | Resume 验证 | 验证版本 |
 |---|---|---|---|---|
-| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | — | 仅作源（已在 2.4.0 会话验证 reader） | CLI 2.4.0 / format v2 |
+| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 会话目录 + `--register` 索引 | ✅ 离线 CLI `session list / fork / export` 冒烟 | CLI 2.8.1 / format v2 |
 | Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ 新建 composer + headers | ✅ app 内可见；原生工具卡片（含 read）+ 编辑 diff（2026-10-30 CDP 验证） | 3.27.22 |
 | Qoder | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ 新建 transcript 文件 | ✅ Qoder SDK `listSessions/listSubagents`（矩阵；桌面任务列表由服务端驱动） | 1.1.75-hotfix.1 |
-| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | — | 仅作源 | 5.9.3 |
+| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` 注册 | ✅ 结构校验 + 原生 CLI `--export` 加载冒烟 | 1.0.0 |
+| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + 子代理 + `--register` `workbuddy.db` | ✅ 结构校验 + 往返读写 + `--register` 冒烟 | 5.11.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ 降级上下文交接（`.md` + `.ir.json` + 可选 `CreateConversation` API） | ⚠️ 官方安全交接入口（App/IDE + `agy` CLI；不支持 `merge-back`） | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL 会话文件 | ✅ `claude --resume` TUI（矩阵） | CLI 2.1.312 |
-| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | — | 仅作源（Desktop Code / Cowork） | Desktop（只读） |
+| Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code 模式（`jsonl` + `local_*.json`）；Cowork 只读 | ✅ 结构 + entrypoint / 元数据校验 | Desktop（Code 读写） |
 | Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session`（矩阵，可选冒烟） | 1.86.1 |
 | DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 0.2.2-rc.1（format v4） |
 | Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` | 0.167.0 |
@@ -118,32 +119,37 @@ system prompt）和**可修的能力缺口**（无 sidechain 的目标端的子�
 详见 [DESIGN.md §6.1](./DESIGN.md)。
 
 跨端导出时，常见工具调用（shell/read/write/edit/grep/glob/list/todo）默认会改写为目标端原生工具
-（`claude-code`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`），改写与未命中条目均会写入损失清单；
+（`claude-code`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`、`kimi-code`、`workbuddy`、`step-code`），改写与未命中条目均会写入损失清单；
 传 `--raw-tools` 可保留源端原始工具名。
 
 ## 命令
 
 ```
 sessionport inspect <source>
-sessionport pull  <source> [--out ir.json]
-sessionport push  <source> --to <agent> [options]
-sessionport sync  <source> --to <agent> [options]
+sessionport export <source> [--out session.ir.json]   # 导出可移植 IR 文件（等同 pull）
+sessionport export --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
+                                                     # 批量导出多个会话为 .zip 压缩包或归档目录
+sessionport pull   <source> [--out ir.json]
+sessionport push   <source|archive.zip|dir> --to <agent> [options]  # 支持 harness 源、.ir.json、.zip 或归档目录
+sessionport sync   <source|archive.zip|dir> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
-sessionport undo  [<opId>] [--list] [--dry-run]
+sessionport undo   [<opId>] [--list] [--dry-run]
 sessionport status [--state <dir>] [--json]
 sessionport doctor [--agent <agent>] [--json] [--report]
 sessionport verify --agent <agent> [options]
 ```
 
 源：`kimi:<dir>`、`claude:<path|id>`、`claude-desktop:<path|id>`、`commandcode:<path|id>`、`dsh:<dir>`、`codex:<path|id>`、
-`opencode:<path|id>`、`cursor:<composerId>`、`qoder:<path|id>`、`workbuddy:<path|id>`、`antigravity:<路径|id>`，或 IR `.json` 文件。
-目标：`claude-code`、`command-code`、`dsh`、`codex`、`opencode`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`antigravity`（上下文交接）。
+`opencode:<path|id>`、`cursor:<composerId>`、`qoder:<path|id>`、`step-code:<路径|id>`、`workbuddy:<path|id>`、`antigravity:<路径|id>`，`.ir.json` / IR `.json` 文件，或 `.zip` 批量归档。
+目标：`claude-code`、`claude-desktop`、`command-code`、`dsh`、`codex`、`opencode`、`kimi-code`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`step-code`、`workbuddy`、`antigravity`（上下文交接）。
+
+换机迁移与批量安全：跨电脑迁移可重复传入 `--map-cwd <旧前缀=新前缀>`（按路径段边界最长前缀匹配）以及回退 `--cwd <目录>`；批量导入支持 `--on-diverged skip|fork|force`，每条独立登记 `sync` 锚点并归入同一个整批快照，运行一次 `sessionport undo` 即可撤销整批导入。
 
 不只写文件，还注册进目标 app：`--register`（Command Code 桌面列表 / DSH workspace /
-Codex `threads` + `session_index.jsonl`）。在 `push`/`sync`/`merge-back` 时传 `--raw-tools` 可关闭工具语义归一。
+Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json`）。在 `push`/`sync`/`merge-back` 时传 `--raw-tools` 可关闭工具语义归一。
 每次真实写入前会自动把目标原文件与 `registry.json` 备份到 `~/.sessionport/history/<opId>/`，支持用
 `sessionport undo`（及桌面端一键撤销）回滚；当在目标 app 里继续聊过之后，可用 `merge-back` 或
-`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `codex` / `command-code` 走字节级无损尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
+`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `codex` / `command-code` / `step-code` 走字节级无损尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
 
 大会话：`dsh` 目标支持 `--slim`——截断工具结果/参数、较早的 step 只保留消息、丢弃 reasoning，
 让导入的会话装进目标模型的上下文窗口（每一处裁剪都会进损失清单）。
@@ -195,7 +201,7 @@ cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 打包产物默认未签名（macOS 设为 `mac.identity: null`，Windows 为未签名 NSIS 安装包）：
 macOS 首次打开需要右键 → 打开，或执行 `xattr -dr com.apple.quarantine`；Windows 首次运行可能会弹出 SmartScreen 确认提示。
 
-当前界面：跨 agent 的会话浏览器、阅读器（IR 事件、notices、resume 命令）、带 dry-run 损失预览的迁移页。
+当前界面：跨 agent 的会话浏览器（支持多选批量打包导出 `.zip`）、阅读器（IR 事件、notices、resume 命令）、带 dry-run 损失预览的迁移页，支持单条 `.ir.json` 导入导出、`.zip` 批量勾选导入与一键整批撤销，以及换机时的 `cwd` 路径前缀重映射。
 阅读器还会列出子代理会话（例如 Claude Code 落盘的 subagent transcript），可以逐条点进去查看。
 任何页面按 **⌘K**（Ctrl+K）打开命令面板：跨 harness 搜索会话、跳转页面、刷新列表、切换主题。
 IPC 是主进程里一份很小的类型化白名单，带 zod 校验。
@@ -240,17 +246,18 @@ _会话可以按项目或时间分组；侧栏只列出你启用的 harness（�
 packages/
 ├── core/                 # IR schema、损失收集、sync registry、sync 规划
 ├── adapters/
-│   ├── kimi-code/        # 读
-│   ├── claude-code/      # 读/写/verify + claude-desktop 只读
+│   ├── kimi-code/        # 读/写/verify + 索引注册
+│   ├── claude-code/      # 读/写/verify + claude-desktop 读写
 │   ├── command-code/     # 读/写/verify + 桌面端注册
 │   ├── dsh/              # 读/写/verify + workspace 注册
 │   ├── codex/            # 读/写/verify + threads 注册
 │   ├── opencode/         # 读/写/verify + import/export
 │   ├── cursor/           # 读/写/verify（state.vscdb composerData/bubbleId）
 │   ├── qoder/            # 读/写/verify（projects/<slug>/<uuid>.jsonl）
-│   ├── workbuddy/        # 读/verify（projects/<slug>/<sessionId>.jsonl）
+│   ├── step-code/        # 读/写/verify + workspace 注册
+│   ├── workbuddy/        # 读/写/verify + workbuddy.db 注册
 │   └── antigravity/      # 读/交接写/verify（transcript_full.jsonl + handoff/API）
-├── cli/                  # inspect / pull / push / sync / merge-back / undo / status / doctor / verify
+├── cli/                  # inspect / export / pull / push / sync / merge-back / undo / status / doctor / verify
 └── e2e fixtures 放在各 adapter 的 test/ 下
 
 apps/
