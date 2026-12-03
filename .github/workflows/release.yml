@@ -84,13 +84,21 @@ jobs:
     needs: [desktop-dmg, desktop-win]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           pattern: release-*
           merge-multiple: true
+      - name: Extract release notes from CHANGELOG.md
+        run: node scripts/extract-changelog.mjs "${{ github.ref_name }}" --repo "${{ github.repository }}" --out release-notes.md
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: release-assets/*
