@@ -13,9 +13,9 @@ Not a pasted transcript, not a summarized context blob: a native session the tar
 > **Status: alpha.** Twelve adapters — **all 12 readable and writable**: `claude-code`,
 > `claude-desktop` (Code read/write, Cowork read-only), `command-code`, `dsh`, `codex`, `opencode`,
 > `kimi-code`, `cursor`, `qoder`, `step-code`, `workbuddy` (read/write), and
-> `antigravity` (native read + official degraded context handoff write). Any harness can also export/import portable `.ir.json` files.
-> Every export prints exactly what it lost.
-> Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/).
+> `antigravity` (native read + official degraded context handoff write). Any harness can also export/import
+> portable `.ir.json` files and `.zip` batch archives. Every export prints exactly what it lost.
+> Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/). Changelog: [CHANGELOG.md](./CHANGELOG.md).
 
 ## Why
 
@@ -38,11 +38,9 @@ sesport inspect "kimi:./session_.../"
 ```
 
 The desktop app is distributed separately as an unsigned macOS `.dmg`/`.zip` or Windows NSIS `.exe` installer
-(see the releases page, or run `pnpm dist:desktop` / `pnpm dist:desktop:win` from a checkout).
+(see the [releases page](https://github.com/LyaQanYi/Sessionport/releases), or run `pnpm dist:desktop` / `pnpm dist:desktop:win` from a checkout).
 
 ## Quick start
-
-Requires **Node.js >= 24** (TypeScript sources run directly via built-in type stripping; no build step).
 
 ```bash
 # from a checkout (development / hacking on adapters):
@@ -80,6 +78,19 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 
 State lives in `~/.sessionport/registry.json` (`--state <dir>` to override).
 
+### Batch export & cross-machine migration
+
+```bash
+# Export all readable sessions (or one harness / one project) to a portable .zip
+sesport export --all --out ./sessionport-backup.zip
+sesport export --agent claude-code --cwd /Users/alice/repo --out ./repo-sessions.zip
+
+# Import on another machine with cwd prefix remapping (one undo reverts the entire batch)
+sesport push ./sessionport-backup.zip --to codex --register \
+  --map-cwd /Users/alice/repo=/Users/bob/repo --cwd /Users/bob/workspace
+sesport undo
+```
+
 ## Supported agents
 
 | Agent | Read | Write | Resume verified | Against |
@@ -101,9 +112,11 @@ State lives in `~/.sessionport/registry.json` (`--state <dir>` to override).
 > `windows-latest` CI; live native `--resume` checks against installed Windows harnesses remain to be
 > verified in real Windows environments.
 
-Sub-agent sessions: pass `--include-children`. DSH and Claude Code keep the native parent/child tree
-(Claude Code writes `<sessionId>/subagents/agent-<id>.jsonl` + `meta.json`); Command Code has no parent
-concept, so children are written as independent sessions (content preserved, relationship reported as lost).
+Sub-agent sessions: pass `--include-children`. Native subagent structure/links are preserved on
+`claude-code`, `claude-desktop`, `dsh`, `kimi-code`, `qoder`, `workbuddy`, and `step-code` (e.g. Claude Code
+/ Qoder / WorkBuddy write `<sessionId>/subagents/agent-<id>.jsonl`, Kimi Code writes subagent wire logs,
+and Step Code writes `origin: "subagent"` with `parentSessionId`); `command-code` has no parent concept,
+so children are written as independent sessions (content preserved, parent/child relationship reported as lost).
 
 Some sources store a sub-agent as a standalone session with no tool call in the parent (DSH does). Claude
 Code's UI only shows a sidecar transcript under the `Agent` call that spawned it, so such children would be
@@ -142,28 +155,30 @@ bindings are never migrated; the target keeps its own default model and system p
 [DESIGN.md §6.1](./DESIGN.md).
 
 Tool calls (shell/read/write/edit/grep/glob/list/todo) are rewritten by default to the target's native
-tools (`claude-code`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`, `kimi-code`, `workbuddy`, `step-code`), with every rewrite or fallback
-recorded in the loss list; pass `--raw-tools` to keep source tool names unchanged.
+tools (`claude-code`, `claude-desktop`, `codex`, `opencode`, `cursor`, `command-code`, `qoder`, `kimi-code`, `workbuddy`, `step-code`),
+with every rewrite or fallback recorded in the loss list; pass `--raw-tools` to keep source tool names unchanged.
 
 ## Commands
 
 ```
 sessionport inspect <source>
-sessionport export <source> [--out session.ir.json]   # portable IR export (alias of pull)
-sessionport export --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
-                                                     # batch export multiple sessions into a portable .zip (or folder)
-sessionport pull   <source> [--out ir.json]
-sessionport push   <source|archive.zip|dir> --to <agent> [options]  # accepts harness source, .ir.json, .zip, or folder
-sessionport sync   <source|archive.zip|dir> --to <agent> [options]
+sessionport list    [--agent <agent>] [--limit <n>] [--json]
+sessionport export  <source> [--out session.ir.json]   # portable IR export (alias of pull)
+sessionport export  --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
+                                                       # batch export multiple sessions into a portable .zip (or folder)
+sessionport pull    <source> [--out ir.json]
+sessionport push    <source|archive.zip|dir> --to <agent> [options]  # accepts harness source, .ir.json, .zip, or folder
+sessionport sync    <source|archive.zip|dir> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
-sessionport undo   [<opId>] [--list] [--dry-run]
-sessionport status [--state <dir>] [--json]
-sessionport doctor [--agent <agent>] [--json] [--report]
-sessionport verify --agent <agent> [options]
+sessionport undo    [<opId>] [--list] [--dry-run]
+sessionport status  [--state <dir>] [--json]
+sessionport doctor  [--agent <agent>] [--json] [--report]
+sessionport verify  --agent <agent> [options]
+sessionport import  --into <zcode|qoder> <source> [--open] [--verify]
 ```
 
 Sources: `kimi:<dir>`, `claude:<path|id>`, `claude-desktop:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
-`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `step-code:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, an `.ir.json` / IR `.json` file, or a `.zip` batch archive.
+`opencode:<path|id>`, `cursor:<composerId>`, `qoder:<path|id>`, `step-code:<path|id>`, `workbuddy:<path|id>`, `antigravity:<path|id>`, an `.ir.json` / IR `.json` file, or a `.zip` batch archive or export folder.
 Targets: `claude-code`, `claude-desktop`, `command-code`, `dsh`, `codex`, `opencode`, `kimi-code`, `cursor` (needs `--confirm-real`), `qoder`, `step-code`, `workbuddy`, `antigravity` (context handoff).
 
 Cross-machine migration & batch safety: pass repeatable `--map-cwd <oldPrefix=newPrefix>` (with longest-prefix matching and segment boundaries) plus optional `--cwd <fallbackDir>` when importing on a different machine. Batch `push`/`sync` supports `--on-diverged skip|fork|force`, records per-item `sync` anchors, and wraps the entire batch in a single pre-write snapshot so one `sessionport undo` reverts the whole batch cleanly.
@@ -173,7 +188,9 @@ Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `pro
 tool normalization. Real writes record a pre-write backup in `~/.sessionport/history/<opId>/` so `sessionport undo`
 can restore modified files, `registry.json`, and Cursor composer keys; `merge-back` (or `sync --merge-back`)
 incrementally merges target-side follow-up turns back into the source session (with lossless native tail-append on
-`claude-code`, `codex`, `command-code`, and `step-code`), and `sessionport status` shows live sync state and suggested next commands across all registered pairs.
+`claude-code`, `claude-desktop`, `codex`, `command-code`, `kimi-code`, `workbuddy`, and `step-code`), and `sessionport status` shows live sync state and suggested next commands across all registered pairs.
+
+`doctor` & version-drift checks: `sessionport doctor [--agent <agent>] [--json] [--report]` probes locally installed harness versions against Sessionport's verified baselines. Both CLI (`push`/`sync`, skip with `--no-version-check`) and Desktop display non-blocking warnings when an installed harness is newer or older than the verified version. Passing `--report` outputs a sanitized Markdown diagnostic block (without local home paths) ready to paste into a GitHub format-drift issue.
 
 Large sessions: the `dsh` target supports `--slim` — tool results/call arguments are truncated, older steps keep
 only messages, and reasoning is dropped, so the imported session fits the target model's context window
@@ -208,7 +225,7 @@ sessionport import --into qoder workbuddy:<id>  [--open] [--verify]
 
 Details and evidence: [research/official-import-paths.md](./research/official-import-paths.md).
 
-## Desktop app (early)
+## Desktop app
 
 An Electron shell lives in `apps/desktop` — the renderer never touches the filesystem; all adapter work happens in
 the main process (which imports the same `@sessionport/*` packages as the CLI).
@@ -231,18 +248,14 @@ The packaged apps are unsigned by default (`mac.identity: null` on macOS, unsign
 on macOS, first launch needs right-click → Open or `xattr -dr com.apple.quarantine`; on Windows, SmartScreen
 may prompt before allowing the installer to run.
 
-Current screens: session browser (all agents, with multi-select batch export to `.zip`), reader (IR events, notices, resume command), and migration with
-dry-run loss preview before writing — supporting portable `.ir.json` single-file export/import, `.zip` batch import with per-session checklist & atomic batch undo, and cross-machine `cwd` path prefix remapping. The reader also lists sub-agent sessions (e.g. Claude Code's on-disk
-subagent transcripts) and lets you drill into each one. Press **⌘K** (Ctrl+K) anywhere for a command palette:
-search sessions across every harness, jump to a page, refresh the list or switch the theme.
-IPC is a small typed allow-list with zod validation in the main process.
+Current screens: **Sessions** browser (all harnesses, with multi-select batch `.zip` export and single-session `.ir.json` export), **Reader** (IR events, notices, single-session `.ir.json` export, resume command, and sub-agent drill-down into e.g. Claude Code's on-disk sidecars), **Adapters**, **Settings**, and **Migrate**.
+Migrate supports unified `.ir.json` / `.zip` import with a per-session checklist, interactive `cwd` prefix remapping (detected `cwd` quick-fill and folder picker), dry-run loss preview before writing, and pre-migration harness version-drift warnings.
+Press **⌘K** (Ctrl+K) anywhere for a command palette to search sessions across every harness, jump to a page, refresh the list, or cycle the theme. IPC is a small typed allow-list with zod validation in the main process.
 
 The UI is bilingual (zh-CN / en-US): it follows the system language by default and Settings → Language can
 pin one; the choice is stored locally and applies immediately (loss/notice descriptions are translated by code).
 
-The migration page also lists the vendor's own import flows (ZCode ← Claude Code, Qoder ← WorkBuddy)
-with a one-click "open app" and a "verify import" button that reads the target app's own store, plus a
-persistent backup & undo history panel at the bottom for one-click rollback across recent writes.
+Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder ← WorkBuddy) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
 
 | Session browser (Dark) | Session browser (Light) |
 |---|---|
@@ -277,7 +290,7 @@ Light and dark themes follow the system. UI design language credits:
 
 ```
 packages/
-├── core/                 # IR schema, loss collector, sync registry, sync planning
+├── core/                 # IR schema, loss collector, tool normalization, ZIP32 archive & cwd remap, sync registry/planning, undo history, doctor
 ├── adapters/
 │   ├── kimi-code/        # read/write/verify + index registration
 │   ├── claude-code/      # read/write/verify + claude-desktop read/write
@@ -290,7 +303,7 @@ packages/
 │   ├── step-code/        # read/write/verify + workspace registration
 │   ├── workbuddy/        # read/write/verify + workbuddy.db registration
 │   └── antigravity/      # read/write-handoff/verify (transcript_full.jsonl + handoff/API)
-├── cli/                  # inspect / export / pull / push / sync / merge-back / undo / status / doctor / verify
+├── cli/                  # inspect / list / export / pull / push / sync / merge-back / undo / status / doctor / verify / import
 └── e2e fixtures live in each adapter’s test/ folder
 
 apps/
@@ -301,7 +314,9 @@ apps/
 
 ```bash
 pnpm install
-node --test packages/core/test/*.test.ts packages/adapters/*/test/*.test.ts packages/cli/test/*.test.ts
+pnpm test           # core, adapter, and CLI tests
+pnpm test:desktop   # desktop unit & service tests
+pnpm typecheck
 ```
 
 Live resume smoke tests are gated (they cost real model calls):
@@ -315,7 +330,10 @@ SESSIONPORT_OPENCODE_RESUME=1 SESSIONPORT_OPENCODE_MODEL=opencode-go/glm-5.2 pnp
 ## Contributing & security
 
 Adapter contributions must include golden fixtures with the CLI version they were verified against —
-see [CONTRIBUTING.md](./CONTRIBUTING.md). Please report vulnerabilities per [SECURITY.md](./SECURITY.md).
+see [CONTRIBUTING.md](./CONTRIBUTING.md). To report upstream harness format drift, run
+`sessionport doctor --report` and paste the sanitized output into the format-drift GitHub issue template.
+Please report vulnerabilities per [SECURITY.md](./SECURITY.md). Release history is documented in
+[CHANGELOG.md](./CHANGELOG.md).
 
 Session logs contain prompts, code, and sometimes secrets: Sessionport is local-first with zero telemetry.
 

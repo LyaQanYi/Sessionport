@@ -12,8 +12,8 @@
 
 > **状态：alpha。** 十二个适配器——**12 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`command-code`、
 > `dsh`、`codex`、`opencode`、`kimi-code`、`cursor`、`qoder`、`step-code`、`workbuddy`（读写），以及
-> `antigravity`（原生读取 + 官方安全上下文交接写入）；任意 harness 均可导出/导入可移植的 `.ir.json` 文件。每次导出都会明确列出丢了什么。
-> 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。
+> `antigravity`（原生读取 + 官方安全上下文交接写入）；任意 harness 均可导出/导入可移植的 `.ir.json` 单会话文件与 `.zip` 批量归档。每次导出都会明确列出丢了什么。
+> 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。更新日志：[CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（[English](./CHANGELOG.md)）。
 
 ## 为什么
 
@@ -34,12 +34,10 @@ npm install -g sesport          # 命令：sesport / sesp / sessionport
 sesport inspect "kimi:./session_.../"
 ```
 
-桌面端单独以未签名的 macOS `.dmg`/`.zip` 或 Windows NSIS `.exe` 安装包分发（见 releases 页面，或在 checkout 里跑
+桌面端单独以未签名的 macOS `.dmg`/`.zip` 或 Windows NSIS `.exe` 安装包分发（见 [releases 页面](https://github.com/LyaQanYi/Sessionport/releases)，或在 checkout 里跑
 `pnpm dist:desktop` / `pnpm dist:desktop:win`）。
 
 ## 快速开始
-
-需要 **Node.js >= 24**（TypeScript 由内置类型擦除直接运行，无需构建步骤）。
 
 ```bash
 # 从仓库源码使用（开发 / 改适配器）：
@@ -77,6 +75,19 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 
 状态保存在 `~/.sessionport/registry.json`（用 `--state <dir>` 覆盖）。
 
+### 批量导出与跨机迁移
+
+```bash
+# 导出全部可读会话（或指定单一 harness / 单个项目）为可移植 .zip
+sesport export --all --out ./sessionport-backup.zip
+sesport export --agent claude-code --cwd /Users/alice/repo --out ./repo-sessions.zip
+
+# 在另一台机器导入并重映射 cwd 路径前缀（一次 undo 即可回滚整批操作）
+sesport push ./sessionport-backup.zip --to codex --register \
+  --map-cwd /Users/alice/repo=/Users/bob/repo --cwd /Users/bob/workspace
+sesport undo
+```
+
 ## 支持的 agent
 
 | Agent | 读 | 写 | Resume 验证 | 验证版本 |
@@ -97,14 +108,26 @@ node packages/cli/src/index.ts sync "dsh:<session-dir>" --to command-code --regi
 > **平台支持状态**：Core、各适配器、CLI 与桌面端单测以及 Windows NSIS `.exe` 打包已在
 > `windows-latest` CI 通过；在真实 Windows 环境下对应客户端的实机 `--resume` 验证仍有待补充。
 
-子代理会话：加 `--include-children`。DSH 和 Claude Code 保留原生父子树（Claude Code 写成
-`<sessionId>/subagents/agent-<id>.jsonl` + `meta.json`）；Command Code 没有父子概念，子代理会被写成
-独立会话（内容保留，父子关系记入损失清单）。
+子代理会话：加 `--include-children`。`claude-code`、`claude-desktop`、`dsh`、`kimi-code`、`qoder`、`workbuddy`
+和 `step-code` 会保留原生父子结构或关联（例如 Claude Code / Qoder / WorkBuddy 写入 `<sessionId>/subagents/agent-<id>.jsonl`，
+Kimi Code 写入子代理 wire 日志，Step Code 写入 `origin: "subagent"` 与 `parentSessionId`）；`command-code` 没有父子概念，
+子代理会被写成独立会话（内容保留，父子关系记入损失清单）。
+
+有些源会把子代理存成独立会话、父会话里没有对应的工具调用（例如 DSH）。Claude Code 的 UI 只会在派生它的
+`Agent` 调用下显示 sidecar transcript，直接写入会导致界面上看不见这些子代理。开启 `--synthesize-agent-calls`
+（仅限 `claude-code` 目标，默认关闭）时，会在子代理开始时间点向父会话插入一对合成的 `Agent` tool_use/tool_result，
+让 UI 能点进 sidecar；这对调用在源端并不存在，会记为一条 info 级损失（`claude.subagent-agent-call-synthesized`）。
 
 验证可复现：`pnpm matrix` 会把每对迁移写进隔离目标目录，再尽量用目标端自己的入口加载
-（`claude --resume` TUI、DSH headless、Cursor/Qoder 结构 + SDK）。最近一次结果：
+（`claude --resume` TUI、DSH headless、Cursor/Qoder 结构 + SDK），并记录已安装的目标版本（`versions.json`）以便追溯；
+单对重跑会合并进已有结果而不会整份覆盖。每对组合默认固定一条源会话，当源会话已被清理时脚本会自动挑选最新一条满足条件的会话
+（根会话、未归档、近期、真实 cwd、`>= 20` 事件），在 `results.json` 中记录 `mode: auto` 与原因，无合适会话时标记为 `skip`；
+传入 `--sources-only` 可预览选择结果。最近一次结果：
 [research/verification-matrix-2026-11-09.md](research/verification-matrix-2026-11-09.md)
 （2026-10-30 基线：[verification-matrix-2026-10-30.md](research/verification-matrix-2026-10-30.md)）。
+该轮运行覆盖 12 组迁移（5 个源 agent 到 7 个目标端，含 Kimi Code 作为源端），表格中的「验证版本」即每行结论最后确认时对应的版本：
+2026-11-09 全量复跑了结构校验，原生加载在当前宿主机允许的范围内再次确认（Claude TUI 检查因无法分配 pty、Qoder 本机未再安装而记为 skip，而非失败）；
+Codex 0.167 在隔离目录中需要 `config.toml`（脚本会复制脱敏配置），Cursor 的界面渲染自 3.27.22 后未再重测。
 
 ## 保真度是怎么算的
 
@@ -119,28 +142,30 @@ system prompt）和**可修的能力缺口**（无 sidechain 的目标端的子�
 详见 [DESIGN.md §6.1](./DESIGN.md)。
 
 跨端导出时，常见工具调用（shell/read/write/edit/grep/glob/list/todo）默认会改写为目标端原生工具
-（`claude-code`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`、`kimi-code`、`workbuddy`、`step-code`），改写与未命中条目均会写入损失清单；
-传 `--raw-tools` 可保留源端原始工具名。
+（`claude-code`、`claude-desktop`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`、`kimi-code`、`workbuddy`、`step-code`），
+改写与未命中条目均会写入损失清单；传 `--raw-tools` 可保留源端原始工具名。
 
 ## 命令
 
 ```
-sessionport inspect <source>
-sessionport export <source> [--out session.ir.json]   # 导出可移植 IR 文件（等同 pull）
-sessionport export --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
-                                                     # 批量导出多个会话为 .zip 压缩包或归档目录
-sessionport pull   <source> [--out ir.json]
-sessionport push   <source|archive.zip|dir> --to <agent> [options]  # 支持 harness 源、.ir.json、.zip 或归档目录
-sessionport sync   <source|archive.zip|dir> --to <agent> [options]
+sessionport inspect    <source>
+sessionport list       [--agent <agent>] [--limit <n>] [--json]
+sessionport export     <source> [--out session.ir.json]   # 导出可移植 IR 文件（等同 pull）
+sessionport export     --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>
+                                                          # 批量导出多个会话为 .zip 压缩包或归档目录
+sessionport pull       <source> [--out ir.json]
+sessionport push       <source|archive.zip|dir> --to <agent> [options]  # 支持 harness 源、.ir.json、.zip 或归档目录
+sessionport sync       <source|archive.zip|dir> --to <agent> [options]
 sessionport merge-back <source> --from <agent> [--append-diverged]
-sessionport undo   [<opId>] [--list] [--dry-run]
-sessionport status [--state <dir>] [--json]
-sessionport doctor [--agent <agent>] [--json] [--report]
-sessionport verify --agent <agent> [options]
+sessionport undo       [<opId>] [--list] [--dry-run]
+sessionport status     [--state <dir>] [--json]
+sessionport doctor     [--agent <agent>] [--json] [--report]
+sessionport verify     --agent <agent> [options]
+sessionport import     --into <zcode|qoder> <source> [--open] [--verify]
 ```
 
-源：`kimi:<dir>`、`claude:<path|id>`、`claude-desktop:<path|id>`、`commandcode:<path|id>`、`dsh:<dir>`、`codex:<path|id>`、
-`opencode:<path|id>`、`cursor:<composerId>`、`qoder:<path|id>`、`step-code:<路径|id>`、`workbuddy:<path|id>`、`antigravity:<路径|id>`，`.ir.json` / IR `.json` 文件，或 `.zip` 批量归档。
+源：`kimi:<目录>`、`claude:<路径|id>`、`claude-desktop:<路径|id>`、`commandcode:<路径|id>`、`dsh:<目录>`、`codex:<路径|id>`、
+`opencode:<路径|id>`、`cursor:<composerId>`、`qoder:<路径|id>`、`step-code:<路径|id>`、`workbuddy:<路径|id>`、`antigravity:<路径|id>`，`.ir.json` / IR `.json` 文件，或 `.zip` 批量归档 / 导出目录。
 目标：`claude-code`、`claude-desktop`、`command-code`、`dsh`、`codex`、`opencode`、`kimi-code`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`step-code`、`workbuddy`、`antigravity`（上下文交接）。
 
 换机迁移与批量安全：跨电脑迁移可重复传入 `--map-cwd <旧前缀=新前缀>`（按路径段边界最长前缀匹配）以及回退 `--cwd <目录>`；批量导入支持 `--on-diverged skip|fork|force`，每条独立登记 `sync` 锚点并归入同一个整批快照，运行一次 `sessionport undo` 即可撤销整批导入。
@@ -149,7 +174,9 @@ sessionport verify --agent <agent> [options]
 Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json`）。在 `push`/`sync`/`merge-back` 时传 `--raw-tools` 可关闭工具语义归一。
 每次真实写入前会自动把目标原文件与 `registry.json` 备份到 `~/.sessionport/history/<opId>/`，支持用
 `sessionport undo`（及桌面端一键撤销）回滚；当在目标 app 里继续聊过之后，可用 `merge-back` 或
-`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `codex` / `command-code` / `step-code` 走字节级无损尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
+`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `claude-desktop` / `codex` / `command-code` / `kimi-code` / `workbuddy` / `step-code` 走原生尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
+
+`doctor` 与版本漂移检测：`sessionport doctor [--agent <agent>] [--json] [--report]` 会探测本机已安装的各 harness 版本，并与 Sessionport 已验证基线对比。当检测到本机版本高于或低于已验证版本时，CLI（`push`/`sync`，可用 `--no-version-check` 跳过）与桌面端均会给出非阻塞提示；加 `--report` 会输出不含本地 home 路径的脱敏 Markdown 诊断块，方便直接贴进 GitHub 格式漂移 Issue。
 
 大会话：`dsh` 目标支持 `--slim`——截断工具结果/参数、较早的 step 只保留消息、丢弃 reasoning，
 让导入的会话装进目标模型的上下文窗口（每一处裁剪都会进损失清单）。
@@ -179,7 +206,7 @@ sessionport import --into qoder workbuddy:<id>  [--open] [--verify]
 
 细节与证据：[research/official-import-paths.md](./research/official-import-paths.md)。
 
-## 桌面端（early）
+## 桌面端
 
 Electron 壳在 `apps/desktop`——渲染进程不碰文件系统，所有 adapter 工作都在主进程里做
 （主进程直接 import 与 CLI 相同的 `@sessionport/*` 包）。
@@ -201,16 +228,15 @@ cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 打包产物默认未签名（macOS 设为 `mac.identity: null`，Windows 为未签名 NSIS 安装包）：
 macOS 首次打开需要右键 → 打开，或执行 `xattr -dr com.apple.quarantine`；Windows 首次运行可能会弹出 SmartScreen 确认提示。
 
-当前界面：跨 agent 的会话浏览器（支持多选批量打包导出 `.zip`）、阅读器（IR 事件、notices、resume 命令）、带 dry-run 损失预览的迁移页，支持单条 `.ir.json` 导入导出、`.zip` 批量勾选导入与一键整批撤销，以及换机时的 `cwd` 路径前缀重映射。
-阅读器还会列出子代理会话（例如 Claude Code 落盘的 subagent transcript），可以逐条点进去查看。
-任何页面按 **⌘K**（Ctrl+K）打开命令面板：跨 harness 搜索会话、跳转页面、刷新列表、切换主题。
-IPC 是主进程里一份很小的类型化白名单，带 zod 校验。
+当前界面包括：**会话**浏览页（支持多选批量打包导出 `.zip` 以及单条导出 `.ir.json`）、**阅读器**（IR 事件流、notices、单条导出 `.ir.json`、resume 命令，并可逐条点进 Claude Code 落盘的子代理会话）、**适配器**、**设置**和**迁移**页。
+迁移页提供统一的 `.ir.json` / `.zip` 导入入口，支持按会话勾选清单、交互式 `cwd` 路径前缀重映射（含已检测 `cwd` 快捷填充与目录选择器）、写入前 dry-run 损失预览，以及迁移前 harness 版本漂移告警。
+任何页面按 **⌘K**（Ctrl+K）可打开命令面板：跨 harness 搜索会话、跳转页面、刷新列表或切换主题；IPC 是主进程里一份很小的类型化白名单，带 zod 校验。
 
 界面支持中英双语（zh-CN / en-US）：默认跟随系统语言，设置 → 语言可以固定其中一种；
 选择存在本地、立即生效（损失/提示文案按 code 翻译）。
 
 迁移页还会列出厂商自己的导入流程（ZCode ← Claude Code、Qoder ← WorkBuddy），
-带「一键打开 app」和「验证导入」按钮（直接读目标 app 自己的存储），并在底部提供常驻的备份与撤销历史面板，可对近期写入随时一键回滚。
+带「一键打开 app」和「验证导入」按钮（直接读目标 app 自己的存储），并在底部提供常驻的**备份与撤销历史**面板，支持展开查看批量导入记录并对近期写入一键整批回滚。
 
 | 会话浏览（深色） | 会话浏览（浅色） |
 |---|---|
@@ -244,7 +270,7 @@ _会话可以按项目或时间分组；侧栏只列出你启用的 harness（�
 
 ```
 packages/
-├── core/                 # IR schema、损失收集、sync registry、sync 规划
+├── core/                 # IR schema、损失收集、工具归一、ZIP32 归档与 cwd 重映射、sync registry/规划、撤销历史、doctor
 ├── adapters/
 │   ├── kimi-code/        # 读/写/verify + 索引注册
 │   ├── claude-code/      # 读/写/verify + claude-desktop 读写
@@ -257,7 +283,7 @@ packages/
 │   ├── step-code/        # 读/写/verify + workspace 注册
 │   ├── workbuddy/        # 读/写/verify + workbuddy.db 注册
 │   └── antigravity/      # 读/交接写/verify（transcript_full.jsonl + handoff/API）
-├── cli/                  # inspect / export / pull / push / sync / merge-back / undo / status / doctor / verify
+├── cli/                  # inspect / list / export / pull / push / sync / merge-back / undo / status / doctor / verify / import
 └── e2e fixtures 放在各 adapter 的 test/ 下
 
 apps/
@@ -268,7 +294,9 @@ apps/
 
 ```bash
 pnpm install
-node --test packages/core/test/*.test.ts packages/adapters/*/test/*.test.ts packages/cli/test/*.test.ts
+pnpm test           # core、各适配器与 CLI 测试
+pnpm test:desktop   # 桌面端单元测试与服务测试
+pnpm typecheck
 ```
 
 真实 resume 冒烟测试是门控的（会真实调用模型）：
@@ -282,7 +310,8 @@ SESSIONPORT_OPENCODE_RESUME=1 SESSIONPORT_OPENCODE_MODEL=opencode-go/glm-5.2 pnp
 ## 贡献与安全
 
 新增适配器必须附带基准 fixtures，并注明验证时使用的 CLI 版本——见 [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)（[English](./CONTRIBUTING.md)）。
-漏洞请按 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md)（[English](./SECURITY.md)）报告。
+遇到上游 harness 格式变化（format drift）时，请运行 `sessionport doctor --report` 并将脱敏诊断输出贴入格式漂移 GitHub Issue 模板。
+漏洞请按 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md)（[English](./SECURITY.md)）报告。各版本更新记录见 [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（[English](./CHANGELOG.md)）。
 
 会话日志包含 prompt、代码，有时还有密钥：Sessionport 是本地优先、零遥测的。
 
