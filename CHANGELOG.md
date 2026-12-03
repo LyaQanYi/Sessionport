@@ -3,6 +3,47 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.16] — 2026-12-03
+
+npm: `sesport@0.1.16` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.16` GitHub release.
+
+### Added
+
+- **All 12 harnesses now readable and writable (full cross-harness portability).**
+  - New **Step Code** (`step-code`) read/write/verify adapter
+    (`~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` + `web-workspaces.json` registration,
+    bidirectional tool normalization, lossless `appendDelta`, and native `--export` smoke check).
+  - Added native writers, `appendDelta`, `countTarget`, and registration support for
+    **Kimi Code** (`kimi-code`, v2 layout + `session_index.jsonl` / `projects.json`),
+    **Claude Desktop** (`claude-desktop`, Code mode `jsonl` + `local_*.json`; Cowork kept read-only),
+    and **WorkBuddy** (`workbuddy`, OpenAI Responses JSONL + subagents + `--register` `workbuddy.db`
+    SQLite upsert).
+- **Portable `.ir.json` single-file and `.zip` batch export/import, cross-machine `cwd` remapping, and atomic batch undo.**
+  - Added zero-dependency ZIP32 codec with Zip-Slip path-traversal & size-limit protection,
+    `manifest.json` + `sessions/*.ir.json` archive format (plus raw-zipped `.ir.json` fallback),
+    and segment-boundary longest-prefix `cwd` path remapping (`packages/core/src/archive.ts`).
+  - Added `beginBatchBackup` and `action: 'batch-import'` in `packages/core/src/history.ts` so
+    an entire batch import rolls back in one `undo` (restoring modified files, pre-batch
+    `registry.json`, and reverse-order Cursor composer backups).
+  - CLI: added `export` alias, batch `export --all|--agent <agent> [--cwd <dir>] --out <backup.zip|dir>`,
+    batch `push`/`sync` for `.zip` archives and directories with `--map-cwd <old=new>`,
+    `--on-diverged skip|fork|force`, and batch `undo`.
+  - Desktop: added Sessions multi-select batch `.zip` export, Sessions/Reader single `.ir.json`
+    export, Migrate unified `.ir.json`/`.zip` import with session checklist, interactive `cwd`
+    prefix remapping (with detected `cwd` quick-fill and folder picker), batch preview/write/undo,
+    and expandable batch records in Backup History.
+- **Harness version drift `doctor` & GitHub issue templates.**
+  - Added `sessionport doctor [--agent] [--json] [--report]` (sanitized Markdown diagnostics without
+    local home paths), CLI/Desktop version drift warnings before migration, and GitHub
+    `bug_report.yml` / `format_drift.yml` issue templates.
+
+### Changed
+
+- **Sidebar filters to enabled harnesses only.** Desktop sidebar now displays only harnesses
+  enabled by the user (auto-detected from local data directories on first run, toggleable in
+  Settings).
+
 ## [0.1.15] — 2026-11-30
 
 npm: `sesport@0.1.15` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
