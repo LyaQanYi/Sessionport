@@ -8,7 +8,8 @@
     "./write": "./src/write.ts",
     "./verify": "./src/verify.ts",
     "./wire": "./src/wire.ts",
-    "./adapter": "./src/adapter.ts"
+    "./adapter": "./src/adapter.ts",
+    "./register": "./src/register.ts"
   },
   "dependencies": {
     "@sessionport/core": "workspace:*"
@@ -17,7 +18,7 @@
   "engines": {
     "node": ">=24"
   },
-  "description": "Qoder adapter (read/write/verify)",
+  "description": "Qoder adapter (read/write/verify + desktop registration)",
   "repository": {
     "type": "git",
     "url": "https://github.com/LyaQanYi/Sessionport.git",

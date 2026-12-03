@@ -46,11 +46,30 @@ function createWindow(): void {
       clearTimeout(timer);
       console.log('[smoke] renderer loaded');
       // 冒烟时可选：切到某个导航页 / 打开第一个或指定标题的会话 / 再点进第一个子代理
+      const shot = process.env['SESSIONPORT_SMOKE_SHOT'];
       const nav = process.env['SESSIONPORT_SMOKE_NAV'];
       const openFirst = process.env['SESSIONPORT_SMOKE_OPEN_FIRST'] === '1';
       const openMatch = process.env['SESSIONPORT_SMOKE_OPEN_MATCH'];
       const openChild = process.env['SESSIONPORT_SMOKE_OPEN_CHILD'] === '1';
       const searchText = process.env['SESSIONPORT_SMOKE_SEARCH'];
+      const openPalette = process.env['SESSIONPORT_SMOKE_PALETTE'] === '1';
+
+      // 若要截图或自动化交互，先等待 paths 与 sessions 列表加载完成（最长 60 秒）
+      if (shot || nav || openFirst || openMatch || searchText || openPalette) {
+        let ready = false;
+        for (let attempt = 0; attempt < 300 && !ready; attempt += 1) {
+          try {
+            ready = (await window.webContents.executeJavaScript(
+              `Boolean(document.querySelector('[data-app-ready="true"]'))`,
+            )) as boolean;
+          } catch {
+            ready = false;
+          }
+          if (!ready) await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        if (!ready) console.error('[smoke] timeout waiting for data-app-ready');
+      }
+
       if (nav || openFirst || openMatch || searchText) {
         try {
           if (searchText !== undefined && searchText.length > 0) {
@@ -140,7 +159,6 @@ function createWindow(): void {
         }
       }
 
-      const shot = process.env['SESSIONPORT_SMOKE_SHOT'];
       if (shot) {
         // 给 React 一点时间挂载并完成首屏数据加载，再截图
         await new Promise((resolve) => setTimeout(resolve, 1200));

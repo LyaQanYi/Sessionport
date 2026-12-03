@@ -21,6 +21,7 @@ const HOME_KEY: Record<string, string> = {
   opencode: 'opencode',
   cursor: 'cursor',
   qoder: 'qoder',
+  'qoder-cn': 'qoderCn',
   workbuddy: 'workbuddy',
   antigravity: 'antigravity',
   'step-code': 'stepCode',

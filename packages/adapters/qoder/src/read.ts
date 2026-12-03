@@ -28,8 +28,8 @@ import type {
   QoderUserLine,
   QoderWorkspaceDirectoriesLine,
 } from './wire.ts';
+import type { QoderVariant } from './wire.ts';
 import {
-  QODER_AGENT,
   clip,
   parseQoderLines,
   qoderAssistantText,
@@ -45,7 +45,9 @@ import {
 } from './wire.ts';
 
 export interface ReadQoderOptions {
-  /** Qoder 数据根目录，默认 $QODERCN_CONFIG_DIR 或 ~/.qoder-cn */
+  /** Qoder 变体：qoder（国际版，默认 ~/.qoder）或 qoder-cn（国内版，默认 ~/.qoder-cn） */
+  variant?: QoderVariant;
+  /** Qoder 数据根目录（默认按 variant 探测 $QODER_CONFIG_DIR / ~/.qoder 或 $QODERCN_CONFIG_DIR / ~/.qoder-cn） */
   home?: string;
   /** 覆盖标题（默认 custom-title/ai-title/last-prompt/首条 user 文本） */
   title?: string;
@@ -56,6 +58,7 @@ export interface ReadQoderOptions {
 }
 
 export interface ConvertQoderOptions {
+  variant?: QoderVariant;
   sessionId?: string;
   filePath?: string;
   title?: string;
@@ -92,6 +95,7 @@ interface Counters {
   attachments: Map<string, number>;
   systemLines: number;
   progressLines: number;
+  fileSnapshots: number;
   unknownBlocks: Map<string, number>;
   unknownLines: Map<string, number>;
   compactBoundaries: number;
@@ -111,6 +115,7 @@ function emptyCounters(): Counters {
     attachments: new Map(),
     systemLines: 0,
     progressLines: 0,
+    fileSnapshots: 0,
     unknownBlocks: new Map(),
     unknownLines: new Map(),
     compactBoundaries: 0,
@@ -204,6 +209,7 @@ export function selectActiveQoderLines(lines: QoderLine[], sessionId: string): A
 
 /** 单份 transcript -> IrSession；不读盘 */
 export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOptions = {}): { session: IrSession; stats: QoderConvertStats; selection: ActiveSelection } {
+  const variant = options.variant ?? 'qoder';
   const counters = emptyCounters();
   const notices: IrNotice[] = [];
   const events: IrEvent[] = [];
@@ -397,6 +403,11 @@ export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOpt
       continue;
     }
 
+    if (type === 'file-history-snapshot') {
+      counters.fileSnapshots += 1;
+      continue;
+    }
+
     if (type === 'workspace-directories' || type === 'runtime-config' || type === 'worktree-state' || type === 'active-leaf' || type === 'last-prompt' || type === 'custom-title' || type === 'ai-title') {
       continue;
     }
@@ -441,6 +452,9 @@ export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOpt
   if (counters.progressLines > 0) {
     notices.push({ code: 'qoder.progress-lines-skipped', message: 'progress 行是流式进度，已跳过', count: counters.progressLines, severity: 'info' });
   }
+  if (counters.fileSnapshots > 0) {
+    notices.push({ code: 'qoder.file-snapshots-skipped', message: 'file-history-snapshot 是文件备份元数据，不属于对话内容', count: counters.fileSnapshots, severity: 'info' });
+  }
   for (const [type, count] of counters.unknownBlocks) {
     notices.push({ code: 'qoder.unknown-content-block', message: '未识别的 content block ' + type, count, severity: 'warning' });
   }
@@ -449,11 +463,11 @@ export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOpt
   }
 
   const sessionId = nativeSessionId ?? (options.filePath !== undefined ? basename(options.filePath, '.jsonl') : 'unknown');
-  const title = textOf(options.title) ?? customTitle ?? aiTitle ?? lastPromptLine ?? summaryTitle ?? (firstPrompt !== undefined ? clip(firstPrompt, 80) : undefined) ?? 'Qoder session';
+  const title = textOf(options.title) ?? customTitle ?? aiTitle ?? lastPromptLine ?? summaryTitle ?? (firstPrompt !== undefined ? clip(firstPrompt, 80) : undefined) ?? (variant === 'qoder-cn' ? 'Qoder CN session' : 'Qoder session');
   const session: IrSession = {
-    id: 'qoder:' + sessionId,
+    id: variant + ':' + sessionId,
     source: {
-      agent: QODER_AGENT,
+      agent: variant,
       nativeSessionId: sessionId,
       ...(options.filePath !== undefined ? { nativePath: options.filePath } : {}),
       ...(version !== undefined ? { formatVersion: version } : {}),
@@ -505,11 +519,13 @@ export function parseQoderTranscript(text: string, options: ConvertQoderOptions 
 
 /** 读一个 Qoder 会话：session id 或 .jsonl 路径 */
 export async function readQoderSession(input: string, options: ReadQoderOptions = {}): Promise<IrBundle> {
-  const home = qoderHome(options.home);
+  const variant = options.variant ?? 'qoder';
+  const home = qoderHome(options.home, variant);
   const path = resolveQoderSessionPath(input, home);
   const parsed = readQoderLines(path);
   const sessionId = basename(path, '.jsonl');
   const bundle = qoderLinesToBundle(parsed.lines, {
+    variant,
     sessionId,
     filePath: path,
     title: options.title,
@@ -538,6 +554,7 @@ export async function readQoderSession(input: string, options: ReadQoderOptions 
       const metaTitle = textOf(sidecar?.description);
       const childParsed = readQoderLines(childPath);
       const { session: childSession } = qoderLinesToSession(childParsed.lines, {
+        variant,
         sessionId: agentId,
         filePath: childPath,
         idPrefix: 'qd-child',
@@ -557,6 +574,10 @@ export async function readQoderSession(input: string, options: ReadQoderOptions 
     bundle.root.notices.push({ code: 'qoder.subagents', message: 'Qoder 子代理 transcript 已作为 children 读入', count: children.length, severity: 'info' });
   }
   return { irVersion: IR_VERSION, createdAt: bundle.createdAt, root: bundle.root, children };
+}
+
+export async function readQoderCnSession(input: string, options: Omit<ReadQoderOptions, 'variant'> = {}): Promise<IrBundle> {
+  return readQoderSession(input, { ...options, variant: 'qoder-cn' });
 }
 
 export function printQoderSummary(bundle: IrBundle): string {

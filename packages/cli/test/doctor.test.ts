@@ -26,7 +26,7 @@ function runCli(args: string[]): Promise<{ code: number | null; stdout: string; 
   });
 }
 
-test('CLI doctor --json：返回 12 家 harness 的诊断结构', async () => {
+test('CLI doctor --json：返回 13 家 harness 的诊断结构', async () => {
   const res = await runCli(['doctor', '--json']);
   assert.equal(res.code, 0, res.stderr);
   const parsed = JSON.parse(res.stdout) as {
@@ -36,7 +36,9 @@ test('CLI doctor --json：返回 12 家 harness 的诊断结构', async () => {
     warnings: string[];
   };
   assert.equal(parsed.nodeVersion, process.version);
-  assert.equal(parsed.entries.length, 12);
+  assert.equal(parsed.entries.length, 13);
+  assert.ok(parsed.entries.some((e) => e.agent === 'qoder'));
+  assert.ok(parsed.entries.some((e) => e.agent === 'qoder-cn'));
   assert.ok(parsed.entries.some((e) => e.agent === 'step-code'));
   assert.ok(parsed.entries.every((e) => typeof e.agent === 'string' && typeof e.status === 'string' && typeof e.dataDirExists === 'boolean'));
   assert.ok(Array.isArray(parsed.warnings));

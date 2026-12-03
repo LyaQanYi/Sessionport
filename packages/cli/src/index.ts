@@ -81,7 +81,7 @@ const USAGE = [
   '  sessionport list [--agent <agent>] [--limit <n>] [--json]',
   '  sessionport doctor [--agent <agent>] [--json] [--report]',
   '                        探测本机各 harness 版本、检查与已验证基线的漂移（--report 输出脱敏 Markdown）',
-  '  sessionport import --into <zcode|qoder> <source> [--open] [--verify]',
+  '  sessionport import --into <zcode|qoder|qoder-cn> <source> [--open] [--verify]',
   '                        复用目标 app 自带的官方会话导入（准备源 + 引导 + 事后验证）',
   '',
   '<source> 形式:',
@@ -93,7 +93,8 @@ const USAGE = [
   '  codex:<路径|id>        Codex rollout（sessions/**/rollout-*.jsonl）或会话 id',
   '  opencode:<路径|id>     opencode 导出 JSON 或会话 id（ses_…）',
   '  cursor:<id>            Cursor composer id（state.vscdb 内的 composerId）',
-  '  qoder:<路径|id>        Qoder CN transcript（~/.qoder-cn/projects/.../<uuid>.jsonl）',
+  '  qoder:<路径|id>        Qoder 国际版 transcript（~/.qoder/projects/.../<uuid>.jsonl）',
+  '  qoder-cn:<路径|id>     Qoder CN 国内版 transcript（~/.qoder-cn/projects/.../<uuid>.jsonl）',
   '  workbuddy:<路径|id>    WorkBuddy transcript（~/.workbuddy/projects/...）',
   '  step-code:<路径|id>    Step Code 会话（~/.stepcode/agent/sessions/--...--/*.jsonl）',
   '  antigravity:<路径|id>  Antigravity 对话（~/.gemini/antigravity/brain/...，兼容 agy CLI，只读）',
@@ -102,10 +103,10 @@ const USAGE = [
   '  <无前缀目录/文件>      按结构自动识别',
   '',
   '目标 agent（--to）:',
-  '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  workbuddy  |  step-code  |  antigravity (上下文交接)',
+  '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  qoder-cn  |  workbuddy  |  step-code  |  antigravity (上下文交接)',
   '',
   '通用选项:',
-  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；antigravity: ~/.gemini/antigravity）',
+  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；antigravity: ~/.gemini/antigravity）',
   '  --cwd <dir>            目标会话的工作目录；批量导入且同时有 --map-cwd 时作为未命中规则的回退目录',
   '  --map-cwd <old=new>    跨机 cwd 前缀重映射（可多次传入，按最长前缀优先，例如 --map-cwd /Users/a=/Users/b）',
   '  --all                  export: 导出全部已检测且可读的根会话（需配合 --out <backup.zip|dir>）',
@@ -114,13 +115,13 @@ const USAGE = [
   '  --model <name>         目标模型名',
   '  --title <text>         目标会话标题',
   '  --dry-run              只生成不落盘',
-  '  --register             写完顺带注册进目标 app：dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json，kimi-code 写 session_index.jsonl + projects.json，workbuddy 写 workbuddy.db，step-code 写 web-workspaces.json',
-  '  --user-data-dir <dir>  command-code 桌面端数据目录覆盖（默认 ~/Library/Application Support/Command Code）',
+  '  --register             写完顺带注册进目标 app：dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json，kimi-code 写 session_index.jsonl + projects.json，workbuddy 写 workbuddy.db，step-code 写 web-workspaces.json，qoder / qoder-cn 写 main.sqlite（workspaces + chat_sessions + chat_session_messages）',
+  '  --user-data-dir <dir>  桌面端数据目录覆盖（command-code 默认 ~/Library/Application Support/Command Code；qoder / qoder-cn 默认 com.qoder.app.stable / com.qodercn.app.stable）',
   '  --write-ir <file>      同时把 IR 落盘',
   '  --json                 输出机器可读 JSON',
   '  --force                sync: 目标端有新增时仍然覆盖（会丢目标端新内容）',
   '  --confirm-real         写 Cursor 真实库时必须显式确认（先用 --dry-run 看计划）',
-  '  --include-children     子代理会话一并导出（dsh / claude-code / claude-desktop / kimi-code / command-code / qoder / workbuddy / step-code 支持；其余记入损失清单）',
+  '  --include-children     子代理会话一并导出（dsh / claude-code / claude-desktop / kimi-code / command-code / qoder / qoder-cn / workbuddy / step-code 支持；其余记入损失清单）',
   '  --synthesize-agent-calls  源端缺触发子代理的调用时，补一对合成的 Agent 调用（claude-code；默认关，会记一条 info 损失）',
   '  --keep-injected        保留源端注入消息（默认在支持的目标上丢弃并记损失）',
   '  --raw-tools            关闭工具语义归一（默认把工具调用改写为目标端原生工具）',
@@ -135,7 +136,7 @@ const USAGE = [
   '  --csrf-token <token>   antigravity 目标：覆盖 ANTIGRAVITY_CSRF_TOKEN',
   '  --project-id <id>      antigravity 目标：覆盖 ANTIGRAVITY_PROJECT_ID',
   '  --max-chars <n>        antigravity 目标：交接上下文字符预算（默认 24000）',
-  '  --into <app>           import 的目标 app：zcode | qoder | cursor（cursor 无官方导入）',
+  '  --into <app>           import 的目标 app：zcode | qoder | qoder-cn | cursor（cursor 无官方导入）',
   '  --open                 import 时自动打开目标 app',
   '  --fork                 sync: 目标端有新增时另建一个目标会话，保留旧会话',
   '  --merge-back           sync: 目标端有新增时改为把目标新增内容合并回源会话',
@@ -200,7 +201,9 @@ function detectSource(raw: string): SourceKind {
       const first = sample.split('\n', 1)[0] ?? '';
       if (first.includes('"session_meta"')) return { kind: 'codex', target: raw };
       if (first.includes('"session-meta"')) return { kind: 'workbuddy', target: raw };
-      if (first.includes('"workspace-directories"')) return { kind: 'qoder', target: raw };
+      if (first.includes('"workspace-directories"')) {
+        return { kind: raw.includes('.qoder-cn') || raw.includes('qoder-cn') ? 'qoder-cn' : 'qoder', target: raw };
+      }
       if (
         first.includes('"step_index"') &&
         (first.includes('"USER_INPUT"') || first.includes('"PLANNER_RESPONSE"') || first.includes('"SYSTEM_MESSAGE"') || first.includes('"CHECKPOINT"'))
@@ -397,7 +400,7 @@ async function readTargetBundle(
 function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string | undefined {
   if (!filePath) return undefined;
   const abs = resolve(filePath);
-  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'workbuddy') {
+  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'qoder-cn' || agent === 'workbuddy') {
     // <home>/projects/<slug>/<id>.jsonl
     return dirname(dirname(dirname(abs)));
   }
@@ -448,7 +451,7 @@ function buildBackupCaveats(target: AgentId, opts: Record<string, unknown>): str
     caveats.push('Antigravity 通过 CreateConversation API 创建的新对话位于外部应用进程内，sessionport undo 仅清理本地交接 .md/.ir.json 文件');
   }
   if (opts.register === true || opts.registerWorkspace === true) {
-    caveats.push('--register 写入了目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json），undo 不自动删除索引条目');
+    caveats.push('--register 写入了目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json/main.sqlite），undo 不自动删除索引条目');
   }
   return caveats;
 }
@@ -766,12 +769,12 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
     delete opts.targetPath;
   }
 
-  // 只新增型目标（cursor/qoder）在 refresh/force 覆盖时需要显式允许
+  // 只新增型目标（cursor/qoder/qoder-cn）在 refresh/force 覆盖时需要显式允许
   if (to === 'cursor') {
     opts.confirmReal = true;
     opts.allowOverwrite = true;
   }
-  if (to === 'qoder') opts.overwrite = true;
+  if (to === 'qoder' || to === 'qoder-cn') opts.overwrite = true;
 
   const dryRun = Boolean(values['dry-run']);
   let savedRegistryFile = '';
@@ -1148,6 +1151,7 @@ const AGENT_SOURCE_PREFIX: Record<AgentId, string> = {
   opencode: 'opencode',
   cursor: 'cursor',
   qoder: 'qoder',
+  'qoder-cn': 'qoder-cn',
   workbuddy: 'workbuddy',
   'step-code': 'step-code',
   antigravity: 'antigravity',
@@ -1317,6 +1321,8 @@ const AGENT_ALIASES: Record<string, AgentId> = {
   opencode: 'opencode',
   cursor: 'cursor',
   qoder: 'qoder',
+  'qoder-cn': 'qoder-cn',
+  qodercn: 'qoder-cn',
   workbuddy: 'workbuddy',
   wb: 'workbuddy',
   'step-code': 'step-code',
@@ -1348,8 +1354,10 @@ async function cmdOfficialImport(
   positionals: string[],
 ): Promise<void> {
   const into = typeof values.into === 'string' ? values.into : '';
-  if (!into) fail('import 需要 --into <zcode|qoder|cursor>');
-  if (!['zcode', 'qoder', 'cursor'].includes(into)) fail('未知目标: ' + into + '（可选 zcode / qoder / cursor）');
+  if (!into) fail('import 需要 --into <zcode|qoder|qoder-cn|cursor>');
+  if (!['zcode', 'qoder', 'qoder-cn', 'cursor'].includes(into)) {
+    fail('未知目标: ' + into + '（可选 zcode / qoder / qoder-cn / cursor）');
+  }
   const source = positionals[0] ?? (typeof values.source === 'string' ? values.source : '');
   if (!source) fail('import 需要 <source>（例如 claude:<id> / workbuddy:<id>）');
   const bundle = await loadBundle(source);
@@ -1536,11 +1544,15 @@ async function cmdVerify(values: CliValues): Promise<void> {
     if (!id) fail('cursor 校验需要 --id <composerId>');
     const report = await mod.verifyCursorSession({ home: opts.home as string | undefined, sessionId: id });
     result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'qoder') {
+  } else if (agent === 'qoder' || agent === 'qoder-cn') {
     const mod = await import('@sessionport/adapter-qoder');
     const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail('qoder 校验需要 --file 或 --id');
-    const report = await mod.verifyQoderSession(file, { home: opts.home as string | undefined });
+    if (!file) fail(agent + ' 校验需要 --file 或 --id');
+    const report = await mod.verifyQoderSession(file, {
+      variant: agent,
+      home: opts.home as string | undefined,
+      userDataDir: opts.userDataDir as string | undefined,
+    });
     result = { ok: report.ok, checks: report.checks };
   } else if (agent === 'workbuddy') {
     const mod = await import('@sessionport/adapter-workbuddy');
@@ -2124,7 +2136,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         if (!useFork && extRef !== undefined) lockedOpts.allowOverwrite = true;
         if (lockedOpts.backupDir === undefined) lockedOpts.backupDir = batchHandle!.cursorBackupDir;
       }
-      if (target === 'qoder' && !useFork && extRef !== undefined) {
+      if ((target === 'qoder' || target === 'qoder-cn') && !useFork && extRef !== undefined) {
         lockedOpts.overwrite = true;
       }
 

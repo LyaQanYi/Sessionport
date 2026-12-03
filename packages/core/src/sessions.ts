@@ -75,6 +75,7 @@ export const SESSION_AGENTS: readonly AgentId[] = [
   'dsh',
   'cursor',
   'qoder',
+  'qoder-cn',
   'workbuddy',
   'antigravity',
   'step-code',
@@ -152,6 +153,10 @@ async function loadBuiltinLister(agent: AgentId): Promise<SessionLister> {
     case 'qoder': {
       const mod = await import('../../adapters/qoder/src/index.ts');
       return (options) => mod.listQoderSessions(options);
+    }
+    case 'qoder-cn': {
+      const mod = await import('../../adapters/qoder/src/index.ts');
+      return (options) => mod.listQoderCnSessions(options);
     }
     case 'workbuddy': {
       const mod = await import('../../adapters/workbuddy/src/index.ts');

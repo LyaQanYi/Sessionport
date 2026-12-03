@@ -2,7 +2,7 @@
  * 复用目标 app 的「官方导入」能力（纯逻辑，不依赖 Electron / 不直接开 GUI）。
  *
  * - ZCode：内置 Claude Code 迁移（扫描 ~/.claude/projects，写 tasks-index.sqlite）
- * - Qoder：设置 → 数据导入（原生读取 ~/.workbuddy，写 ~/.qoder-cn/projects）
+ * - Qoder / Qoder CN：设置 → 数据导入（原生读取 ~/.workbuddy，写 ~/.qoder/projects 或 ~/.qoder-cn/projects）
  * - Cursor：官方文档没有会话导入；3.25.9 有 Developer 的 Import Chat 命令但只吃 Cursor 自己的
  *   v1 导出（protobuf conversationState + blobs），不是 Claude Code transcript
  */
@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import type { IrBundle } from './ir.ts';
 import { pathBaseName } from './paths.ts';
 
-export type OfficialTarget = 'zcode' | 'qoder' | 'cursor';
+export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'cursor';
 
 const CURSOR_DEFAULT_STORE =
   process.platform === 'darwin'
@@ -54,11 +54,11 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
   },
   {
     target: 'qoder',
-    appName: 'Qoder CN',
+    appName: 'Qoder',
     supported: true,
     mechanism: 'gui-settings',
     sources: ['workbuddy'],
-    store: '~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl',
+    store: '~/.qoder/projects/<projectKey>/<uuid>.jsonl',
     steps: [
       '打开 Qoder → 设置 → 数据导入',
       '选择 WorkBuddy → 重新检测',
@@ -67,6 +67,24 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
     ],
     notes: [
       'Qoder「设置 → 数据导入」原生支持从 WorkBuddy（以及其它来源）导入会话、MCP、记忆',
+      '导入后写进 ~/.qoder/projects，没有 CLI/深链触发入口',
+    ],
+  },
+  {
+    target: 'qoder-cn',
+    appName: 'Qoder CN',
+    supported: true,
+    mechanism: 'gui-settings',
+    sources: ['workbuddy'],
+    store: '~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl',
+    steps: [
+      '打开 Qoder CN → 设置 → 数据导入',
+      '选择 WorkBuddy → 重新检测',
+      '勾选要导入的会话（还可一并导入 MCP / 记忆）→ 开始导入',
+      '导回 Sessionport 验证：import --into qoder-cn --source <来源> --verify',
+    ],
+    notes: [
+      'Qoder CN「设置 → 数据导入」原生支持从 WorkBuddy（以及其它来源）导入会话、MCP、记忆',
       '导入后写进 ~/.qoder-cn/projects，没有 CLI/深链触发入口',
     ],
   },
@@ -88,7 +106,7 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
 
 export function officialSupport(target: OfficialTarget): OfficialSupport {
   const found = OFFICIAL_IMPORTS.find((entry) => entry.target === target);
-  if (!found) throw new Error('未知目标: ' + target + '（可选 zcode / qoder / cursor）');
+  if (!found) throw new Error('未知目标: ' + target + '（可选 zcode / qoder / qoder-cn / cursor）');
   return found;
 }
 
@@ -129,7 +147,14 @@ export async function planOfficialImport(options: OfficialImportOptions): Promis
   }
 
   if (!support.sources.includes(sourceAgent as never)) {
-    throw new Error('Qoder 官方导入的来源是 WorkBuddy（及其它客户端）；源是 ' + sourceAgent + ' 时请用 push --to qoder 直接写入');
+    throw new Error(
+      support.appName +
+        ' 官方导入的来源是 WorkBuddy（及其它客户端）；源是 ' +
+        sourceAgent +
+        ' 时请用 push --to ' +
+        options.target +
+        ' 直接写入',
+    );
   }
   const workbuddyHome = home ?? process.env['WORKBUDDY_HOME'] ?? join(homedir(), '.workbuddy');
   const projects = join(workbuddyHome, 'projects');
@@ -189,8 +214,9 @@ export async function verifyOfficialImport(options: {
     }
   }
 
-  const projects = join(home, '.qoder-cn', 'projects');
-  if (!existsSync(projects)) throw new Error('找不到 Qoder 数据目录：' + projects);
+  const configDir = options.target === 'qoder-cn' ? '.qoder-cn' : '.qoder';
+  const projects = join(home, configDir, 'projects');
+  if (!existsSync(projects)) throw new Error('找不到 ' + support.appName + ' 数据目录：' + projects);
   const files: Array<{ path: string; mtime: number }> = [];
   for (const project of readdirSync(projects)) {
     const dir = join(projects, project);
@@ -222,7 +248,7 @@ export async function verifyOfficialImport(options: {
   }
   const lines = ['store    ' + projects, 'files    ' + files.length + ' 份 transcript（最近 30 份里匹配 ' + matches.length + '）'];
   for (const match of matches.slice(0, 5)) lines.push('  · ' + match.id + '  ' + (match.title ?? ''));
-  return { target: 'qoder', store: projects, ok: matches.length > 0, checked: Math.min(files.length, 30), matches, lines };
+  return { target: options.target, store: projects, ok: matches.length > 0, checked: Math.min(files.length, 30), matches, lines };
 }
 
 export type LaunchableAppTarget = OfficialTarget | 'antigravity';
@@ -251,12 +277,19 @@ export function officialAppLaunchTarget(target: LaunchableAppTarget): OfficialAp
       ],
     },
     qoder: {
-      darwin: 'Qoder CN',
+      darwin: 'Qoder',
       command: 'qoder',
       winCandidates: [
         join(localAppData, 'Programs', 'Qoder', 'Qoder.exe'),
-        join(localAppData, 'Programs', 'Qoder CN', 'Qoder CN.exe'),
         join(programFiles, 'Qoder', 'Qoder.exe'),
+      ],
+    },
+    'qoder-cn': {
+      darwin: 'Qoder CN',
+      command: 'qodercn',
+      winCandidates: [
+        join(localAppData, 'Programs', 'Qoder CN', 'Qoder CN.exe'),
+        join(programFiles, 'Qoder CN', 'Qoder CN.exe'),
       ],
     },
     antigravity: {

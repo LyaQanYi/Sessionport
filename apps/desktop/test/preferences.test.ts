@@ -12,6 +12,8 @@ import {
 test('resolveEnabledAgents：未自定义时仅显示已检测到的 harness，新加入但未安装的不出现', () => {
   assert.ok(ALL_AGENTS.includes('step-code'));
   assert.equal(HOME_TO_AGENT.stepCode, 'step-code');
+  assert.ok(ALL_AGENTS.includes('qoder-cn'));
+  assert.equal(HOME_TO_AGENT.qoderCn, 'qoder-cn');
 
   const enabled = resolveEnabledAgents(['codex', 'claude-code'], null);
   assert.deepEqual(enabled, ['claude-code', 'codex']);

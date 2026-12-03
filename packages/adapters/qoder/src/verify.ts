@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import { validateIrBundle } from '@sessionport/core';
 import type { IrBundle, IrPart } from '@sessionport/core';
 
+import { readQoderDesktopRegistration } from './register.ts';
 import { readQoderSession } from './read.ts';
 import type { ReadQoderOptions } from './read.ts';
 import type { WriteQoderResult } from './write.ts';
@@ -36,6 +37,8 @@ export interface VerifyQoderSubagentReport {
 export interface VerifyQoderOptions extends ReadQoderOptions {
   /** 传入后额外检查每个 child 都有文件，且 meta.json 字段与 child 对应 */
   expectedChildren?: VerifyQoderSubagentExpectation[];
+  /** 覆盖 Qoder Desktop 数据目录（包含 main.sqlite 的目录） */
+  userDataDir?: string;
 }
 
 export interface VerifyQoderReport {
@@ -450,7 +453,8 @@ function canonicalEvents(bundle: IrBundle, options: { fromSource: boolean }): Ar
 
 /** 真实 transcript 自检（读盘 + 用 reader 重建 IR） */
 export async function verifyQoderSession(input: string, options: VerifyQoderOptions = {}): Promise<VerifyQoderReport> {
-  const home = qoderHome(options.home);
+  const variant = options.variant ?? 'qoder';
+  const home = qoderHome(options.home, variant);
   const path = resolveQoderSessionPath(input, home);
   const checks: VerifyCheck[] = [{ name: 'file-exists', ok: existsSync(path), detail: path }];
   if (!existsSync(path)) return { ok: false, checks, subagents: [] };
@@ -458,11 +462,35 @@ export async function verifyQoderSession(input: string, options: VerifyQoderOpti
   const sessionId = basename(path, '.jsonl');
   checks.push({ name: 'jsonl-parse', ok: parsed.badLines === 0, detail: parsed.totalLines + ' lines, ' + parsed.badLines + ' bad' });
   checks.push(...verifyQoderLines(parsed.lines, sessionId));
-  const bundle = await readQoderSession(path, options);
+  const bundle = await readQoderSession(path, { ...options, variant });
   checks.push({ name: 'ir-structure', ok: validateIrBundle(bundle).length === 0, detail: validateIrBundle(bundle).slice(0, 3).join('; ') });
   checks.push({ name: 'ir-events', ok: bundle.root.events.length > 0, detail: bundle.root.events.length + ' events' });
   checks.push({ name: 'title', ok: textOf(bundle.root.meta.title) !== undefined, detail: bundle.root.meta.title ?? 'missing' });
   const subagents = verifyQoderSubagents(path, parsed.lines, options, checks);
+  if (options.userDataDir !== undefined || options.home === undefined || home === qoderHome(undefined, variant)) {
+    const info = readQoderDesktopRegistration(sessionId, { variant, userDataDir: options.userDataDir });
+    if (info.dbExists) {
+      const emptyProjected = info.registered && info.valid && info.messageCount === 0 && bundle.root.events.length > 0;
+      const msgSuffix = info.messageCount !== undefined ? ' messages=' + String(info.messageCount) : '';
+      checks.push({
+        name: 'desktop-registered',
+        ok: info.registered ? info.valid && !emptyProjected : true,
+        detail: info.registered
+          ? !info.valid
+            ? 'invalid main.sqlite row: ' + (info.issue ?? 'unknown')
+            : emptyProjected
+              ? 'present in main.sqlite but chat_session_messages is empty (Desktop UI will render blank)'
+              : 'present in main.sqlite' + (info.workspaceId !== undefined ? ' (workspace=' + info.workspaceId + ')' : '') + msgSuffix
+          : 'not registered in main.sqlite (CLI/SDK-only session)',
+      });
+    } else if (options.userDataDir !== undefined) {
+      checks.push({
+        name: 'desktop-registered',
+        ok: true,
+        detail: 'main.sqlite not found: ' + info.dbPath,
+      });
+    }
+  }
   return {
     ok: checks.every((check) => check.ok),
     sessionId,
@@ -471,6 +499,13 @@ export async function verifyQoderSession(input: string, options: VerifyQoderOpti
     subagents,
     bundle,
   };
+}
+
+export async function verifyQoderCnSession(
+  input: string,
+  options: Omit<VerifyQoderOptions, 'variant'> = {},
+): Promise<VerifyQoderReport> {
+  return verifyQoderSession(input, { ...options, variant: 'qoder-cn' });
 }
 
 /** 写 -> reader 读回 -> 逐事件比对（含子代理文件的往返） */
@@ -489,7 +524,8 @@ export async function verifyQoderRoundTrip(bundle: IrBundle, write: WriteQoderRe
   const exists = existsSync(write.path);
   checks.push({ name: 'file-exists', ok: exists, detail: write.path });
   if (!exists) return { ok: false, checks, expected: [], actual: [] };
-  const readBack = await readQoderSession(write.path, { ...options, home: options.home });
+  const variant = options.variant ?? (write.target === 'qoder-cn' ? 'qoder-cn' : 'qoder');
+  const readBack = await readQoderSession(write.path, { ...options, variant, home: options.home });
   const expected = canonicalEvents(bundle, { fromSource: true });
   const actual = canonicalEvents(readBack, { fromSource: false });
   const structural = validateIrBundle(readBack);

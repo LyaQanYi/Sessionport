@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 
 import { officialAppLaunchTarget } from '@sessionport/core';
+import type { LaunchableAppTarget } from '@sessionport/core';
 
 export {
   OFFICIAL_IMPORTS,
@@ -18,7 +19,7 @@ export type {
 } from '@sessionport/core';
 
 /** 打开目标 app（仅 CLI 使用；桌面端走自己的 shell.openPath） */
-export function openTargetApp(target: 'zcode' | 'qoder' | 'cursor' | 'antigravity'): boolean {
+export function openTargetApp(target: LaunchableAppTarget): boolean {
   const launch = officialAppLaunchTarget(target);
   if (process.platform === 'darwin') {
     const result = spawnSync('open', ['-a', launch.darwinAppName], { stdio: 'ignore' });

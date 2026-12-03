@@ -51,7 +51,11 @@ function readGroupMode(): GroupMode {
 function readCollapsed(): Set<string> {
   try {
     const parsed = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]');
-    return new Set(Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []);
+    return new Set(
+      Array.isArray(parsed)
+        ? parsed.filter((value): value is string => typeof value === 'string' && !value.startsWith('header|'))
+        : [],
+    );
   } catch {
     return new Set();
   }
@@ -137,7 +141,7 @@ function sessionSelectionKey(session: SessionRow): string {
 }
 
 type Row =
-  | { kind: 'header'; key: string; groupId: string; label: string; count: number }
+  | { kind: 'header'; key: string; groupId: string; label: string; count: number; collapsed: boolean }
   | {
       kind: 'session';
       key: string;
@@ -309,11 +313,11 @@ export function SessionsPage(props: {
     });
   };
 
-  const toggleGroup = (key: string): void => {
+  const toggleGroup = (groupId: string): void => {
     setCollapsed((current) => {
       const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
       localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]));
       return next;
     });
@@ -625,13 +629,14 @@ export function SessionsPage(props: {
                       ) : null}
                       <button
                         type="button"
-                        onClick={() => toggleGroup(row.key)}
+                        aria-expanded={!row.collapsed}
+                        onClick={() => toggleGroup(row.groupId)}
                         className={cn(
                           'group flex h-full w-full items-center gap-2 pr-4 text-left text-caption font-medium text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1',
                           selectMode && groupItems.length > 0 ? 'pl-2' : 'px-4',
                         )}
                       >
-                        {collapsed.has(row.key) ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />}
+                        {row.collapsed ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" />}
                         <span className="truncate">{row.label}</span>
                         <span className="rounded bg-background/80 px-1.5 py-0.5 text-3xs tabular-nums text-fg-3">{row.count}</span>
                       </button>
@@ -819,8 +824,9 @@ function rowGroup(
   expandedNodes: ReadonlySet<string>,
 ): void {
   const groupId = groupMode + ':' + key;
-  target.push({ kind: 'header', key: 'header|' + groupId, groupId, label, count: nodes.length });
-  if (collapsed.has(groupMode + ':' + key)) return;
+  const isCollapsed = collapsed.has(groupId);
+  target.push({ kind: 'header', key: 'header|' + groupId, groupId, label, count: nodes.length, collapsed: isCollapsed });
+  if (isCollapsed) return;
   const flat = flattenVisibleTree(nodes, expandedNodes);
   for (const item of flat) {
     target.push({

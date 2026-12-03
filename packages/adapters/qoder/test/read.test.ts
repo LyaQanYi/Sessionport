@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { parseQoderTranscript, qoderLinesToBundle, readQoderSession } from '../src/index.ts';
+import { parseQoderTranscript, qoderLinesToBundle, readQoderCnSession, readQoderSession } from '../src/index.ts';
 import { QD_CWD, QD_SESSION_ID, qdTranscriptLines, writeQoderFixture } from './fixtures.ts';
 
 function makeHome(): string {
@@ -90,4 +90,26 @@ test('Qoder: system-reminder 注入 user 标记 synthetic；坏行不阻断', ()
 
   const direct = qoderLinesToBundle(lines as never[]);
   assert.equal(direct.root.source.nativeSessionId, QD_SESSION_ID);
+});
+
+test('Qoder: 1.1.96+ file-history-snapshot 记为 info notice；readQoderCnSession 标记 qoder-cn', async () => {
+  const home = makeHome();
+  try {
+    const lines = [
+      ...qdTranscriptLines(),
+      { type: 'file-history-snapshot', messageId: 'm1', snapshot: { messageId: 'm1', trackedFileBackups: {} }, isSnapshotUpdate: false },
+    ];
+    writeQoderFixture(home, { lines });
+    const intl = await readQoderSession(QD_SESSION_ID, { home });
+    assert.equal(intl.root.source.agent, 'qoder');
+    assert.equal(intl.root.id, 'qoder:' + QD_SESSION_ID);
+    assert.ok(intl.root.notices.some((notice) => notice.code === 'qoder.file-snapshots-skipped' && notice.count === 1));
+    assert.ok(!intl.root.notices.some((notice) => notice.code === 'qoder.unknown-line'));
+
+    const cn = await readQoderCnSession(QD_SESSION_ID, { home });
+    assert.equal(cn.root.source.agent, 'qoder-cn');
+    assert.equal(cn.root.id, 'qoder-cn:' + QD_SESSION_ID);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

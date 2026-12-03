@@ -70,6 +70,10 @@ const OFFICIAL_TEXT: Record<OfficialTarget, { steps: MessageKey[]; notes: Messag
     steps: ['official.qoder.step1', 'official.qoder.step2', 'official.qoder.step3', 'official.qoder.step4'],
     notes: ['official.qoder.note1', 'official.qoder.note2'],
   },
+  'qoder-cn': {
+    steps: ['official.qoderCn.step1', 'official.qoderCn.step2', 'official.qoderCn.step3', 'official.qoderCn.step4'],
+    notes: ['official.qoderCn.note1', 'official.qoderCn.note2'],
+  },
   cursor: {
     steps: [],
     notes: ['official.cursor.note1', 'official.cursor.note2', 'official.cursor.note3'],

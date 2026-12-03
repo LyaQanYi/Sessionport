@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
 import {
@@ -27,10 +28,10 @@ import {
 } from '../src/main/services.ts';
 
 test('capabilities：可读/可写 agent 列表', () => {
-  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'step-code', 'workbuddy'].sort());
+  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort());
   assert.deepEqual(
     writableAgents().sort(),
-    ['antigravity', 'claude-code', 'claude-desktop', 'command-code', 'codex', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'step-code', 'workbuddy'].sort(),
+    ['antigravity', 'claude-code', 'claude-desktop', 'command-code', 'codex', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort(),
   );
 });
 
@@ -194,6 +195,12 @@ test('qoder 目标路由与 adapter 写入：不再误走 opencode，且支持 d
     const forced = await runMigration('codex', ref, 'qoder', { stateHome, home: qoderHome, onDiverged: 'force' });
     assert.equal(forced.refused, undefined);
     assert.ok(forced.losses.some((loss) => loss.code === 'qoder.backup'));
+
+    const cnHome = join(dir, 'qoder-cn');
+    const cnRun = await runMigration('codex', ref, 'qoder-cn', { stateHome, home: cnHome });
+    assert.equal(cnRun.refused, undefined);
+    assert.equal(cnRun.target, 'qoder-cn');
+    assert.ok(existsSync(cnRun.paths[0]!));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -488,15 +495,15 @@ test('antigravity：桌面端 claude-code -> antigravity handoffOnly 迁移与 u
   }
 });
 
-test('getDoctorReport：返回全部 12 个 harness 的基线状态并支持缓存刷新', () => {
-  const report = getDoctorReport({ sessionportVersion: '0.1.15', refresh: true });
-  assert.equal(report.sessionportVersion, '0.1.15');
-  assert.equal(report.entries.length, 12);
+test('getDoctorReport：返回全部 13 个 harness 的基线状态并支持缓存刷新', () => {
+  const report = getDoctorReport({ sessionportVersion: '0.1.16', refresh: true });
+  assert.equal(report.sessionportVersion, '0.1.16');
+  assert.equal(report.entries.length, 13);
   for (const entry of report.entries) {
     assert.ok(entry.verifiedLabel.length > 0);
     assert.ok(['match', 'newer', 'older', 'unknown', 'not-installed'].includes(entry.status));
   }
-  const cached = getDoctorReport({ sessionportVersion: '0.1.15' });
+  const cached = getDoctorReport({ sessionportVersion: '0.1.16' });
   assert.equal(cached.generatedAt, report.generatedAt);
 });
 
@@ -1065,6 +1072,140 @@ test('batch .zip + cwdRemap + atomic batch undo：多会话归档导出 -> 预�
     assert.equal(singleRun.refused, undefined);
     const singleRead = await readSession('workbuddy', { nativePath: singleRun.paths[0]!, sessionId: singleRun.sessionId });
     assert.equal(singleRead.cwd, newProjA);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runImportFile：导出至 qoder 并启用 register + userDataDir 写入 main.sqlite', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-qoder-reg-'));
+  try {
+    const repoDir = join(dir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    const qoderHome = join(dir, 'qoder-home');
+    const userDataDir = join(dir, 'qoder-desktop-data');
+    mkdirSync(userDataDir, { recursive: true });
+    const dbPath = join(userDataDir, 'main.sqlite');
+    const initDb = new DatabaseSync(dbPath);
+    initDb.exec(`
+      CREATE TABLE workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        workspace_source TEXT NOT NULL,
+        root_paths_json TEXT NOT NULL,
+        product_mode TEXT NOT NULL DEFAULT 'coding',
+        extra_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER
+      );
+      CREATE TABLE chat_sessions (
+        session_id TEXT PRIMARY KEY,
+        session_kind TEXT NOT NULL DEFAULT 'standard',
+        conversation_mode TEXT NOT NULL DEFAULT 'normal',
+        product_mode TEXT NOT NULL DEFAULT 'coding',
+        title TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        execution_kind TEXT,
+        workspace_id TEXT,
+        git_branch TEXT,
+        model TEXT,
+        permission_mode TEXT,
+        additional_direcotries TEXT NOT NULL DEFAULT '{}',
+        extra_json TEXT NOT NULL DEFAULT '{}',
+        created_at TIMESTAMP NOT NULL,
+        updated_at TIMESTAMP NOT NULL,
+        execution_target_json TEXT NOT NULL DEFAULT '{}',
+        registration_json TEXT,
+        archived INTEGER NOT NULL DEFAULT 0,
+        unread INTEGER NOT NULL DEFAULT 0,
+        archived_at TIMESTAMP,
+        deleted_at TIMESTAMP,
+        message_envelope_version INTEGER
+      );
+      CREATE TABLE chat_session_messages (
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        turn_id TEXT,
+        sequence INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'completed',
+        feedback TEXT,
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        role TEXT,
+        turn_started_at INTEGER,
+        is_compaction_boundary INTEGER,
+        has_visible_content INTEGER,
+        payload_bytes INTEGER,
+        payload_hash TEXT,
+        payload_schema_version INTEGER,
+        feedback_revision INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (session_id, message_id),
+        FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+      );
+    `);
+    initDb.close();
+
+    const stateHome = join(dir, 'state');
+    const claudeDir = join(dir, 'claude-src');
+    mkdirSync(claudeDir, { recursive: true });
+    const srcSessionId = '33333333-4444-4555-8666-777777777777';
+    const claudeFile = join(claudeDir, srcSessionId + '.jsonl');
+    writeFileSync(
+      claudeFile,
+      [
+        { type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-12-03T04:00:00Z', cwd: repoDir, sessionId: srcSessionId, message: { role: 'user', content: '测试注册同步' } },
+        { type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-12-03T04:00:02Z', cwd: repoDir, sessionId: srcSessionId, message: { role: 'assistant', content: [{ type: 'text', text: '收到。' }] } },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const irFile = join(dir, 'exports', 'session.ir.json');
+    await exportSessionToFile('claude-code', { nativePath: claudeFile, sessionId: srcSessionId }, irFile);
+
+    const run = await runImportFile(irFile, 'qoder', {
+      home: qoderHome,
+      userDataDir,
+      stateHome,
+      cwd: repoDir,
+      register: true,
+    });
+    assert.equal(run.target, 'qoder');
+    assert.equal(run.refused, undefined);
+    assert.ok(run.backupId);
+    assert.ok(existsSync(run.paths[0]!));
+
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    const wsRow = checkDb.prepare('SELECT * FROM workspaces').get() as Record<string, unknown> | undefined;
+    const sessRow = checkDb.prepare('SELECT * FROM chat_sessions WHERE session_id = ?').get(run.sessionId) as Record<string, unknown> | undefined;
+    const msgRows = checkDb
+      .prepare('SELECT message_id, role, source, payload_json, payload_schema_version, payload_hash, payload_bytes FROM chat_session_messages WHERE session_id = ? ORDER BY sequence')
+      .all(run.sessionId) as Array<Record<string, unknown>>;
+    checkDb.close();
+
+    assert.ok(wsRow !== undefined);
+    assert.equal(wsRow.root_paths_json, JSON.stringify([repoDir]));
+    assert.ok(sessRow !== undefined);
+    assert.equal(sessRow.workspace_id, wsRow.workspace_id);
+    assert.equal(sessRow.cwd, repoDir);
+    assert.equal(msgRows.length, 2);
+    assert.equal(msgRows[0]!.role, 'user');
+    assert.equal(msgRows[1]!.role, 'assistant');
+    for (const m of msgRows) {
+      assert.equal(m.source, 'cli-import');
+      assert.equal(m.payload_schema_version, 2);
+      const parsed = JSON.parse(String(m.payload_json)) as { parts?: unknown[] };
+      assert.ok(Array.isArray(parsed.parts) && parsed.parts.length > 0);
+      assert.ok(typeof m.payload_hash === 'string' && m.payload_hash.length === 64);
+      assert.equal(m.payload_bytes, Buffer.byteLength(String(m.payload_json), 'utf8'));
+    }
+
+    const backup = listBackups(stateHome).find((entry) => entry.id === run.backupId);
+    assert.ok(backup?.caveats.some((c) => c.includes('main.sqlite')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

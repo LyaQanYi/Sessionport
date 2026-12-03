@@ -32,7 +32,7 @@ function makeBundle(events: IrEvent[], sourceAgent: 'claude-code' | 'codex' = 'c
   };
 }
 
-test('adapter 注册表：12 家全部可加载，WRITE_TARGETS 具备 write，只读端无 write', async () => {
+test('adapter 注册表：13 家全部可加载，WRITE_TARGETS 具备 write', async () => {
   for (const agentId of SESSION_AGENTS) {
     const adapter = await getAdapter(agentId);
     assert.ok(adapter !== undefined, 'missing adapter: ' + agentId);
@@ -75,6 +75,7 @@ test('adapter dryRun：全部 WRITE_TARGETS 产出有效 targetId 与 paths', as
       'codex',
       'command-code',
       'qoder',
+      'qoder-cn',
       'workbuddy',
       'dsh',
       'kimi-code',

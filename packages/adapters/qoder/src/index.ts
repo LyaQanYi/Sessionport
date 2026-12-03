@@ -12,24 +12,57 @@ import { existsSync } from 'node:fs';
 import { finalizeSessionList } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
-import type { QoderHeadMetadata } from './wire.ts';
+import type { QoderHeadMetadata, QoderVariant } from './wire.ts';
 import {
   listQoderSessionFiles,
   qoderHome,
+  qoderResumeCommand,
   readQoderHeadMetadata,
   textOf,
 } from './wire.ts';
 
-export { readQoderSession, parseQoderTranscript, qoderLinesToSession, qoderLinesToBundle, selectActiveQoderLines, printQoderSummary } from './read.ts';
+export {
+  readQoderSession,
+  readQoderCnSession,
+  parseQoderTranscript,
+  qoderLinesToSession,
+  qoderLinesToBundle,
+  selectActiveQoderLines,
+  printQoderSummary,
+} from './read.ts';
 export type { ReadQoderOptions, ConvertQoderOptions, QoderConvertStats, ActiveSelection } from './read.ts';
-export { writeQoderSession, printWriteReport, QODER_CAPS, QODER_DEFAULT_SUBAGENT_TYPE } from './write.ts';
+export { writeQoderSession, writeQoderCnSession, printWriteReport, QODER_CAPS, QODER_CN_CAPS, QODER_DEFAULT_SUBAGENT_TYPE } from './write.ts';
 export type { WriteQoderOptions, WriteQoderResult, WriteQoderChild, QoderSubagentMeta } from './write.ts';
-export { verifyQoderSession, verifyQoderLines, verifyQoderRoundTrip } from './verify.ts';
+export { verifyQoderSession, verifyQoderCnSession, verifyQoderLines, verifyQoderRoundTrip } from './verify.ts';
 export type { VerifyCheck, VerifyQoderReport, VerifyQoderOptions, VerifyQoderSubagentExpectation, VerifyQoderSubagentReport } from './verify.ts';
 export {
+  projectQoderRowsToDesktopMessages,
+  qoderDesktopDataDirName,
+  qoderDesktopDbPath,
+  qoderDesktopUserDataDir,
+  qoderDesktopUserDataEnvValue,
+  qoderLocalExecutionTarget,
+  readQoderDesktopRegistration,
+  registerQoderCnSession,
+  registerQoderSession,
+} from './register.ts';
+export type {
+  DesktopRegistrationInspection,
+  ProjectedQoderDesktopMessage,
+  QoderDesktopPathDeps,
+  QoderDesktopSearchSegmentSpec,
+  QoderLocalExecutionTarget,
+  RegisterQoderOptions,
+  RegisterQoderResult,
+  RegisterQoderSpec,
+} from './register.ts';
+export {
   QODER_AGENT,
+  QODER_CN_AGENT,
   QODER_CLI_VERSION,
+  QODER_CN_CLI_VERSION,
   QODER_DEFAULT_MODEL,
+  QODER_CN_DEFAULT_MODEL,
   clip,
   findQoderSessionFile,
   isQoderSessionId,
@@ -37,10 +70,15 @@ export {
   newQoderSessionId,
   parseQoderLines,
   qoderAssistantText,
+  qoderCnHome,
+  qoderDefaultCliVersion,
+  qoderDefaultModel,
+  qoderDisplayName,
   qoderHome,
   qoderProjectDir,
   qoderProjectKey,
   qoderProjectsDir,
+  qoderResumeCommand,
   qoderSessionDir,
   qoderSessionIdFromPath,
   qoderSessionPath,
@@ -74,6 +112,7 @@ export type {
   QoderTextLikeBlock,
   QoderTitleLine,
   QoderUserLine,
+  QoderVariant,
   QoderWorkspaceDirectoriesLine,
   QoderWorktreeStateLine,
 } from './wire.ts';
@@ -95,20 +134,22 @@ function cwdFromProjectKey(projectKey: string): string | undefined {
   return existsSync(decoded) ? decoded : undefined;
 }
 
-export async function listQoderSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
-  const home = qoderHome(options.home);
+export async function listQoderSessions(options: ListSessionsOptions & { variant?: QoderVariant } = {}): Promise<SessionSummary[]> {
+  const variant = options.variant ?? 'qoder';
+  const home = qoderHome(options.home, variant);
   const files = listQoderSessionFiles(home);
   const byId = new Map<string, SessionSummary>();
+  const resumeCmd = qoderResumeCommand(variant);
 
   for (const file of files) {
     const meta = metadataFor(file.path, file.mtimeMs);
     const title = textOf(meta.title) ?? textOf(meta.lastPrompt) ?? textOf(meta.firstPrompt);
     const cwd = textOf(meta.cwd) ?? cwdFromProjectKey(file.projectKey);
     const summary: SessionSummary = {
-      agent: 'qoder',
+      agent: variant,
       sessionId: file.sessionId,
       nativePath: file.path,
-      resumeHint: 'qodercn --resume ' + file.sessionId,
+      resumeHint: resumeCmd + ' --resume ' + file.sessionId,
     };
     if (title !== undefined) summary.title = title;
     if (cwd !== undefined) summary.cwd = cwd;
@@ -120,4 +161,9 @@ export async function listQoderSessions(options: ListSessionsOptions = {}): Prom
 
   return finalizeSessionList([...byId.values()], options.limit);
 }
-export { qoderAdapter } from './adapter.ts';
+
+export async function listQoderCnSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
+  return listQoderSessions({ ...options, variant: 'qoder-cn' });
+}
+
+export { qoderAdapter, qoderCnAdapter } from './adapter.ts';

@@ -147,6 +147,11 @@ test('renderTool：三个目标端快照与 codex edit apply_patch 精确断言'
     input: { command: 'pwd' },
   });
   assert.equal(isNativeToolName('qoder', 'Bash'), true);
+  assert.deepEqual(renderTool('qoder-cn', classifyTool('exec_command', { cmd: 'pwd' })!), {
+    name: 'Bash',
+    input: { command: 'pwd' },
+  });
+  assert.equal(isNativeToolName('qoder-cn', 'Bash'), true);
   assert.equal(isNativeToolName('command-code', 'shell_command'), true);
 });
 

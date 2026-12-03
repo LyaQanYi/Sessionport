@@ -22,13 +22,15 @@ function fakeBundle(agent: string, nativePath: string, cwd: string, title: strin
   } as never;
 }
 
-test('officialSupport：ZCode/Qoder 有官方导入，Cursor 没有', () => {
+test('officialSupport：ZCode/Qoder/Qoder CN 有官方导入，Cursor 没有', () => {
   assert.equal(officialSupport('zcode').supported, true);
   assert.equal(officialSupport('qoder').supported, true);
+  assert.equal(officialSupport('qoder-cn').supported, true);
   assert.equal(officialSupport('cursor').supported, false);
   assert.deepEqual(officialSupport('zcode').sources, ['claude-code']);
   assert.deepEqual(officialSupport('qoder').sources, ['workbuddy']);
-  assert.ok(OFFICIAL_IMPORTS.length >= 3);
+  assert.deepEqual(officialSupport('qoder-cn').sources, ['workbuddy']);
+  assert.ok(OFFICIAL_IMPORTS.length >= 4);
 });
 
 test('planOfficialImport：源/目标不匹配时明确报错', async () => {
@@ -36,6 +38,7 @@ test('planOfficialImport：源/目标不匹配时明确报错', async () => {
   await assert.rejects(() => planOfficialImport({ target: 'zcode', bundle }), /只扫描 Claude Code/);
   const claude = fakeBundle('claude-code', '/tmp/y.jsonl', '/tmp', 't');
   await assert.rejects(() => planOfficialImport({ target: 'qoder', bundle: claude }), /来源是 WorkBuddy/);
+  await assert.rejects(() => planOfficialImport({ target: 'qoder-cn', bundle: claude }), /来源是 WorkBuddy/);
   await assert.rejects(() => planOfficialImport({ target: 'cursor', bundle: claude }), /没有官方导入路径/);
 });
 
@@ -83,19 +86,32 @@ test('verifyOfficialImport：ZCode 从 tasks-index 里匹配 cwd/标题', async 
   }
 });
 
-test('verifyOfficialImport：Qoder 从 projects/*.jsonl 里匹配 cwd', async () => {
+test('verifyOfficialImport：Qoder 与 Qoder CN 从各自 projects/*.jsonl 里匹配 cwd', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sp-official-'));
   try {
-    const projectDir = join(dir, '.qoder-cn', 'projects', 'p1');
-    mkdirSync(projectDir, { recursive: true });
+    const intlDir = join(dir, '.qoder', 'projects', 'p1');
+    mkdirSync(intlDir, { recursive: true });
     writeFileSync(
-      join(projectDir, 's1.jsonl'),
+      join(intlDir, 's1.jsonl'),
       JSON.stringify({ type: 'workspace-directories', directories: ['/tmp/proj'] }) + '\n' +
-        JSON.stringify({ type: 'custom-title', customTitle: '标题' }) + '\n',
+        JSON.stringify({ type: 'custom-title', customTitle: '国际版标题' }) + '\n',
     );
-    const result = await verifyOfficialImport({ target: 'qoder', cwd: '/tmp/proj', home: dir });
-    assert.equal(result.ok, true);
-    assert.equal(result.matches.length, 1);
+    const intl = await verifyOfficialImport({ target: 'qoder', cwd: '/tmp/proj', home: dir });
+    assert.equal(intl.ok, true);
+    assert.equal(intl.target, 'qoder');
+    assert.equal(intl.matches.length, 1);
+
+    const cnDir = join(dir, '.qoder-cn', 'projects', 'p1');
+    mkdirSync(cnDir, { recursive: true });
+    writeFileSync(
+      join(cnDir, 's2.jsonl'),
+      JSON.stringify({ type: 'workspace-directories', directories: ['/tmp/proj-cn'] }) + '\n' +
+        JSON.stringify({ type: 'custom-title', customTitle: '国内版标题' }) + '\n',
+    );
+    const cn = await verifyOfficialImport({ target: 'qoder-cn', cwd: '/tmp/proj-cn', home: dir });
+    assert.equal(cn.ok, true);
+    assert.equal(cn.target, 'qoder-cn');
+    assert.equal(cn.matches.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

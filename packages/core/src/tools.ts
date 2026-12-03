@@ -18,7 +18,7 @@ export type CanonicalTool =
   | { kind: 'list'; path: string }
   | { kind: 'todo'; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> };
 
-export type ToolRenderTarget = 'claude-code' | 'codex' | 'opencode' | 'kimi-code' | 'command-code' | 'qoder' | 'workbuddy' | 'step-code' | 'generic';
+export type ToolRenderTarget = 'claude-code' | 'codex' | 'opencode' | 'kimi-code' | 'command-code' | 'qoder' | 'qoder-cn' | 'workbuddy' | 'step-code' | 'generic';
 
 export interface RenderedTool {
   name: string;
@@ -81,6 +81,7 @@ const CLAUDE_STYLE_NATIVE_TOOLS = new Set([
 const NATIVE_TOOL_NAMES: Record<ToolRenderTarget, ReadonlySet<string>> = {
   'claude-code': CLAUDE_STYLE_NATIVE_TOOLS,
   qoder: CLAUDE_STYLE_NATIVE_TOOLS,
+  'qoder-cn': CLAUDE_STYLE_NATIVE_TOOLS,
   codex: new Set(['exec_command', 'shell', 'apply_patch', 'update_plan', 'write_stdin', 'view_image']),
   opencode: new Set(['bash', 'read', 'write', 'edit', 'grep', 'glob', 'list', 'todowrite', 'todoread', 'task', 'webfetch', 'patch']),
   'command-code': new Set([
@@ -422,6 +423,7 @@ export function renderTool(target: ToolRenderTarget, tool: CanonicalTool): Rende
   switch (target) {
     case 'claude-code':
     case 'qoder':
+    case 'qoder-cn':
     case 'workbuddy':
       switch (tool.kind) {
         case 'shell':

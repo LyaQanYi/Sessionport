@@ -23,11 +23,32 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { expandHome, pathBaseName } from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
-/** core 的 AgentId 已包含 qoder（2026-10-20 由 Lead 扩展） */
-export const QODER_AGENT: AgentId = 'qoder';
+export type QoderVariant = 'qoder' | 'qoder-cn';
 
-export const QODER_CLI_VERSION = '1.1.69';
-export const QODER_DEFAULT_MODEL = 'qfmodel';
+/** core 的 AgentId 已包含 qoder / qoder-cn */
+export const QODER_AGENT: AgentId = 'qoder';
+export const QODER_CN_AGENT: AgentId = 'qoder-cn';
+
+export const QODER_CLI_VERSION = '1.1.103';
+export const QODER_CN_CLI_VERSION = '1.1.75-hotfix.1';
+export const QODER_DEFAULT_MODEL = 'qmodel_latest';
+export const QODER_CN_DEFAULT_MODEL = 'qfmodel';
+
+export function qoderDefaultModel(variant: QoderVariant = 'qoder'): string {
+  return variant === 'qoder-cn' ? QODER_CN_DEFAULT_MODEL : QODER_DEFAULT_MODEL;
+}
+
+export function qoderDefaultCliVersion(variant: QoderVariant = 'qoder'): string {
+  return variant === 'qoder-cn' ? QODER_CN_CLI_VERSION : QODER_CLI_VERSION;
+}
+
+export function qoderResumeCommand(variant: QoderVariant = 'qoder'): string {
+  return variant === 'qoder-cn' ? 'qodercn' : 'qoder';
+}
+
+export function qoderDisplayName(variant: QoderVariant = 'qoder'): string {
+  return variant === 'qoder-cn' ? 'Qoder CN' : 'Qoder';
+}
 
 export type QoderContentBlock =
   | { type: 'text'; text?: string; citations?: unknown; [key: string]: unknown }
@@ -162,10 +183,18 @@ export interface QoderHeadMetadata {
   gitBranch?: string;
 }
 
-export function qoderHome(explicit?: string): string {
-  const raw = explicit ?? process.env.SESSIONPORT_QODER_HOME ?? process.env.QODERCN_CONFIG_DIR ?? process.env.QODER_CONFIG_DIR ?? join(homedir(), '.qoder-cn');
+export function qoderHome(explicit?: string, variant: QoderVariant = 'qoder'): string {
+  const raw =
+    explicit ??
+    (variant === 'qoder-cn'
+      ? (process.env.SESSIONPORT_QODER_CN_HOME ?? process.env.QODERCN_CONFIG_DIR ?? join(homedir(), '.qoder-cn'))
+      : (process.env.SESSIONPORT_QODER_HOME ?? process.env.QODER_CONFIG_DIR ?? join(homedir(), '.qoder')));
   const expanded = raw === '~' ? homedir() : raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw;
   return isAbsolute(expanded) ? expanded : resolve(expanded);
+}
+
+export function qoderCnHome(explicit?: string): string {
+  return qoderHome(explicit, 'qoder-cn');
 }
 
 export function qoderProjectsDir(home: string): string {

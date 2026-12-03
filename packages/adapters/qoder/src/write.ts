@@ -5,18 +5,23 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { LossCollector, normalizeToolCall } from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrChildSession, IrContent, IrPart, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
+import type { RegisterQoderResult } from './register.ts';
+import { qoderDesktopDbPath, qoderDesktopUserDataEnvValue, registerQoderSession } from './register.ts';
 import type {
   QoderAssistantLine,
   QoderContentBlock,
   QoderLine,
   QoderUserLine,
+  QoderVariant,
 } from './wire.ts';
 import {
   QODER_AGENT,
-  QODER_CLI_VERSION,
-  QODER_DEFAULT_MODEL,
+  QODER_CN_AGENT,
   isQoderSessionId,
   newQoderSessionId,
+  qoderDefaultCliVersion,
+  qoderDefaultModel,
+  qoderDisplayName,
   qoderHome,
   qoderProjectDir,
   qoderSessionPath,
@@ -34,6 +39,11 @@ export const QODER_CAPS: ExportCaps = {
   modelPinned: true,
 };
 
+export const QODER_CN_CAPS: ExportCaps = {
+  ...QODER_CAPS,
+  agent: QODER_CN_AGENT,
+};
+
 /** meta.json 里 agentType 的默认值（真实 Qoder 样本用 Explore；源端没有 profile 时用 Claude 风格的 general-purpose） */
 export const QODER_DEFAULT_SUBAGENT_TYPE = 'general-purpose';
 
@@ -46,7 +56,9 @@ const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const AGENT_ID_MAX_LENGTH = 64;
 
 export interface WriteQoderOptions {
-  /** Qoder 数据根目录，默认 $QODERCN_CONFIG_DIR 或 ~/.qoder-cn */
+  /** Qoder 变体：qoder（国际版，默认）或 qoder-cn（国内版） */
+  variant?: QoderVariant;
+  /** Qoder 数据根目录（默认按 variant 探测 $QODER_CONFIG_DIR / ~/.qoder 或 $QODERCN_CONFIG_DIR / ~/.qoder-cn） */
   home?: string;
   /** 不落盘，只生成行序列与目标路径 */
   dryRun?: boolean;
@@ -56,7 +68,7 @@ export interface WriteQoderOptions {
   id?: string;
   /** 目标项目目录（默认 IR 的 meta.cwd） */
   cwd?: string;
-  /** 目标模型（默认 qfmodel；Qoder 只认自己的模型 id） */
+  /** 目标模型（默认按 variant 取 qmodel_latest 或 qfmodel） */
   model?: string;
   /** 目标标题（写入 custom-title） */
   title?: string;
@@ -66,6 +78,10 @@ export interface WriteQoderOptions {
   includeChildren?: boolean;
   /** 是否把跨源工具调用改写为 Qoder 原生工具（默认 true；--raw-tools 可关闭） */
   normalizeTools?: boolean;
+  /** 是否同时注册到 Qoder Desktop 的 main.sqlite（默认否；仅非 dryRun 时生效） */
+  register?: boolean;
+  /** 覆盖 Qoder Desktop 数据目录（包含 main.sqlite 的目录） */
+  userDataDir?: string;
 }
 
 /** 子代理 meta.json（字段对齐真实 Qoder 1.1.69 样本，另有可选的 toolUseId） */
@@ -103,6 +119,8 @@ export interface WriteQoderResult extends WriteReport {
   cwd: string;
   /** 覆盖时旧文件的备份路径 */
   backupPath?: string;
+  /** 桌面端 main.sqlite 注册结果（仅 register=true 且非 dryRun 时有值） */
+  registration?: RegisterQoderResult;
 }
 
 interface BuildCounts {
@@ -126,6 +144,8 @@ interface BuiltRows {
  * （controlRows=false）真实样本里只有 user/assistant 行，没有这些控制行。
  */
 interface RowContext {
+  variant: QoderVariant;
+  cliVersion: string;
   /** 写进每行的 sessionId；子代理写父会话 id（真实样本如此） */
   sessionId: string;
   cwd: string;
@@ -312,7 +332,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
       ...sidechainFields(),
       userType: 'external',
       entrypoint: 'cli',
-      version: QODER_CLI_VERSION,
+      version: ctx.cliVersion,
     };
     groupOpen = true;
     rows.push(row);
@@ -343,7 +363,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
       ...sidechainFields(),
       userType: 'external',
       entrypoint: 'cli',
-      version: QODER_CLI_VERSION,
+      version: ctx.cliVersion,
     };
     rows.push(row);
     tip = uuid;
@@ -372,7 +392,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
       ...sidechainFields(),
       userType: 'external',
       entrypoint: 'cli',
-      version: QODER_CLI_VERSION,
+      version: ctx.cliVersion,
     };
     rows.push(row);
     tip = uuid;
@@ -429,7 +449,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
 
     if (event.kind === 'tool_call') {
       const normalized = normalizeToolCall({
-        target: 'qoder',
+        target: ctx.variant,
         sourceAgent: session.source.agent,
         name: event.name,
         input: event.input,
@@ -517,6 +537,27 @@ function subagentIdFromFileName(name: string): string | undefined {
   return undefined;
 }
 
+function parseIsoMs(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function sessionTimestampsMs(session: IrSession): { createdAt: number; updatedAt: number } {
+  const now = Date.now();
+  let firstEventMs: number | undefined;
+  let lastEventMs: number | undefined;
+  for (const event of session.events) {
+    const ms = parseIsoMs(event.at);
+    if (ms === undefined) continue;
+    if (firstEventMs === undefined) firstEventMs = ms;
+    lastEventMs = ms;
+  }
+  const createdAt = parseIsoMs(session.meta.createdAt) ?? firstEventMs ?? now;
+  const rawUpdatedAt = parseIsoMs(session.meta.updatedAt) ?? lastEventMs ?? createdAt;
+  return { createdAt, updatedAt: Math.max(createdAt, rawUpdatedAt) };
+}
+
 interface ChildPlan {
   agentId: string;
   label?: string;
@@ -528,14 +569,18 @@ interface ChildPlan {
 }
 
 export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOptions = {}): Promise<WriteQoderResult> {
+  const variant = options.variant ?? 'qoder';
+  const displayName = qoderDisplayName(variant);
+  const cliVersion = qoderDefaultCliVersion(variant);
+  const caps = variant === 'qoder-cn' ? QODER_CN_CAPS : QODER_CAPS;
   const session = bundle.root;
   const rawCwd = options.cwd ?? session.meta.cwd ?? process.cwd();
   const cwd = isAbsolute(rawCwd) ? rawCwd : resolve(rawCwd);
   const sessionId = options.sessionId ?? options.id ?? newQoderSessionId();
   if (!isQoderSessionId(sessionId)) throw new Error('Qoder sessionId 必须是 UUID: ' + sessionId);
-  const model = options.model ?? QODER_DEFAULT_MODEL;
+  const model = options.model ?? qoderDefaultModel(variant);
   const title = options.title ?? session.meta.title ?? 'Sessionport import';
-  const home = qoderHome(options.home);
+  const home = qoderHome(options.home, variant);
   const path = qoderSessionPath(home, cwd, sessionId);
   const losses = new LossCollector();
 
@@ -544,6 +589,8 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
   const rootBuilt = buildRows(
     session,
     {
+      variant,
+      cliVersion,
       sessionId,
       cwd,
       model,
@@ -558,11 +605,11 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
   );
   const rows = rootBuilt.rows;
 
-  if (session.source.agent !== QODER_AGENT) {
-    losses.add('qoder.cross-agent-import', '会话来自 ' + String(session.source.agent) + '，消息/工具语义按 Qoder transcript 近似还原', { severity: 'info' });
+  if (session.source.agent !== variant) {
+    losses.add('qoder.cross-agent-import', '会话来自 ' + String(session.source.agent) + '，消息/工具语义按 ' + displayName + ' transcript 近似还原', { severity: 'info' });
   }
   if (session.meta.model !== undefined && session.meta.model !== model) {
-    losses.add('qoder.model-pinned', '源模型 ' + session.meta.model + ' 在 Qoder CN 不可用，已固定为 ' + model, { severity: 'info' });
+    losses.add('qoder.model-pinned', '源模型 ' + session.meta.model + ' 在 ' + displayName + ' 不可用，已固定为 ' + model, { severity: 'info' });
   }
 
   // 先规划全部子代理再落盘：转换/命名失败时不留半套文件
@@ -583,6 +630,8 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
       const built = buildRows(
         child.session,
         {
+          variant,
+          cliVersion,
           sessionId,
           cwd: childCwd,
           model,
@@ -653,6 +702,7 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
   const text = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
   let applied = false;
   let backupPath: string | undefined;
+  let registration: RegisterQoderResult | undefined;
   if (options.dryRun !== true) {
     mkdirSync(qoderProjectDir(home, cwd), { recursive: true });
     if (existsSync(path) && options.overwrite === true) {
@@ -694,11 +744,61 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
     }
     if (backups > 0) losses.add('qoder.backup', '覆盖前已备份旧子代理文件', { count: backups, severity: 'info' });
     applied = true;
+    if (options.register === true) {
+      const trimmedUserDataDir = options.userDataDir?.trim();
+      const hasExplicitUserDataDir = trimmedUserDataDir !== undefined && trimmedUserDataDir.length > 0;
+      const defaultHome = qoderHome(undefined, variant);
+      const isIsolatedHome = options.home !== undefined && home !== defaultHome;
+      const hasEnvUserDataDir = qoderDesktopUserDataEnvValue(variant) !== undefined;
+      if (isIsolatedHome && !hasExplicitUserDataDir && !hasEnvUserDataDir) {
+        const reason =
+          '已通过 --home 指定非默认目录，跳过默认桌面端 main.sqlite 注册（避免写入悬空记录；如需写入指定桌面库请同时传 --user-data-dir）';
+        registration = {
+          registered: false,
+          dbPath: qoderDesktopDbPath(undefined, variant),
+          reason,
+        };
+        losses.add('qoder.desktop-register-skipped', '桌面端注册已跳过：' + reason, { severity: 'warning' });
+      } else {
+        const times = sessionTimestampsMs(session);
+        try {
+          registration = registerQoderSession(
+            {
+              sessionId,
+              title,
+              cwd,
+              model,
+              createdAt: times.createdAt,
+              updatedAt: times.updatedAt,
+              overwrite: options.overwrite === true,
+              rows,
+            },
+            { variant, userDataDir: options.userDataDir },
+          );
+          if (!registration.registered) {
+            losses.add(
+              'qoder.desktop-register-skipped',
+              '桌面端注册未完成（不影响 .jsonl 会话文件）：' + (registration.reason ?? '未知原因'),
+              { severity: 'warning' },
+            );
+          }
+        } catch (error) {
+          const dbPath = qoderDesktopDbPath(options.userDataDir, variant);
+          const reason = error instanceof Error ? error.message : String(error);
+          registration = { registered: false, dbPath, reason };
+          losses.add(
+            'qoder.desktop-register-failed',
+            '写入 ' + displayName + ' 桌面端 main.sqlite 失败（不影响 .jsonl 会话文件）: ' + reason,
+            { severity: 'warning' },
+          );
+        }
+      }
+    }
   }
 
   const lossList: LossEntry[] = losses.sorted();
   return {
-    target: QODER_AGENT,
+    target: variant,
     sessionId,
     path,
     rows,
@@ -715,9 +815,10 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
     title,
     cwd,
     ...(backupPath !== undefined ? { backupPath } : {}),
+    ...(registration !== undefined ? { registration } : {}),
     paths: applied ? [path, ...childPlans.map((plan) => plan.filePath)] : [],
     losses: lossList,
-    caps: QODER_CAPS,
+    caps,
     written: {
       events: session.events.length,
       messages: rootBuilt.counts.messages,
@@ -728,9 +829,16 @@ export async function writeQoderSession(bundle: IrBundle, options: WriteQoderOpt
   };
 }
 
+export async function writeQoderCnSession(
+  bundle: IrBundle,
+  options: Omit<WriteQoderOptions, 'variant'> = {},
+): Promise<WriteQoderResult> {
+  return writeQoderSession(bundle, { ...options, variant: 'qoder-cn' });
+}
+
 export function printWriteReport(report: WriteQoderResult): string {
   const lines = [
-    'target      qoder',
+    'target      ' + report.target,
     'session     ' + report.sessionId,
     'cwd         ' + report.cwd,
     'path        ' + report.path,
@@ -739,6 +847,17 @@ export function printWriteReport(report: WriteQoderResult): string {
     'rows        ' + report.rows.length,
     'title       ' + report.title,
   ];
+  if (report.registration !== undefined) {
+    const reg = report.registration;
+    lines.push(
+      'desktop     ' +
+        (reg.registered
+          ? 'registered' +
+            (reg.workspaceId !== undefined ? ' (workspace=' + reg.workspaceId + ')' : '') +
+            (reg.writtenMessages !== undefined ? ' messages=' + String(reg.writtenMessages) : '')
+          : 'not registered (' + (reg.reason ?? 'unknown') + ')'),
+    );
+  }
   for (const child of report.children) {
     lines.push('subagent    ' + child.agentId + '  ' + child.meta.agentType + '  ' + child.meta.description + '  ' + child.filePath);
   }

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { listQoderSessions, qoderProjectKey } from '../src/index.ts';
+import { listQoderCnSessions, listQoderSessions, qoderProjectKey } from '../src/index.ts';
 import { QD_CWD, QD_SESSION_ID, qdTranscriptLines, writeQoderFixture } from './fixtures.ts';
 
 function makeHome(): string {
@@ -27,13 +27,19 @@ test('Qoder list: 扫 projects/*/*.jsonl，按 mtime 倒序，标题照 SDK 优�
 
     const sessions = await listQoderSessions({ home });
     assert.equal(sessions.length, 2);
+    assert.equal(sessions[0]!.agent, 'qoder');
     assert.equal(sessions[0]!.sessionId, bId);
     assert.equal(sessions[0]!.title, 'B 自定义标题');
     assert.equal(sessions[0]!.cwd, bCwd);
-    assert.equal(sessions[0]!.resumeHint, 'qodercn --resume ' + bId);
+    assert.equal(sessions[0]!.resumeHint, 'qoder --resume ' + bId);
     assert.equal(sessions[0]!.updatedAt, bTime.toISOString());
     assert.equal(sessions[1]!.sessionId, QD_SESSION_ID);
     assert.equal(sessions[1]!.title, '第二个问题');
+
+    const cnSessions = await listQoderCnSessions({ home });
+    assert.equal(cnSessions.length, 2);
+    assert.equal(cnSessions[0]!.agent, 'qoder-cn');
+    assert.equal(cnSessions[0]!.resumeHint, 'qodercn --resume ' + bId);
 
     const limited = await listQoderSessions({ home, limit: 1 });
     assert.equal(limited.length, 1);

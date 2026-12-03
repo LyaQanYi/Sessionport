@@ -431,3 +431,64 @@ console.log(await sdk.listSubagents(id, { dir }));
 console.log((await sdk.getSubagentMessages(id, (await sdk.listSubagents(id, { dir }))[0], { dir })).length);
 "
 ```
+
+---
+
+## 13. 国际版 Qoder 与 Desktop UI 投影实测（2026-12-03）
+
+实测对象：macOS `/Applications/Qoder.app`（`product.json`：`productId = "qoder"`、`appId = "com.qoder.app"`、壳版本 `0.6.1`）、内置 CLI `~/.qoder/entry/qoder` / `qodercli` **1.1.103**（实测 JSONL 会话内 `version = "1.1.96-hotfix.10"`）。
+
+### 13.1 国际版与国内版的差异矩阵 [实测]
+
+| 维度 | 国际版 `qoder` | 国内版 `qoder-cn` |
+|---|---|---|
+| 配置根目录 | `~/.qoder/`（`QODER_CONFIG_DIR`） | `~/.qoder-cn/`（`QODERCN_CONFIG_DIR`） |
+| macOS 应用 | `/Applications/Qoder.app` | `/Applications/Qoder CN.app` |
+| 桌面数据目录 | `~/Library/Application Support/com.qoder.app.stable` | 对应 Qoder CN Application Support 目录 |
+| CLI 启动命令 | `qoder`（`~/.qoder/entry/qoder`） / `qodercli` | `qodercn` |
+| `runtime-config` 默认模型 | `qmodel_latest` | `qfmodel` |
+| 核心 JSONL 结构 | 同源树形 JSONL + `subagents/` | 同源树形 JSONL + `subagents/` |
+
+### 13.2 新版 JSONL 增量变化（1.1.96+）[实测]
+
+- **`file-history-snapshot` 行**：形态与 Claude Code / WorkBuddy 一致（`{ type: "file-history-snapshot", messageId, snapshot, isSnapshotUpdate }`），属于文件快照/撤销辅助元数据而非对话事件；读取器已显式跳过并记录为 info notice（`qoder.file-snapshots-skipped`），避免误报 `qoder.unknown-line`。
+- **`<projectKey>/<sessionId>/state.json` 伴生状态**：新版本会在会话同名目录下存放 `state.json`（含 `sessionId`、`revision`、`createdAt`、`updatedAt`、`data`、`items`、`workspaceDirectories`）与 `compression-v2/`。
+
+### 13.3 Desktop 与 CLI 存储关系勘误（推翻 §4 纯服务端推测）[实测]
+
+1. **CLI 与 Desktop 读取端天然共用 `projects/*.jsonl`**：实测 `com.qoder.app.stable/main.sqlite` 中存在的全部 Desktop 会话，在 `~/.qoder/projects/<projectKey>/<sessionId>.jsonl` 均有同 UUID 的完整 JSONL 记录（另有一条纯 CLI 会话仅保存在 `projects/` 下）。
+2. **Desktop 侧栏列表读本地 `main.sqlite` 投影**：Qoder Desktop 并不是把会话列表直接交给服务端驱动，而是读取 `~/Library/Application Support/com.qoder.app.stable/main.sqlite` 中的三张核心表：
+   - `workspaces`（`workspace_id`、`name`、`workspace_source`、`root_paths_json`、`product_mode` 等）
+   - `chat_sessions`（`session_id`、`session_kind`、`title`、`cwd`、`execution_kind`、`workspace_id`、`model`、`archived`、`deleted_at` 等）
+   - `chat_session_messages`（`session_id`、`message_id`、`turn_id`、`sequence`、`payload_json`、`source`、`role`、`payload_schema_version` 等）
+3. 因此，直接写入 `~/.qoder/projects/*.jsonl` 后即可被 CLI / SDK 原生恢复；要让未经过 Desktop 发起的外部导入会话直接在 Desktop 侧栏可见，需要补齐面向 `main.sqlite` 的 `--register` 注册写入。
+
+### 13.4 版本探测约定（`doctor`）[实测]
+
+`Qoder.app/Contents/Info.plist` 中的 Electron 壳版本号（如 `0.6.1`）与内置 `qodercli` 语义版本体系（`1.1.x`）完全不同。`packages/core/src/doctor.ts` 现对 `qoder` 与 `qoder-cn` 均**优先探测 CLI 版本**（`~/.qoder/entry/qoder` / `qoder` / `qodercli`），仅当 CLI 不可用时再回落到 `.app` 包信息，避免误报「低于基线」。
+
+### 13.5 Desktop `main.sqlite` 注册机制与 `--register` 契约 [实测 + 已接入]
+
+通过逆向 `/Applications/Qoder.app/Contents/Resources/app.asar`（`out/main/chunks/DRQnnGCP.js`、`chunks/CKeyvQtN.js`、`chunks/DkJOokNg.js`、`chunks/BsxyMaxJ.js`、`electronMain.js` 中的 `chatSessions.open`）以及 0.6.1 桌面端 UI 实测与本机 `main.sqlite` 核对，确认如下机制：
+
+1. **点击侧栏直接读 `chat_session_messages`，不自动从 `.jsonl` 延迟水合**：
+   - Qoder Desktop 0.6.1 侧栏点击会话走 RPC `chatSessions.open` → `readApplicationOpenReadModel` → `historyReader.readPage()`，直接查询 `main.sqlite` 中的 `chat_session_messages`；此前在 `electronMain.js` 看到的 `openUseCase.execute()` 延迟读取 `.jsonl` 分支仅在官方内置迁移收尾调用 `preloadImportedTranscript()` 时触发，普通点击不会经过它（若 `chat_session_messages` 为空，侧栏有标题但正文会显示空白，`renderedMessageCount: 0`）。
+   - 因此 `--register` 必须同时将生成的 JSONL 行经 `projectQoderRowsToDesktopMessages()` 投影写入 **`chat_session_messages`（`payload_schema_version = 2`、`source = 'cli-import'`）** 与 **`chat_session_search_segments`**：
+     - 真人用户消息单独成行（`turn_id = message_id`，`turn_started_at = NULL`，`payload_json.parts = [{ id: '<msgId>:text', type: 'text', text }]`）；
+     - 同轮 `assistant` 的 `thinking` / `text` / `tool_use` 与对应 `tool_result`（Bash 附带 `shellOutput: { text }`）聚合成单行 `assistant:<turnId>`（带 `completedAt`、`durationMs`、`finalTextId`）；
+     - 每行按 Qoder `BsxyMaxJ.js` 的 `Z()` 精确计算 `payload_bytes = Buffer.byteLength(payloadJson, 'utf8')` 与 `payload_hash = sha256(payloadJson)`（hex），并写 `chat_session_search_segments`（`turn_id = 'turn:' + turnId`、`segment_id = 'message:' + msgId + ...`）同步支持客户端全文检索。
+2. **桌面端数据目录规则**：
+   - `qoder`：`~/Library/Application Support/com.qoder.app.stable/main.sqlite`（Windows `%APPDATA%\com.qoder.app.stable`，Linux `${XDG_CONFIG_HOME:-~/.config}/com.qoder.app.stable`）。
+   - `qoder-cn`：对应 `com.qodercn.app.stable`。
+   - 可通过 `--user-data-dir` 或环境变量（`SESSIONPORT_QODER_USER_DATA_DIR` / `QODER_USER_DATA_DIR`、`SESSIONPORT_QODER_CN_USER_DATA_DIR` / `QODERCN_USER_DATA_DIR` / `QODER_CN_USER_DATA_DIR`）覆盖；macOS 在默认目录缺库时回落读取 `/Applications/Qoder.app`（或 `Qoder CN.app`）`Contents/Resources/product.json` 的 `dataDirectoryName`。
+3. **表结构与关键约束**：
+   - `workspaces`：优先按标准化 `cwd` 复用未归档、未删除的本地（`workspace_source = 'local'`）工作区（先精确单根匹配、再主根匹配）且不篡改既有名称/属性；无匹配时新建 `local` 工作区。
+   - `chat_sessions`：
+     - 上游 schema 存在历史拼写 **`additional_direcotries`**（默认值 `'{}'`），写入器通过 `PRAGMA table_info(chat_sessions)` 动态按列过滤（同时兼容正确拼写 `additional_directories`）。
+     - `execution_target_json`：`{ mode: 'local', host: { id: 'local', kind: 'local', label: 'Local' }, workspace: { id: 'ws_' + sha256('local\0' + cwd), path: cwd } }`，且 `workspace.path` 必须与 `cwd` 严格一致。
+     - `extra_json`：`{ source: 'workspace', cliSessionReady: true, titleResolved: true, titleSource: 'custom', titleRevision: 0, workingDirectoryKind: 'explicit' }`，刻意不写 `importedFrom`（避免触发 Qoder 内部仅面向 `quest`/`qoderWork`/`workbuddy` 的重导入账本校验）。
+     - `permission_mode` 写 `'auto'`（与 JSONL user 行一致）。
+   - **覆盖重导清理与重建**：当同 `sessionId` 已存在记录或启用 `overwrite` 时，`registerQoderSession` 在 `BEGIN IMMEDIATE` 事务内更新 `chat_sessions`（重置 `archived = 0` / `deleted_at = NULL`）、先删除旧的 `chat_session_messages` 与 `chat_session_history_calibration` 行（外键级联清理旧搜索段），再按新 `rows` 重新写入 v2 消息与搜索段。
+4. **安全护栏与校验**：
+   - 通过 `--home` 指定非默认临时目录且未显式传入 `--user-data-dir`（及对应环境变量）时，跳过默认桌面 `main.sqlite` 注册并记录 warning loss `qoder.desktop-register-skipped`，防止把测试/隔离路径写进真实桌面数据库；如数据库写入异常则返回 `qoder.desktop-register-failed` warning，不影响 `.jsonl` 会话文件本身。
+   - `verifyQoderSession` 的 `desktop-registered` 检查会同时核对 `chat_sessions` 合法性与非空会话的 `chat_session_messages` 行数（为 0 时直接报错提示 UI 将空白）。

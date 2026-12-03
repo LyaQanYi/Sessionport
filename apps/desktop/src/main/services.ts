@@ -272,6 +272,8 @@ export interface MigrationOptions {
   includeChildren?: boolean;
   /** 目标端数据目录（claude 配置目录 / dsh home / codex home / opencode 不用 / command-code home） */
   home?: string;
+  /** 桌面端用户数据目录覆盖（command-code / qoder / qoder-cn） */
+  userDataDir?: string;
   cwd?: string;
   cwdRemap?: CwdRemapConfig;
   model?: string;
@@ -571,6 +573,7 @@ function buildAdapterWriteOpts(
     dryRun: options.dryRun,
     id: options.id,
     home: options.home,
+    ...(options.userDataDir !== undefined ? { userDataDir: options.userDataDir } : {}),
     model: options.model,
     ...(options.title !== undefined ? { title: options.title } : {}),
     cwd: options.cwd ?? bundle.root.meta.cwd,
@@ -592,7 +595,7 @@ function buildAdapterWriteOpts(
     ...(target === 'cursor' && !options.dryRun
       ? { confirmReal: true, ...(options.allowOverwrite ? { allowOverwrite: true } : {}) }
       : {}),
-    ...(target === 'qoder' && !options.dryRun && options.allowOverwrite
+    ...((target === 'qoder' || target === 'qoder-cn') && !options.dryRun && options.allowOverwrite
       ? { overwrite: true }
       : {}),
   };
@@ -615,7 +618,7 @@ interface PreparedMigration {
 function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string | undefined {
   if (!filePath) return undefined;
   const abs = resolve(filePath);
-  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'workbuddy') {
+  if (agent === 'claude-code' || agent === 'command-code' || agent === 'qoder' || agent === 'qoder-cn' || agent === 'workbuddy') {
     return dirname(dirname(dirname(abs)));
   }
   if (agent === 'claude-desktop') {
@@ -685,7 +688,7 @@ function backupCaveatsFor(target: AgentId, register?: boolean): string[] {
     caveats.push('若通过 ConversationService API 创建了新 Antigravity 对话，undo 仅删除本地交接文件并还原 registry，不删除 Antigravity 侧已建对话');
   }
   if (register === true) {
-    caveats.push('已写入目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json），undo 不自动删除索引条目');
+    caveats.push('已写入目标应用索引（如 threads/session_index.jsonl/app-state.json/workspace.json/web-workspaces.json/main.sqlite），undo 不自动删除索引条目');
   }
   return caveats;
 }
@@ -1929,6 +1932,15 @@ function opencodeDataPath(): string {
   return join(home, '.local', 'share', 'opencode');
 }
 
+function qoderDataPath(variant: 'qoder' | 'qoder-cn'): string {
+  const explicit =
+    variant === 'qoder-cn'
+      ? (process.env.SESSIONPORT_QODER_CN_HOME || process.env.QODERCN_CONFIG_DIR)
+      : (process.env.SESSIONPORT_QODER_HOME || process.env.QODER_CONFIG_DIR);
+  if (explicit && explicit.trim().length > 0) return resolve(explicit.trim());
+  return join(homedir(), variant === 'qoder-cn' ? '.qoder-cn' : '.qoder');
+}
+
 function stepCodeDataPath(): string {
   const explicit =
     process.env.SESSIONPORT_STEP_CODE_HOME ||
@@ -1950,7 +1962,8 @@ export function pathsInfo(): PathsInfo {
     codex: { label: 'Codex', path: join(home, '.codex') },
     opencode: { label: 'opencode', path: opencodeDataPath() },
     cursor: { label: 'Cursor', path: cursorDataPath() },
-    qoder: { label: 'Qoder', path: join(home, '.qoder-cn') },
+    qoder: { label: 'Qoder', path: qoderDataPath('qoder') },
+    qoderCn: { label: 'Qoder CN', path: qoderDataPath('qoder-cn') },
     workbuddy: { label: 'WorkBuddy', path: join(home, '.workbuddy') },
     antigravity: {
       label: 'Antigravity',
@@ -1983,7 +1996,8 @@ export function detectHomes(): Record<string, boolean> {
     codex: existsSync(join(home, '.codex')),
     opencode: existsSync(opencodeDataPath()),
     cursor: existsSync(cursorDataPath()),
-    qoder: existsSync(join(home, '.qoder-cn')),
+    qoder: existsSync(qoderDataPath('qoder')),
+    qoderCn: existsSync(qoderDataPath('qoder-cn')),
     workbuddy: existsSync(join(home, '.workbuddy')),
     antigravity:
       existsSync(join(home, '.gemini', 'antigravity')) || existsSync(join(home, '.gemini', 'antigravity-cli')),

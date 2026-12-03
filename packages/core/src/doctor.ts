@@ -133,8 +133,16 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   qoder: {
     agent: 'qoder',
     displayName: 'Qoder',
+    verifiedVersion: '1.1.103',
+    verifiedLabel: 'CLI 1.1.103',
+    verifiedAt: '2026-12-03',
+    verificationScope: 'structural',
+  },
+  'qoder-cn': {
+    agent: 'qoder-cn',
+    displayName: 'Qoder CN',
     verifiedVersion: '1.1.75-hotfix.1',
-    verifiedLabel: '1.1.75-hotfix.1',
+    verifiedLabel: 'CLI 1.1.75-hotfix.1',
     verifiedAt: '2026-11-09',
     verificationScope: 'structural',
   },
@@ -364,7 +372,11 @@ export function defaultDataDirForAgent(
       return joinFor(platform, base, 'Cursor');
     }
     case 'qoder': {
-      const explicit = firstNonEmpty(env.SESSIONPORT_QODER_HOME);
+      const explicit = firstNonEmpty(env.SESSIONPORT_QODER_HOME, env.QODER_CONFIG_DIR);
+      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.qoder');
+    }
+    case 'qoder-cn': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_QODER_CN_HOME, env.QODERCN_CONFIG_DIR);
       return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.qoder-cn');
     }
     case 'workbuddy': {
@@ -560,11 +572,31 @@ function probeRawHarness(agent: AgentId, deps: DoctorProbeDeps): ProbeResult | u
         probePackageJson(winProgramPkgCandidates(deps, ['cursor', 'Cursor']), deps)
       );
 
-    case 'qoder':
+    case 'qoder': {
+      const cliBins = [
+        joinFor(deps.platform, deps.homeDir, '.qoder', 'entry', deps.platform === 'win32' ? 'qoder.cmd' : 'qoder'),
+        ...posixAndWinCliPaths(deps, 'qoder'),
+        ...posixAndWinCliPaths(deps, 'qodercli'),
+      ];
       return (
-        probeMacAppBundle(['Qoder CN.app', 'Qoder.app'], deps) ??
-        probePackageJson(winProgramPkgCandidates(deps, ['Qoder CN', 'Qoder']), deps)
+        probeCliCandidates(cliBins, deps, 'qoder') ??
+        probeMacAppBundle(['Qoder.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['Qoder']), deps)
       );
+    }
+
+    case 'qoder-cn': {
+      const cliBins = [
+        joinFor(deps.platform, deps.homeDir, '.qoder-cn', 'entry', deps.platform === 'win32' ? 'qodercn.cmd' : 'qodercn'),
+        ...posixAndWinCliPaths(deps, 'qodercn'),
+        ...posixAndWinCliPaths(deps, 'qoder-cn'),
+      ];
+      return (
+        probeCliCandidates(cliBins, deps, 'qodercn') ??
+        probeMacAppBundle(['Qoder CN.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['Qoder CN']), deps)
+      );
+    }
 
     case 'workbuddy':
       return (

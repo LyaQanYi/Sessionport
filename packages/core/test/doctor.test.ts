@@ -117,6 +117,43 @@ test('probeHarnessVersion：覆盖 macOS Info.plist、CLI 输出、Windows app p
   assert.equal(stepCode.dataDirExists, true);
   assert.equal(stepCode.installedVersion, '1.0.0');
   assert.equal(stepCode.status, 'match');
+
+  // 国际版 qoder：CLI 版本（1.1.103）应优先于 Electron App 壳版本（0.6.1）
+  const qoderAppPlist = '/Applications/Qoder.app/Contents/Info.plist';
+  const qoderIntl = probeHarnessVersion(
+    'qoder',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.qoder' || p === '/Users/alice/.qoder/entry/qoder' || p === qoderAppPlist,
+      readText: (p) =>
+        p === qoderAppPlist
+          ? '<plist><dict><key>CFBundleShortVersionString</key><string>0.6.1</string></dict></plist>'
+          : undefined,
+      exec: (cmd) =>
+        cmd === '/Users/alice/.qoder/entry/qoder'
+          ? { code: 0, stdout: '1.1.103', stderr: '' }
+          : { code: 1, stdout: '', stderr: '' },
+    }),
+  );
+  assert.equal(qoderIntl.dataDir, '/Users/alice/.qoder');
+  assert.equal(qoderIntl.dataDirExists, true);
+  assert.equal(qoderIntl.installedVersion, '1.1.103');
+  assert.equal(qoderIntl.status, 'match');
+
+  const qoderCnPlist = '/Applications/Qoder CN.app/Contents/Info.plist';
+  const qoderCn = probeHarnessVersion(
+    'qoder-cn',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.qoder-cn' || p === qoderCnPlist,
+      readText: (p) =>
+        p === qoderCnPlist
+          ? '<plist><dict><key>CFBundleShortVersionString</key><string>1.1.75-hotfix.1</string></dict></plist>'
+          : undefined,
+    }),
+  );
+  assert.equal(qoderCn.dataDir, '/Users/alice/.qoder-cn');
+  assert.equal(qoderCn.dataDirExists, true);
+  assert.equal(qoderCn.installedVersion, '1.1.75-hotfix.1');
+  assert.equal(qoderCn.status, 'match');
 });
 
 test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness 且不泄露家目录或会话路径', () => {

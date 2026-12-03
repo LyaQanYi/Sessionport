@@ -160,12 +160,14 @@ export const enLossMessages: Record<string, string> = {
   'qoder.boundary-dropped': 'Conversation boundaries have no corresponding Qoder row and were dropped',
   'qoder.cross-agent-import':
     "The session came from another agent; message/tool semantics are approximated to Qoder's transcript format",
-  'qoder.model-pinned': 'The source model is unavailable in Qoder CN and was pinned to a supported model',
+  'qoder.model-pinned': 'The source model is unavailable in Qoder and was pinned to a supported model',
   'qoder.subagents-dropped': 'Qoder subagents are standalone transcripts; v0.1 does not export subagent sessions',
   'qoder.subagent-events-dropped': 'Subagent events were not written to Qoder',
   'qoder.tool-without-result': 'Tool calls have no result and appear as unfinished calls in Qoder',
   'qoder.empty-session': 'No rows were written',
   'qoder.backup': 'Backed up the previous file before overwriting',
+  'qoder.desktop-register-skipped': 'Qoder Desktop registration was skipped (does not affect the JSONL transcript file)',
+  'qoder.desktop-register-failed': 'Failed to register in Qoder Desktop main.sqlite (does not affect the JSONL transcript file)',
   'qoder.tool-normalized': "Tool calls were rewritten to the target's native tools (disable with --raw-tools)",
   'qoder.tool-unmapped': 'Tool calls with no native equivalent on the target kept their source tool names',
 
@@ -365,6 +367,7 @@ export const enNoticeMessages: Record<string, string> = {
   'qoder.branch-pruned': 'Walked the active-leaf branch and discarded old branches left by edits/retries',
   'qoder.compact-boundary': 'compact_boundary was mapped to boundary(compact)',
   'qoder.empty-content-block': 'Empty text/thinking blocks were skipped',
+  'qoder.file-snapshots-skipped': 'file-history-snapshot is backup metadata, not conversation content',
   'qoder.image-part': 'Image blocks kept only references; no inline image data',
   'qoder.orphan-tool-result': 'tool_result without a matching tool_use',
   'qoder.progress-lines-skipped': 'progress lines are streaming progress; skipped',

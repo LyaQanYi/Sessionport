@@ -10,11 +10,16 @@ import { IR_VERSION } from '@sessionport/core';
 import type { IrBundle } from '@sessionport/core';
 import {
   QODER_CAPS,
+  QODER_CN_CAPS,
+  QODER_CN_DEFAULT_MODEL,
+  QODER_DEFAULT_MODEL,
   listQoderSessions,
   qoderProjectKey,
+  readQoderCnSession,
   readQoderSession,
   verifyQoderRoundTrip,
   verifyQoderSession,
+  writeQoderCnSession,
   writeQoderSession,
 } from '../src/index.ts';
 import { QD_SESSION_ID, writeQoderFixture } from './fixtures.ts';
@@ -111,6 +116,41 @@ test('端到端: WorkBuddy transcript -> IR -> Qoder transcript -> 读回一致'
   } finally {
     rmSync(wbHome, { recursive: true, force: true });
     rmSync(qdHome, { recursive: true, force: true });
+  }
+});
+
+test('Qoder 国际版与 Qoder CN：默认模型分离且支持跨版本往返', async () => {
+  const cnHome = makeHome('sessionport-qcn-src-');
+  const intlHome = makeHome('sessionport-qintl-out-');
+  try {
+    writeQoderFixture(cnHome);
+    const cnSource = await readQoderCnSession(QD_SESSION_ID, { home: cnHome });
+    assert.equal(cnSource.root.source.agent, 'qoder-cn');
+
+    const cnOut = await writeQoderCnSession(cnSource, {
+      home: cnHome,
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    });
+    assert.equal(cnOut.target, 'qoder-cn');
+    assert.equal(cnOut.caps.agent, 'qoder-cn');
+    assert.deepEqual(QODER_CN_CAPS, { ...QODER_CAPS, agent: 'qoder-cn' });
+    assert.equal((cnOut.rows[1] as { model?: string }).model, QODER_CN_DEFAULT_MODEL);
+
+    const intlOut = await writeQoderSession(cnSource, {
+      home: intlHome,
+      sessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+    assert.equal(intlOut.target, 'qoder');
+    assert.equal((intlOut.rows[1] as { model?: string }).model, QODER_DEFAULT_MODEL);
+    assert.ok(intlOut.losses.some((loss) => loss.code === 'qoder.model-pinned'));
+    assert.ok(intlOut.losses.some((loss) => loss.code === 'qoder.cross-agent-import'));
+
+    const roundTrip = await verifyQoderRoundTrip(cnSource, intlOut, { home: intlHome });
+    assert.equal(roundTrip.ok, true);
+    assert.equal(roundTrip.bundle?.root.source.agent, 'qoder');
+  } finally {
+    rmSync(cnHome, { recursive: true, force: true });
+    rmSync(intlHome, { recursive: true, force: true });
   }
 });
 

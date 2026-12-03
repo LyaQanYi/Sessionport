@@ -127,7 +127,10 @@ export function App() {
 
   return (
     <WindowChromeProvider isMac={isMac} sidebarCollapsed={collapsed} onExpandSidebar={() => setCollapsed(false)}>
-      <div className="flex h-full overflow-hidden bg-background text-foreground">
+      <div
+        className="flex h-full overflow-hidden bg-background text-foreground"
+        data-app-ready={String(!pathsQuery.isLoading && !sessionsQuery.isLoading)}
+      >
         <aside className={cn('flex h-full min-h-0 w-sidebar shrink-0 flex-col border-r border-sidebar-border bg-sidebar', collapsed && 'hidden')}>
           <div className={cn('shrink-0', isMac ? 'app-drag h-10' : 'h-3')} />
           <div className="app-drag mb-2 flex shrink-0 items-center gap-2 px-4">

@@ -11,6 +11,7 @@ const LOADERS: Record<AgentId, () => Promise<AgentAdapter>> = {
   'kimi-code': async () => (await import('@sessionport/adapter-kimi-code')).kimiCodeAdapter,
   opencode: async () => (await import('@sessionport/adapter-opencode')).opencodeAdapter,
   qoder: async () => (await import('@sessionport/adapter-qoder')).qoderAdapter,
+  'qoder-cn': async () => (await import('@sessionport/adapter-qoder')).qoderCnAdapter,
   'step-code': async () => (await import('@sessionport/adapter-step-code')).stepCodeAdapter,
   workbuddy: async () => (await import('@sessionport/adapter-workbuddy')).workbuddyAdapter,
 };
@@ -25,6 +26,7 @@ export const READABLE_AGENTS: readonly AgentId[] = [
   'opencode',
   'cursor',
   'qoder',
+  'qoder-cn',
   'workbuddy',
   'antigravity',
   'step-code',
@@ -40,6 +42,7 @@ export const WRITABLE_AGENTS: readonly AgentId[] = [
   'kimi-code',
   'cursor',
   'qoder',
+  'qoder-cn',
   'workbuddy',
   'antigravity',
   'step-code',

@@ -41,6 +41,7 @@ const TOOL_TARGETS = new Set<ToolRenderTarget>([
   'kimi-code',
   'command-code',
   'qoder',
+  'qoder-cn',
   'workbuddy',
   'step-code',
 ]);
@@ -256,7 +257,9 @@ export function describeMergeBackDecision(decision: MergeBackDecision): string {
 }
 
 function lossPrefixFor(agent: AgentId): string {
-  return agent === 'claude-code' ? 'claude' : agent;
+  if (agent === 'claude-code') return 'claude';
+  if (agent === 'qoder-cn') return 'qoder';
+  return agent;
 }
 
 function nextUniqueId(usedIds: Set<string>, counter: { next: number }): string {
