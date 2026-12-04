@@ -5,6 +5,23 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.18] — 2026-12-04
+
+npm：`sesport@0.1.18`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.18`。
+
+### 新增
+
+- **扩展 Qoder / Qoder CN 官方导入复用至 Codex 与 Cursor。**
+  - 将 `packages/core/src/official.ts` 中 `qoder` 与 `qoder-cn` 的 `OFFICIAL_IMPORTS` 支持来源由
+    `['workbuddy']` 扩展为 `['workbuddy', 'codex', 'cursor']`（基于 Qoder Desktop `0.6.2` 实测确认）。
+  - 更新 `planOfficialImport` 以校验并准备 Codex（`$CODEX_HOME` / `~/.codex` 的 `sessions` 与
+    `archived_sessions`）和 Cursor（跨平台默认 `state.vscdb` 及 `--home` / `nativePath` 覆盖），
+    按实际来源生成引导步骤；同时将 `verifyOfficialImport` 扫描头部行数放宽至 10 行并支持 `row.cwd` 兜底。
+  - 同步更新 CLI `import` 提示文案、桌面端迁移页「官方导入（推荐）」双语指南（选中 Codex / Cursor
+    会话时自动匹配并解锁一键验证）、`research/official-import-paths.md`、双语 README 及
+    `packages/cli/test/official.test.ts`。
+
 ## [0.1.17] — 2026-12-04
 
 npm：`sesport@0.1.17`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

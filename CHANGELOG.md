@@ -5,6 +5,24 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.18] — 2026-12-04
+
+npm: `sesport@0.1.18` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.18` GitHub release.
+
+### Added
+
+- **Extend Qoder / Qoder CN official import reuse to Codex and Cursor.**
+  - Expanded `OFFICIAL_IMPORTS` (`packages/core/src/official.ts`) for `qoder` and `qoder-cn` from
+    `['workbuddy']` to `['workbuddy', 'codex', 'cursor']` (verified against Qoder Desktop `0.6.2`).
+  - Updated `planOfficialImport` to validate and prepare Codex (`$CODEX_HOME` / `~/.codex`
+    `sessions` and `archived_sessions`) and Cursor (`state.vscdb`, cross-platform defaults plus
+    `--home` / `nativePath` overrides) with source-specific guidance steps, and broadened
+    `verifyOfficialImport` header scanning to 10 lines with `row.cwd` fallback.
+  - Updated CLI `import` hints, Desktop Migrate page bilingual Official Import guides
+    (auto-matching Codex and Cursor sessions for one-click verification),
+    `research/official-import-paths.md`, bilingual READMEs, and `packages/cli/test/official.test.ts`.
+
 ## [0.1.17] — 2026-12-04
 
 npm: `sesport@0.1.17` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
