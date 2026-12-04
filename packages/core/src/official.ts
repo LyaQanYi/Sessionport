@@ -2,7 +2,7 @@
  * 复用目标 app 的「官方导入」能力（纯逻辑，不依赖 Electron / 不直接开 GUI）。
  *
  * - ZCode：内置 Claude Code 迁移（扫描 ~/.claude/projects，写 tasks-index.sqlite）
- * - Qoder / Qoder CN：设置 → 数据导入（原生读取 ~/.workbuddy，写 ~/.qoder/projects 或 ~/.qoder-cn/projects）
+ * - Qoder / Qoder CN：设置 → 数据导入（原生读取 ~/.workbuddy / ~/.codex / Cursor state.vscdb 等，写 ~/.qoder/projects 或 ~/.qoder-cn/projects）
  * - Cursor：官方文档没有会话导入；3.25.9 有 Developer 的 Import Chat 命令但只吃 Cursor 自己的
  *   v1 导出（protobuf conversationState + blobs），不是 Claude Code transcript
  */
@@ -22,12 +22,24 @@ const CURSOR_DEFAULT_STORE =
       ? '%APPDATA%\\Cursor\\User\\globalStorage\\state.vscdb'
       : '~/.config/Cursor/User/globalStorage/state.vscdb';
 
+function defaultCursorDbPath(): string {
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+  }
+  if (process.platform === 'win32') {
+    const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
+    return join(appData, 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+  }
+  const configHome = process.env['XDG_CONFIG_HOME'] ?? join(homedir(), '.config');
+  return join(configHome, 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+}
+
 export interface OfficialSupport {
   target: OfficialTarget;
   appName: string;
   supported: boolean;
   mechanism: 'gui-settings' | 'gui-onboarding' | 'none';
-  sources: Array<'claude-code' | 'workbuddy' | 'qoder' | 'other'>;
+  sources: Array<'claude-code' | 'codex' | 'cursor' | 'workbuddy' | 'qoder' | 'other'>;
   store: string;
   steps: string[];
   notes: string[];
@@ -57,16 +69,16 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
     appName: 'Qoder',
     supported: true,
     mechanism: 'gui-settings',
-    sources: ['workbuddy'],
+    sources: ['workbuddy', 'codex', 'cursor'],
     store: '~/.qoder/projects/<projectKey>/<uuid>.jsonl',
     steps: [
       '打开 Qoder → 设置 → 数据导入',
-      '选择 WorkBuddy → 重新检测',
-      '勾选要导入的会话（还可一并导入 MCP / 记忆）→ 开始导入',
+      '选择对应来源（WorkBuddy / Codex / Cursor）→ 重新检测',
+      '勾选要导入的会话（还可一并导入 MCP / 记忆 / 技能）→ 开始导入',
       '导回 Sessionport 验证：import --into qoder --source <来源> --verify',
     ],
     notes: [
-      'Qoder「设置 → 数据导入」原生支持从 WorkBuddy（以及其它来源）导入会话、MCP、记忆',
+      'Qoder「设置 → 数据导入」原生支持从 WorkBuddy、Codex、Cursor（以及 Kiro 等其它来源）导入会话、MCP、记忆',
       '导入后写进 ~/.qoder/projects，没有 CLI/深链触发入口',
     ],
   },
@@ -75,16 +87,16 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
     appName: 'Qoder CN',
     supported: true,
     mechanism: 'gui-settings',
-    sources: ['workbuddy'],
+    sources: ['workbuddy', 'codex', 'cursor'],
     store: '~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl',
     steps: [
       '打开 Qoder CN → 设置 → 数据导入',
-      '选择 WorkBuddy → 重新检测',
-      '勾选要导入的会话（还可一并导入 MCP / 记忆）→ 开始导入',
+      '选择对应来源（WorkBuddy / Codex / Cursor）→ 重新检测',
+      '勾选要导入的会话（还可一并导入 MCP / 记忆 / 技能）→ 开始导入',
       '导回 Sessionport 验证：import --into qoder-cn --source <来源> --verify',
     ],
     notes: [
-      'Qoder CN「设置 → 数据导入」原生支持从 WorkBuddy（以及其它来源）导入会话、MCP、记忆',
+      'Qoder CN「设置 → 数据导入」原生支持从 WorkBuddy、Codex、Cursor（以及 Kiro 等其它来源）导入会话、MCP、记忆',
       '导入后写进 ~/.qoder-cn/projects，没有 CLI/深链触发入口',
     ],
   },
@@ -149,17 +161,60 @@ export async function planOfficialImport(options: OfficialImportOptions): Promis
   if (!support.sources.includes(sourceAgent as never)) {
     throw new Error(
       support.appName +
-        ' 官方导入的来源是 WorkBuddy（及其它客户端）；源是 ' +
+        ' 官方导入的来源是 WorkBuddy / Codex / Cursor（及其它客户端）；源是 ' +
         sourceAgent +
         ' 时请用 push --to ' +
         options.target +
         ' 直接写入',
     );
   }
-  const workbuddyHome = home ?? process.env['WORKBUDDY_HOME'] ?? join(homedir(), '.workbuddy');
-  const projects = join(workbuddyHome, 'projects');
-  if (!existsSync(projects)) throw new Error('没有找到 WorkBuddy 数据目录：' + projects);
-  return { support, sourceAgent, sourceTitle: session.meta.title, sourceCwd: session.meta.cwd, prepared: projects, steps: support.steps };
+  let prepared: string;
+  let sourceLabel: string;
+  if (sourceAgent === 'workbuddy') {
+    const workbuddyHome = home ?? process.env['WORKBUDDY_HOME'] ?? join(homedir(), '.workbuddy');
+    const projects = join(workbuddyHome, 'projects');
+    if (!existsSync(projects)) throw new Error('没有找到 WorkBuddy 数据目录：' + projects);
+    prepared = projects;
+    sourceLabel = 'WorkBuddy';
+  } else if (sourceAgent === 'codex') {
+    const codexHome = home ?? process.env['CODEX_HOME'] ?? join(homedir(), '.codex');
+    const candidates = [
+      ...(home === undefined && session.source.nativePath !== undefined ? [session.source.nativePath] : []),
+      join(codexHome, 'sessions'),
+      join(codexHome, 'archived_sessions'),
+    ];
+    const existing = candidates.find((candidate) => existsSync(candidate));
+    if (existing === undefined) {
+      throw new Error('没有找到 Codex 数据目录：' + join(codexHome, 'sessions'));
+    }
+    prepared = existing;
+    sourceLabel = 'Codex';
+  } else if (sourceAgent === 'cursor') {
+    const candidates =
+      home !== undefined
+        ? [
+            ...(home.endsWith('.vscdb') ? [home] : []),
+            join(home, 'User', 'globalStorage', 'state.vscdb'),
+            join(home, 'globalStorage', 'state.vscdb'),
+            join(home, 'state.vscdb'),
+          ]
+        : [
+            ...(session.source.nativePath !== undefined && session.source.nativePath.endsWith('.vscdb')
+              ? [session.source.nativePath]
+              : []),
+            defaultCursorDbPath(),
+          ];
+    const existing = candidates.find((candidate) => existsSync(candidate));
+    if (existing === undefined) {
+      throw new Error('没有找到 Cursor 数据文件：' + (candidates[0] ?? defaultCursorDbPath()));
+    }
+    prepared = existing;
+    sourceLabel = 'Cursor';
+  } else {
+    throw new Error(support.appName + ' 官方导入暂不支持自动准备来源：' + sourceAgent);
+  }
+  const steps = [support.steps[0]!, '选择 ' + sourceLabel + ' → 重新检测', ...support.steps.slice(2)];
+  return { support, sourceAgent, sourceTitle: session.meta.title, sourceCwd: session.meta.cwd, prepared, steps };
 }
 
 export interface OfficialVerifyResult {
@@ -230,13 +285,14 @@ export async function verifyOfficialImport(options: {
   files.sort((a, b) => b.mtime - a.mtime);
   const matches: OfficialVerifyResult['matches'] = [];
   for (const file of files.slice(0, 30)) {
-    const firstLines = readFileSync(file.path, 'utf8').split('\n', 3);
+    const firstLines = readFileSync(file.path, 'utf8').split('\n', 10);
     let cwd: string | undefined;
     let title: string | undefined;
     for (const line of firstLines) {
       try {
-        const row = JSON.parse(line) as { type?: string; directories?: string[]; customTitle?: string };
+        const row = JSON.parse(line) as { type?: string; directories?: string[]; customTitle?: string; cwd?: string };
         if (row.type === 'workspace-directories' && Array.isArray(row.directories)) cwd = row.directories[0];
+        if (cwd === undefined && typeof row.cwd === 'string') cwd = row.cwd;
         if (row.type === 'custom-title' && typeof row.customTitle === 'string') title = row.customTitle;
       } catch {
         // 坏行忽略

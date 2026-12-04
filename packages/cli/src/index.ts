@@ -1359,7 +1359,7 @@ async function cmdOfficialImport(
     fail('未知目标: ' + into + '（可选 zcode / qoder / qoder-cn / cursor）');
   }
   const source = positionals[0] ?? (typeof values.source === 'string' ? values.source : '');
-  if (!source) fail('import 需要 <source>（例如 claude:<id> / workbuddy:<id>）');
+  if (!source) fail('import 需要 <source>（例如 claude:<id> / workbuddy:<id> / codex:<id> / cursor:<id>）');
   const bundle = await loadBundle(source);
   const home = typeof values.home === 'string' ? values.home : undefined;
   const target = into as OfficialTarget;

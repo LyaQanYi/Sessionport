@@ -28,8 +28,8 @@ test('officialSupport：ZCode/Qoder/Qoder CN 有官方导入，Cursor 没有', (
   assert.equal(officialSupport('qoder-cn').supported, true);
   assert.equal(officialSupport('cursor').supported, false);
   assert.deepEqual(officialSupport('zcode').sources, ['claude-code']);
-  assert.deepEqual(officialSupport('qoder').sources, ['workbuddy']);
-  assert.deepEqual(officialSupport('qoder-cn').sources, ['workbuddy']);
+  assert.deepEqual(officialSupport('qoder').sources, ['workbuddy', 'codex', 'cursor']);
+  assert.deepEqual(officialSupport('qoder-cn').sources, ['workbuddy', 'codex', 'cursor']);
   assert.ok(OFFICIAL_IMPORTS.length >= 4);
 });
 
@@ -37,8 +37,8 @@ test('planOfficialImport：源/目标不匹配时明确报错', async () => {
   const bundle = fakeBundle('workbuddy', '/tmp/x.jsonl', '/tmp', 't');
   await assert.rejects(() => planOfficialImport({ target: 'zcode', bundle }), /只扫描 Claude Code/);
   const claude = fakeBundle('claude-code', '/tmp/y.jsonl', '/tmp', 't');
-  await assert.rejects(() => planOfficialImport({ target: 'qoder', bundle: claude }), /来源是 WorkBuddy/);
-  await assert.rejects(() => planOfficialImport({ target: 'qoder-cn', bundle: claude }), /来源是 WorkBuddy/);
+  await assert.rejects(() => planOfficialImport({ target: 'qoder', bundle: claude }), /WorkBuddy \/ Codex \/ Cursor/);
+  await assert.rejects(() => planOfficialImport({ target: 'qoder-cn', bundle: claude }), /WorkBuddy \/ Codex \/ Cursor/);
   await assert.rejects(() => planOfficialImport({ target: 'cursor', bundle: claude }), /没有官方导入路径/);
 });
 
@@ -56,14 +56,40 @@ test('planOfficialImport：ZCode 准备已存在的 Claude transcript', async ()
   }
 });
 
-test('planOfficialImport：Qoder 确认 WorkBuddy 数据目录存在', async () => {
+test('planOfficialImport：Qoder 确认 WorkBuddy / Codex / Cursor 数据目录存在并按来源提示', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sp-official-'));
   try {
     mkdirSync(join(dir, 'projects'), { recursive: true });
-    const bundle = fakeBundle('workbuddy', join(dir, 'projects', 'p', 's.jsonl'), '/tmp/proj', '标题');
-    const result = await planOfficialImport({ target: 'qoder', bundle, home: dir });
-    assert.equal(result.prepared, join(dir, 'projects'));
-    assert.ok(result.steps.some((step) => step.includes('数据导入')));
+    const wbBundle = fakeBundle('workbuddy', join(dir, 'projects', 'p', 's.jsonl'), '/tmp/proj', '标题');
+    const wbResult = await planOfficialImport({ target: 'qoder', bundle: wbBundle, home: dir });
+    assert.equal(wbResult.prepared, join(dir, 'projects'));
+    assert.ok(wbResult.steps.some((step) => step.includes('WorkBuddy')));
+
+    const codexDir = mkdtempSync(join(tmpdir(), 'sp-official-codex-'));
+    try {
+      const missingCodex = fakeBundle('codex', join(codexDir, 'sessions', 's.jsonl'), '/tmp/proj', 'Codex 标题');
+      await assert.rejects(() => planOfficialImport({ target: 'qoder', bundle: missingCodex, home: codexDir }), /没有找到 Codex 数据目录/);
+      mkdirSync(join(codexDir, 'sessions'), { recursive: true });
+      const codexResult = await planOfficialImport({ target: 'qoder', bundle: missingCodex, home: codexDir });
+      assert.equal(codexResult.prepared, join(codexDir, 'sessions'));
+      assert.ok(codexResult.steps.some((step) => step.includes('Codex')));
+    } finally {
+      rmSync(codexDir, { recursive: true, force: true });
+    }
+
+    const cursorDir = mkdtempSync(join(tmpdir(), 'sp-official-cursor-'));
+    try {
+      const missingCursor = fakeBundle('cursor', join(cursorDir, 'User', 'globalStorage', 'state.vscdb'), '/tmp/proj', 'Cursor 标题');
+      await assert.rejects(() => planOfficialImport({ target: 'qoder-cn', bundle: missingCursor, home: cursorDir }), /没有找到 Cursor 数据文件/);
+      mkdirSync(join(cursorDir, 'User', 'globalStorage'), { recursive: true });
+      const vscdb = join(cursorDir, 'User', 'globalStorage', 'state.vscdb');
+      writeFileSync(vscdb, '');
+      const cursorResult = await planOfficialImport({ target: 'qoder-cn', bundle: missingCursor, home: cursorDir });
+      assert.equal(cursorResult.prepared, vscdb);
+      assert.ok(cursorResult.steps.some((step) => step.includes('Cursor')));
+    } finally {
+      rmSync(cursorDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

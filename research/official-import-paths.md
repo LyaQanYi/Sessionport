@@ -8,7 +8,7 @@
 | 目标 | 官方支持 | 机制 | 官方读取的源 | 落库位置 | 触发方式 |
 | --- | --- | --- | --- | --- | --- |
 | ZCode 3.15.3 | ✅ | 内置 Claude Code 迁移 | `~/.claude/projects`（及 CLAUDE_CONFIG_DIR / HOME） | `~/.zcode/v2/tasks-index.sqlite` 的 `tasks` 表（含 `migration_source`） | 首次引导「迁移会话数据」/ 设置 → 迁移会话数据（GUI） |
-| Qoder CN 0.4.8 | ✅ | 设置 → 数据导入 | `~/.workbuddy`（以及 `.codebuddy` 等来源） | `~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl` | 设置 → 数据导入 → 选择来源 → 开始导入（GUI） |
+| Qoder 0.6.2 / Qoder CN | ✅ | 设置 → 数据导入 | `~/.workbuddy`、`~/.codex`（`$CODEX_HOME`）、Cursor `state.vscdb`（以及 Kiro IDE 等来源） | `~/.qoder/projects/<projectKey>/<uuid>.jsonl` 或 `~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl` | 设置 → 数据导入 → 选择来源 → 开始导入（GUI） |
 | Cursor 3.25.9 | ❌ | 无 | — | — | 官方论坛只有 feature request；需要直接写 `state.vscdb` |
 
 ## 2. 证据
@@ -40,6 +40,9 @@
   `importSessionsNothing`、`importSessionToStore` 等；导入项包含会话、MCP 连接器、记忆（`importMcpAllFailed` / `importMemoryAllFailed`）。
 - 官方导入器自己扫描来源 app 的本地数据，写入 `~/.qoder-cn/projects`；不需要第三方写它的格式。
 - Qoder 没有独立 CLI（`qodercli` 是内置 agent runtime），也没有 import 深链。
+
+- **补充（2026-12-04，基于 `/Applications/Qoder.app` `0.6.2` 实测）**：
+  - 解包 `app.asar` 后，`out/main/chunks/DHDYjwhj.js` 与 `out/renderer/assets/D1wVF1_s.js` 证实 Qoder 的「设置 → 数据导入」除了 WorkBuddy（`workbuddy`）外，还原生支持 **Codex**（`product="codex"`，扫描 `CODEX_HOME` / `~/.codex` 下的 `sessions/` 与 `archived_sessions/`）与 **Cursor**（`product="cursor"`，读取 `state.vscdb`），同时也支持 Kiro IDE（`kiroIde`）及 Qoder Quest / QoderWork 等内部来源；不仅迁移会话，还可同步迁移 MCP / 记忆 / 技能。
 
 ### Cursor [实测 + 官方文档 + 仓库]
 
@@ -81,16 +84,17 @@ environment history（远端环境历史，不是本地 chat）。结论：**没
 
 新增命令（不重复实现官方逻辑，只做「准备 + 引导 + 验证」）：
 
-    sessionport import --into zcode  claude:<id>     [--open] [--verify]
-    sessionport import --into qoder  workbuddy:<id>  [--open] [--verify]
-    sessionport import --into cursor claude:<id>     # 说明无原生 Claude 导入；Cursor 的 Developer Import Chat 只吃它自己的导出格式
+    sessionport import --into zcode    claude:<id>                         [--open] [--verify]
+    sessionport import --into qoder    <workbuddy|codex|cursor>:<id|path>  [--open] [--verify]
+    sessionport import --into qoder-cn <workbuddy|codex|cursor>:<id|path>  [--open] [--verify]
+    sessionport import --into cursor   claude:<id>                         # 说明无原生 Claude 导入；Cursor 的 Developer Import Chat 只吃它自己的导出格式
 
 - ZCode：确认 Claude transcript 已在 `~/.claude/projects`（源就是 Claude Code 时无需写任何东西），打印官方迁移步骤；
   `--verify` 读 `tasks-index.sqlite`，按 cwd/标题匹配已导入任务。
-- Qoder：确认 `~/.workbuddy/projects` 存在，打印「设置 → 数据导入 → WorkBuddy → 开始导入」；
-  `--verify` 扫 `~/.qoder-cn/projects`，按 cwd/标题匹配新导入的 transcript。
-- 官方导入比我们直接写目标格式更完整（Qoder 还能带 MCP/记忆），所以**优先引导官方路径**；
-  `push --to qoder` 仍作为无 GUI 环境的兜底。
+- Qoder / Qoder CN：确认 `~/.workbuddy/projects`、`~/.codex/sessions`（或 `archived_sessions`）或 Cursor `state.vscdb` 存在，打印「设置 → 数据导入 → 选择对应来源 → 开始导入」；
+  `--verify` 扫 `~/.qoder/projects`（或 `~/.qoder-cn/projects`），按 cwd/标题匹配新导入的 transcript。
+- 官方导入比我们直接写目标格式更完整（Qoder 还能带 MCP/记忆/技能），所以**优先引导官方路径**；
+  `push --to qoder` / `push --to qoder-cn`（配合 `--register`）仍作为其它源或无 GUI 环境的直接迁移路径。
 
 ## 4. 后续可做
 
