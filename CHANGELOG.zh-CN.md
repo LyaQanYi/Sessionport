@@ -5,6 +5,24 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.19] — 2026-12-05
+
+npm：`sesport@0.1.19`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.19`。
+
+### 修复
+
+- **修复 Claude Code 会话读取、列表与迁移时的标题丢失问题（支持 `ai-title` 与多块首条消息）。**
+  - 更新 `packages/adapters/claude-code/src/read.ts`、`list.ts` 与 `desktop.ts`，解析 Claude Code
+    2.1.x 的 `{ type: 'ai-title', aiTitle }` 标题行（不再忽略），统一按
+    `custom-title > ai-title > summary > agent-name > 首条真实 user 文本` 顺序提取标题
+    （Claude Desktop 保持 `customTitle > local_*.json 标题 > aiTitle > summary`）。
+  - 修复 `list.ts` 的 `extractHeadMeta` 在同一头/尾切片内多条标题更新时保留最旧一条的问题，改为按最后出现覆盖（尾优先）。
+  - 修复 `read.ts`（`realUserText`）与 `list.ts`（`firstUserText`）在解析数组型 `content` 时，因首个
+    `<ide_opened_file>...</ide_opened_file>` 等注入标签块而误丢整条首条用户消息、导致回退落到后续 `"Try Again"`
+    消息的问题，改为按 block 逐块过滤噪音文本。
+  - 在 `packages/adapters/claude-code/test/read.test.ts` 与 `list.test.ts` 补充对应回归测试。
+
 ## [0.1.18] — 2026-12-04
 
 npm：`sesport@0.1.18`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

@@ -5,6 +5,27 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.19] — 2026-12-05
+
+npm: `sesport@0.1.19` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.19` GitHub release.
+
+### Fixed
+
+- **Preserve Claude Code `ai-title` and multi-block first prompts during read/list/migration.**
+  - Updated `packages/adapters/claude-code/src/read.ts`, `list.ts`, and `desktop.ts` to parse
+    Claude Code 2.1.x `{ type: 'ai-title', aiTitle }` records (no longer ignored) with priority
+    `custom-title > ai-title > summary > agent-name > first user text` (and right after
+    Desktop's `local_*.json` title for Claude Desktop).
+  - Fixed `extractHeadMeta` in `list.ts` to keep the **last** (most recent) title record per
+    head/tail slice instead of the first, matching `read.ts` last-wins semantics.
+  - Updated `realUserText` (`read.ts`) and `firstUserText` (`list.ts`) to filter injected XML
+    wrapper blocks (such as `<ide_opened_file>...</ide_opened_file>`) and interrupt markers
+    per content block rather than discarding the entire multi-block first user message and
+    falling through to later messages like `"Try Again"`.
+  - Added regression tests in `packages/adapters/claude-code/test/read.test.ts` and
+    `list.test.ts`.
+
 ## [0.1.18] — 2026-12-04
 
 npm: `sesport@0.1.18` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
