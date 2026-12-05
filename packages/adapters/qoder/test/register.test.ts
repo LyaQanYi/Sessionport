@@ -269,12 +269,12 @@ test('qoderDesktopUserDataDir：跨平台默认路径、环境变量、显式覆
       homeDir: '/Users/alice',
       exists: () => false,
     }),
-    join('/Users/alice', 'custom-qodercn-data'),
+    resolve(join('/Users/alice', 'custom-qodercn-data')),
   );
 
   // macOS default dir 没有 main.sqlite 时回退 product.json 声明的 dataDirectoryName
   const appSupport = join('/Users/alice', 'Library', 'Application Support');
-  const productJson = '/Applications/Qoder CN.app/Contents/Resources/product.json';
+  const productJson = join('/Applications', 'Qoder CN.app', 'Contents', 'Resources', 'product.json');
   const customDb = join(appSupport, 'com.qodercn.custom', 'main.sqlite');
   assert.equal(
     qoderDesktopUserDataDir(undefined, 'qoder-cn', {
