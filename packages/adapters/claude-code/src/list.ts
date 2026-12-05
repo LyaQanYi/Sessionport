@@ -3,7 +3,7 @@
  *
  * 数据源：<CLAUDE_CONFIG_DIR>/projects/<slug>/<uuid>.jsonl（默认 ~/.claude）
  * - 每个会话一个 JSONL，行内自带会话级元数据：
- *   custom-title（用户命名）/ summary / agent-name / cwd / timestamp；
+ *   custom-title（用户命名）/ ai-title / summary / agent-name / cwd / timestamp；
  *   没有标题行时取首条真实 user 文本
  * - 为了轻量，只读文件头 256KB（找标题/元数据）+ 文件尾 64KB（补重命名后追加的标题）
  * - updatedAt 用文件 mtime（追加写，mtime 才是最后一次活动时间）
@@ -30,6 +30,7 @@ export interface ClaudeInspectedSummary {
   summary: SessionSummary;
   entrypoint?: string;
   customTitle?: string;
+  aiTitle?: string;
   summaryTitle?: string;
 }
 
@@ -67,6 +68,7 @@ export async function listClaudeSessions(options: ListSessionsOptions = {}): Pro
 
 interface ClaudeHeadMeta {
   customTitle?: string;
+  aiTitle?: string;
   summary?: string;
   agentName?: string;
   entrypoint?: string;
@@ -110,11 +112,13 @@ export async function readClaudeFileSummary(
   const resumeHint = options.resumeHint ?? (agent === 'claude-code' ? 'claude --resume ' + sessionId : undefined);
   if (resumeHint !== undefined) summary.resumeHint = resumeHint;
 
-  // 重命名后的 custom-title / summary 追加在尾部，尾优先
+  // 重命名后的 custom-title / ai-title / summary 追加在尾部，尾优先
   const customTitle = tailMeta?.customTitle ?? headMeta.customTitle;
+  const aiTitle = tailMeta?.aiTitle ?? headMeta.aiTitle;
   const summaryTitle = tailMeta?.summary ?? headMeta.summary;
   const title =
     customTitle ??
+    aiTitle ??
     summaryTitle ??
     tailMeta?.agentName ?? headMeta.agentName ??
     headMeta.firstUserText ?? tailMeta?.firstUserText;
@@ -130,6 +134,7 @@ export async function readClaudeFileSummary(
     summary,
     ...(entrypoint !== undefined ? { entrypoint } : {}),
     ...(customTitle !== undefined ? { customTitle } : {}),
+    ...(aiTitle !== undefined ? { aiTitle } : {}),
     ...(summaryTitle !== undefined ? { summaryTitle } : {}),
   };
 }
@@ -141,13 +146,16 @@ function extractHeadMeta(lines: Array<Record<string, unknown>>): ClaudeHeadMeta 
     if ((type === 'user' || type === 'assistant') && line.isSidechain !== true && messageHasContent(line)) meta.hasConversation = true;
     if (type === 'custom-title') {
       const title = textOf(line.customTitle);
-      if (title !== undefined && meta.customTitle === undefined) meta.customTitle = title;
+      if (title !== undefined) meta.customTitle = title;
+    } else if (type === 'ai-title') {
+      const title = textOf(line.aiTitle);
+      if (title !== undefined) meta.aiTitle = title;
     } else if (type === 'summary') {
       const summary = textOf(line.summary);
-      if (summary !== undefined && meta.summary === undefined) meta.summary = summary;
+      if (summary !== undefined) meta.summary = summary;
     } else if (type === 'agent-name') {
       const name = textOf(line.agentName);
-      if (name !== undefined && meta.agentName === undefined) meta.agentName = name;
+      if (name !== undefined) meta.agentName = name;
     }
     const entrypoint = textOf(line.entrypoint);
     if (entrypoint !== undefined && meta.entrypoint === undefined) meta.entrypoint = entrypoint;
@@ -188,7 +196,12 @@ function firstUserText(line: Record<string, unknown>): string | undefined {
     for (const block of content) {
       if (block === null || typeof block !== 'object') continue;
       const blockRecord = block as Record<string, unknown>;
-      if (blockRecord.type === 'text' && typeof blockRecord.text === 'string') texts.push(blockRecord.text);
+      if (blockRecord.type === 'tool_result') return undefined;
+      if (blockRecord.type === 'text' && typeof blockRecord.text === 'string') {
+        const trimmed = blockRecord.text.trim();
+        if (trimmed.length === 0 || trimmed.startsWith('<') || trimmed.startsWith('[Request interrupted')) continue;
+        texts.push(trimmed);
+      }
     }
   }
   const joined = texts.join('\n').replace(/\s+/gu, ' ').trim();

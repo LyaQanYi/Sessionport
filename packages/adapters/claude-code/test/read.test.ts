@@ -252,3 +252,66 @@ test('标题：summary 优先于首条 user 文本；没有标题行时用首条
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('标题：ai-title 尾优先（custom-title > ai-title > summary），且首条含 <ide_opened_file> 的多块 user 消息不落到 Try Again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sessionport-claude-read-'));
+  try {
+    const aiId = 'dddddddd-4444-4444-8444-444444444444';
+    await writeProjectSession(dir, aiId, [
+      { type: 'summary', summary: '较弱的摘要标题' },
+      { type: 'ai-title', aiTitle: '旧 AI 标题', sessionId: aiId },
+      { type: 'ai-title', aiTitle: '最新 AI 标题', sessionId: aiId },
+      {
+        type: 'user',
+        sessionId: aiId,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: { role: 'user', content: '首条文本' },
+      },
+    ]);
+    const aiBundle = await readClaudeSession(aiId, { configDir: dir });
+    assert.equal(aiBundle.root.meta.title, '最新 AI 标题');
+    assert.ok(!aiBundle.root.notices.some((n) => n.code === 'claude.unknown-line-type'));
+
+    const multiId = 'eeeeeeee-5555-4555-8555-555555555555';
+    await writeProjectSession(dir, multiId, [
+      {
+        type: 'user',
+        sessionId: multiId,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<ide_opened_file>src/app.ts</ide_opened_file>' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+            { type: 'text', text: '修复模型列表同步问题' },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        sessionId: multiId,
+        timestamp: '2026-01-01T00:00:01.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] },
+      },
+      {
+        type: 'user',
+        sessionId: multiId,
+        timestamp: '2026-01-01T00:00:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Try Again' }] },
+      },
+    ]);
+    const multiBundle = await readClaudeSession(multiId, { configDir: dir });
+    assert.equal(multiBundle.root.meta.title, '修复模型列表同步问题');
+
+    const customId = 'ffffffff-6666-4666-8666-666666666666';
+    await writeProjectSession(dir, customId, [
+      { type: 'ai-title', aiTitle: 'AI 自动标题', sessionId: customId },
+      { type: 'custom-title', customTitle: '手动命名标题', sessionId: customId },
+      { type: 'user', sessionId: customId, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: 'hi' } },
+    ]);
+    const customBundle = await readClaudeSession(customId, { configDir: dir });
+    assert.equal(customBundle.root.meta.title, '手动命名标题');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

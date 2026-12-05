@@ -251,3 +251,122 @@ test('claude-code 与 claude-desktop 分离读取（Desktop Code + Cowork 归 de
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('claude list: ai-title 尾优先（custom-title > ai-title > summary）、多条同名更新取最后一条及 <ide_opened_file> 首条消息过滤', async () => {
+  const { root, dir } = makeProject();
+  try {
+    // 1. 同一块内多次 custom-title / ai-title 更新应取最后一条；ai-title 优先于 summary；过滤多块首条中的 XML 标签
+    const multiId = '66666666-6666-4666-8666-666666666666';
+    writeFileSync(
+      join(dir, multiId + '.jsonl'),
+      jsonl([
+        { type: 'summary', summary: '旧摘要', sessionId: multiId },
+        { type: 'ai-title', aiTitle: '第一次 AI 标题', sessionId: multiId },
+        { type: 'ai-title', aiTitle: '第二次 AI 标题', sessionId: multiId },
+        {
+          type: 'user',
+          sessionId: multiId,
+          timestamp: '2026-10-01T00:00:00.000Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: '<ide_opened_file>main.ts</ide_opened_file>' },
+              { type: 'text', text: '真实首条用户提问' },
+            ],
+          },
+        },
+        {
+          type: 'user',
+          sessionId: multiId,
+          timestamp: '2026-10-01T00:00:01.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'Try Again' }] },
+        },
+      ]),
+    );
+
+    // 2. custom-title > ai-title，同块内 custom-title 后写入者覆盖前者
+    const customId = '77777777-7777-4777-8777-777777777777';
+    writeFileSync(
+      join(dir, customId + '.jsonl'),
+      jsonl([
+        { type: 'ai-title', aiTitle: 'AI 标题', sessionId: customId },
+        { type: 'custom-title', customTitle: '旧自定义标题', sessionId: customId },
+        { type: 'custom-title', customTitle: '新自定义标题', sessionId: customId },
+        {
+          type: 'user',
+          sessionId: customId,
+          timestamp: '2026-10-01T00:00:02.000Z',
+          message: { role: 'user', content: '你好' },
+        },
+      ]),
+    );
+
+    // 3. 大文件超过 256KB 时，尾部 ai-title 也能被扫到，且无任何标题时从多块首条提取真实用户文本而非落到 Try Again
+    const bigAiId = '88888888-8888-4888-8888-888888888888';
+    const filler: unknown[] = [
+      {
+        type: 'user',
+        sessionId: bigAiId,
+        timestamp: '2026-10-01T00:00:03.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<ide_opened_file>foo.ts</ide_opened_file>' },
+            { type: 'text', text: '大文件真实提问' },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        sessionId: bigAiId,
+        timestamp: '2026-10-01T00:00:04.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Try Again' }] },
+      },
+    ];
+    for (let i = 0; i < 1200; i += 1) {
+      filler.push({
+        type: 'assistant',
+        sessionId: bigAiId,
+        timestamp: '2026-10-01T00:00:05.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'line ' + i + ' ' + 'x'.repeat(200) }] },
+      });
+    }
+    filler.push({ type: 'ai-title', aiTitle: '尾部 AI 标题', sessionId: bigAiId });
+    writeFileSync(join(dir, bigAiId + '.jsonl'), jsonl(filler));
+
+    // 4. 大文件无任何 title 行，但首条 user 消息前缀带 <ide_opened_file>，必须跳过后边的 Try Again
+    const fallbackId = '99999999-9999-4999-8999-999999999999';
+    writeFileSync(
+      join(dir, fallbackId + '.jsonl'),
+      jsonl([
+        {
+          type: 'user',
+          sessionId: fallbackId,
+          timestamp: '2026-10-01T00:00:06.000Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: '<ide_opened_file>bar.ts</ide_opened_file>' },
+              { type: 'text', text: '多块首条应命中这句' },
+            ],
+          },
+        },
+        {
+          type: 'user',
+          sessionId: fallbackId,
+          timestamp: '2026-10-01T00:00:07.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'Try Again' }] },
+        },
+      ]),
+    );
+
+    const sessions = await listClaudeSessions({ home: root });
+    const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+    assert.equal(byId.get(multiId)?.title, '第二次 AI 标题');
+    assert.equal(byId.get(customId)?.title, '新自定义标题');
+    assert.equal(byId.get(bigAiId)?.title, '尾部 AI 标题');
+    assert.equal(byId.get(fallbackId)?.title, '多块首条应命中这句');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

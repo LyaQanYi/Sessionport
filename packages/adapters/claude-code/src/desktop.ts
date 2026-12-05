@@ -302,6 +302,7 @@ export async function listClaudeDesktopSessions(options: ListClaudeDesktopOption
           summary.title =
             inspected.customTitle ??
             desktopMeta.title ??
+            inspected.aiTitle ??
             inspected.summaryTitle ??
             summary.title;
           if (summary.cwd === undefined && desktopMeta.cwd !== undefined) summary.cwd = desktopMeta.cwd;
@@ -324,7 +325,7 @@ export async function listClaudeDesktopSessions(options: ListClaudeDesktopOption
       sessionId: meta.cliSessionId,
       nativePath: meta.transcriptPath,
     };
-    const title = inspected.customTitle ?? meta.title ?? inspected.summaryTitle ?? inspected.summary.title;
+    const title = inspected.customTitle ?? meta.title ?? inspected.aiTitle ?? inspected.summaryTitle ?? inspected.summary.title;
     if (title !== undefined) summary.title = title;
     const cwd = meta.cwd ?? inspected.summary.cwd;
     if (cwd !== undefined) summary.cwd = cwd;

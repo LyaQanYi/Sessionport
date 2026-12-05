@@ -12,7 +12,7 @@
  * - redacted_thinking    -> reasoning(opaque)
  * - assistant tool_use   -> tool_call
  * - system compact_boundary -> boundary(compact)；其它 system 行记 notice
- * - custom-title / summary / agent-name 只用于标题，不产生事件
+ * - custom-title / ai-title / summary / agent-name 只用于标题，不产生事件
  * - isSidechain 行属于子代理：按 agentId / parentUuid 连通关系分组为 bundle.children，
  *   根会话不再包含这些行；无法归组的行记 warning
  * - <sessionId>/subagents 下（含 workflows 子目录）的 agent-<agentId>.jsonl 是子代理权威 transcript（真实 Claude
@@ -48,7 +48,7 @@ export interface ReadClaudeOptions {
   home?: string;
   /** input 是目录/配置根目录时，用它选择会话 id（默认取 mtime 最新） */
   sessionId?: string;
-  /** 覆盖标题（默认 custom-title > summary > agent-name > 首条真实 user 文本） */
+  /** 覆盖标题（默认 custom-title > ai-title > summary > agent-name > 首条真实 user 文本） */
   title?: string;
 }
 
@@ -74,7 +74,6 @@ const IGNORED_ROW_TYPES = new Set<string>([
   'progress',
   'started',
   'result',
-  'ai-title',
 ]);
 
 interface ClaudeRow {
@@ -93,6 +92,7 @@ interface ClaudeRow {
   userType?: string;
   toolUseResult?: unknown;
   customTitle?: string;
+  aiTitle?: string;
   summary?: string;
   agentName?: string;
   subtype?: string;
@@ -278,7 +278,11 @@ function realUserText(row: ClaudeRow, includeSidechain = false): string | undefi
       const block = recordOf(item);
       if (block === undefined) continue;
       if (block.type === 'tool_result') return undefined;
-      if (block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+      if (block.type === 'text' && typeof block.text === 'string') {
+        const trimmed = block.text.trim();
+        if (trimmed.length === 0 || trimmed.startsWith('<') || trimmed.startsWith('[Request interrupted')) continue;
+        texts.push(trimmed);
+      }
     }
   }
   const joined = texts.join('\n').replace(/\s+/gu, ' ').trim();
@@ -299,6 +303,7 @@ interface SessionMetaScan {
   firstTimestamp?: string;
   lastTimestamp?: string;
   customTitle?: string;
+  aiTitle?: string;
   summaryTitle?: string;
   agentName?: string;
   firstUserText?: string;
@@ -319,6 +324,7 @@ function scanSessionMeta(rows: ClaudeRow[], includeSidechain = false): SessionMe
       if (candidate !== undefined) meta.model = candidate;
     }
     if (type === 'custom-title') meta.customTitle = textOf(row.customTitle) ?? meta.customTitle;
+    if (type === 'ai-title') meta.aiTitle = textOf(row.aiTitle) ?? meta.aiTitle;
     if (type === 'summary') meta.summaryTitle = textOf(row.summary) ?? meta.summaryTitle;
     if (type === 'agent-name') meta.agentName = textOf(row.agentName) ?? meta.agentName;
     if (type === 'user') {
@@ -497,7 +503,7 @@ function emitRows(rows: ClaudeRow[], sink: EventSink): void {
       continue;
     }
 
-    if (type === 'custom-title' || type === 'summary' || type === 'agent-name' || IGNORED_ROW_TYPES.has(type)) continue;
+    if (type === 'custom-title' || type === 'ai-title' || type === 'summary' || type === 'agent-name' || IGNORED_ROW_TYPES.has(type)) continue;
 
     bump(counters.unknownLines, type.length > 0 ? type : '<missing>');
   }
@@ -1062,6 +1068,7 @@ function buildChildSessions(
     const model = meta.model ?? root.meta.model;
     const title =
       meta.customTitle ??
+      meta.aiTitle ??
       meta.summaryTitle ??
       meta.agentName ??
       group.titleHint ??
@@ -1118,6 +1125,7 @@ function buildBundle(parsed: ParsedRows, options: BuildOptions, diskSubagents: D
   const title =
     textOf(options.title) ??
     meta.customTitle ??
+    meta.aiTitle ??
     meta.summaryTitle ??
     meta.agentName ??
     (meta.firstUserText !== undefined ? clip(meta.firstUserText, 100) : undefined);
