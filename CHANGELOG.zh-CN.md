@@ -5,6 +5,29 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.20] — 2026-12-05
+
+npm：`sesport@0.1.20`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.20`。
+
+### 新增
+
+- **将 Codex（`codex`）纳入官方导入复用流程。**
+  - 在 `packages/core/src/official.ts` 的 `OFFICIAL_IMPORTS` 新增 `'codex'` 条目（支持来源
+    `['claude-code', 'claude-desktop', 'cursor']`），对齐 Codex Desktop「设置 → 数据与隐私 → 导入」
+    能力（`externalAgentConfig/*`）。
+  - 为 `planOfficialImport` 增加 Claude Code（`~/.claude/projects`）、Claude Desktop / Cowork
+    （`local-agent-mode-sessions` / `claude-code-sessions`）与 Cursor（`state.vscdb`）来源校验与指引，
+    为 `verifyOfficialImport` 增加针对 `~/.codex/state_5.sqlite` `threads` 表的动态 `PRAGMA
+    table_info(threads)` 字段适配与匹配，并在 CLI 与桌面端 IPC 增加 macOS `open -b com.openai.codex`
+    启动支持。
+  - 同步更新 CLI `import --into codex` 提示、桌面端迁移页「官方导入（推荐）」双语引导、
+    `research/official-import-paths.md`、双语 README 与 `packages/cli/test/official.test.ts`。
+
+### 修复
+
+- **修复 Windows 下 `packages/adapters/qoder/test/register.test.ts` 的路径分隔符断言**（commit `c971afb`）。
+
 ## [0.1.19] — 2026-12-05
 
 npm：`sesport@0.1.19`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

@@ -5,6 +5,29 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.20] — 2026-12-05
+
+npm: `sesport@0.1.20` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.20` GitHub release.
+
+### Added
+
+- **Add Codex (`codex`) to official import reuse.**
+  - Expanded `OFFICIAL_IMPORTS` (`packages/core/src/official.ts`) with `'codex'` (`sources:
+    ['claude-code', 'claude-desktop', 'cursor']`), matching Codex Desktop's Settings → Data &
+    Privacy → Import (`externalAgentConfig/*`).
+  - Added source store validation (`~/.claude/projects`, Claude Desktop `local-agent-mode-sessions` /
+    `claude-code-sessions`, Cursor `state.vscdb`) in `planOfficialImport`, dynamic `PRAGMA
+    table_info(threads)` inspection against `~/.codex/state_5.sqlite` in `verifyOfficialImport`,
+    and macOS bundle ID launch (`open -b com.openai.codex`) across CLI and Desktop IPC.
+  - Updated CLI `import --into codex`, Desktop Migrate page bilingual Official Import guides,
+    `research/official-import-paths.md`, bilingual READMEs, and `packages/cli/test/official.test.ts`.
+
+### Fixed
+
+- **Fixed Windows path separator assertions in `packages/adapters/qoder/test/register.test.ts`**
+  (commit `c971afb`).
+
 ## [0.1.19] — 2026-12-05
 
 npm: `sesport@0.1.19` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
