@@ -270,7 +270,7 @@ export interface HomeInfo {
   exists: boolean;
 }
 
-export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'cursor' | 'antigravity';
+export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'codex' | 'cursor' | 'antigravity';
 
 export interface OfficialSupportRow {
   target: OfficialTarget;

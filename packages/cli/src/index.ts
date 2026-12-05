@@ -81,7 +81,7 @@ const USAGE = [
   '  sessionport list [--agent <agent>] [--limit <n>] [--json]',
   '  sessionport doctor [--agent <agent>] [--json] [--report]',
   '                        探测本机各 harness 版本、检查与已验证基线的漂移（--report 输出脱敏 Markdown）',
-  '  sessionport import --into <zcode|qoder|qoder-cn> <source> [--open] [--verify]',
+  '  sessionport import --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--verify]',
   '                        复用目标 app 自带的官方会话导入（准备源 + 引导 + 事后验证）',
   '',
   '<source> 形式:',
@@ -136,7 +136,7 @@ const USAGE = [
   '  --csrf-token <token>   antigravity 目标：覆盖 ANTIGRAVITY_CSRF_TOKEN',
   '  --project-id <id>      antigravity 目标：覆盖 ANTIGRAVITY_PROJECT_ID',
   '  --max-chars <n>        antigravity 目标：交接上下文字符预算（默认 24000）',
-  '  --into <app>           import 的目标 app：zcode | qoder | qoder-cn | cursor（cursor 无官方导入）',
+  '  --into <app>           import 的目标 app：zcode | qoder | qoder-cn | codex | cursor（cursor 无官方导入）',
   '  --open                 import 时自动打开目标 app',
   '  --fork                 sync: 目标端有新增时另建一个目标会话，保留旧会话',
   '  --merge-back           sync: 目标端有新增时改为把目标新增内容合并回源会话',
@@ -1354,12 +1354,12 @@ async function cmdOfficialImport(
   positionals: string[],
 ): Promise<void> {
   const into = typeof values.into === 'string' ? values.into : '';
-  if (!into) fail('import 需要 --into <zcode|qoder|qoder-cn|cursor>');
-  if (!['zcode', 'qoder', 'qoder-cn', 'cursor'].includes(into)) {
-    fail('未知目标: ' + into + '（可选 zcode / qoder / qoder-cn / cursor）');
+  if (!into) fail('import 需要 --into <zcode|qoder|qoder-cn|codex|cursor>');
+  if (!['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor'].includes(into)) {
+    fail('未知目标: ' + into + '（可选 zcode / qoder / qoder-cn / codex / cursor）');
   }
   const source = positionals[0] ?? (typeof values.source === 'string' ? values.source : '');
-  if (!source) fail('import 需要 <source>（例如 claude:<id> / workbuddy:<id> / codex:<id> / cursor:<id>）');
+  if (!source) fail('import 需要 <source>（例如 claude:<id> / claude-desktop:<id> / workbuddy:<id> / codex:<id> / cursor:<id>）');
   const bundle = await loadBundle(source);
   const home = typeof values.home === 'string' ? values.home : undefined;
   const target = into as OfficialTarget;

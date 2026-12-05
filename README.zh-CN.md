@@ -162,7 +162,7 @@ sessionport undo       [<opId>] [--list] [--dry-run]
 sessionport status     [--state <dir>] [--json]
 sessionport doctor     [--agent <agent>] [--json] [--report]
 sessionport verify     --agent <agent> [options]
-sessionport import     --into <zcode|qoder|qoder-cn> <source> [--open] [--verify]
+sessionport import     --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--verify]
 ```
 
 源：`kimi:<目录>`、`claude:<路径|id>`、`claude-desktop:<路径|id>`、`commandcode:<路径|id>`、`dsh:<目录>`、`codex:<路径|id>`、
@@ -192,18 +192,20 @@ Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `pro
 
 ### 复用目标端的官方导入
 
-ZCode 和 Qoder 自带迁移流程，还能带上记忆/MCP/技能，并由厂商维护。能用就用官方：
+ZCode、Qoder 和 Codex 桌面端自带迁移流程，还能带上记忆/MCP/技能（Codex 还支持 Config、AGENTS.md、Hooks 等），并由厂商维护。能用就用官方：
 
 ```bash
 sessionport import --into zcode    claude:<id>     [--open] [--verify]
 sessionport import --into qoder    workbuddy:<id>  [--open] [--verify]   # 也支持 codex:<id> / cursor:<id>
 sessionport import --into qoder-cn workbuddy:<id>  [--open] [--verify]   # 也支持 codex:<id> / cursor:<id>
+sessionport import --into codex    claude:<id>     [--open] [--verify]   # 也支持 claude-desktop:<id> / cursor:<id>
 ```
 
 | 组合 | 官方路径 | Sessionport 的角色 |
 |---|---|---|
 | Claude Code → ZCode | ZCode 首次引导 / 设置 → 迁移会话（扫描 `~/.claude/projects`） | 确保 Claude transcript 存在、给出步骤、对着 `tasks-index.sqlite` 验证 |
 | WorkBuddy / Codex / Cursor → Qoder / Qoder CN | Qoder / Qoder CN 设置 → 数据导入 → WorkBuddy / Codex / Cursor | 确认源数据、给出步骤、对着 `~/.qoder/projects` 或 `~/.qoder-cn/projects` 验证 |
+| Claude Code / Claude Desktop / Cursor → Codex | Codex 桌面端 设置 → 数据与隐私 → 导入 → 从其他 AI 应用导入 | 确认源数据、打开 Codex 桌面端、对着 `~/.codex/state_5.sqlite` 验证 |
 | Claude Code → Cursor | 无（只有 feature request） | 直接写：`push --to cursor --confirm-real` |
 
 细节与证据：[research/official-import-paths.md](./research/official-import-paths.md)。
@@ -237,7 +239,7 @@ macOS 首次打开需要右键 → 打开，或执行 `xattr -dr com.apple.quara
 界面支持中英双语（zh-CN / en-US）：默认跟随系统语言，设置 → 语言可以固定其中一种；
 选择存在本地、立即生效（损失/提示文案按 code 翻译）。
 
-迁移页还会列出厂商自己的导入流程（ZCode ← Claude Code、Qoder / Qoder CN ← WorkBuddy / Codex / Cursor），
+迁移页还会列出厂商自己的导入流程（ZCode ← Claude Code、Qoder / Qoder CN ← WorkBuddy / Codex / Cursor、Codex ← Claude Code / Claude Desktop / Cursor），
 带「一键打开 app」和「验证导入」按钮（直接读目标 app 自己的存储），并在底部提供常驻的**备份与撤销历史**面板，支持展开查看批量导入记录并对近期写入一键整批回滚。
 
 | 会话浏览（深色） | 会话浏览（浅色） |

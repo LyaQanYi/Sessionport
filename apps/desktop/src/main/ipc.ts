@@ -205,8 +205,8 @@ const channelSchemas = {
   'app:doctor': z.object({ refresh: z.boolean().optional() }).default({}),
   'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'qoderCn', 'workbuddy', 'antigravity', 'stepCode', 'registry']) }),
   'official:list': z.object({}).default({}),
-  'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
-  'official:open': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'cursor', 'antigravity']) }),
+  'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
+  'official:open': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor', 'antigravity']) }),
 } as const;
 
 type Channel = keyof typeof channelSchemas;
@@ -365,11 +365,16 @@ export function registerIpc(): void {
     const input = channelSchemas['official:open'].parse(payload);
     const launch = officialAppLaunchTarget(input.target);
     if (process.platform === 'darwin') {
-      return new Promise<{ opened: boolean }>((resolve) => {
-        const child = spawn('open', ['-a', launch.darwinAppName], { stdio: 'ignore' });
-        child.on('exit', (code) => resolve({ opened: code === 0 }));
-        child.on('error', () => resolve({ opened: false }));
-      });
+      const runOpen = (args: string[]) =>
+        new Promise<boolean>((resolve) => {
+          const child = spawn('open', args, { stdio: 'ignore' });
+          child.on('exit', (code) => resolve(code === 0));
+          child.on('error', () => resolve(false));
+        });
+      if (launch.darwinBundleId !== undefined && (await runOpen(['-b', launch.darwinBundleId]))) {
+        return { opened: true };
+      }
+      return { opened: await runOpen(['-a', launch.darwinAppName]) };
     }
     if (process.platform === 'win32') {
       if (launch.windowsExePath) {

@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
+import { officialAppLaunchTarget } from '@sessionport/core';
+
 import { officialSupport, OFFICIAL_IMPORTS, planOfficialImport, verifyOfficialImport } from '../src/official.ts';
 
 function fakeBundle(agent: string, nativePath: string, cwd: string, title: string): never {
@@ -22,20 +24,24 @@ function fakeBundle(agent: string, nativePath: string, cwd: string, title: strin
   } as never;
 }
 
-test('officialSupport：ZCode/Qoder/Qoder CN 有官方导入，Cursor 没有', () => {
+test('officialSupport：ZCode/Qoder/Qoder CN/Codex 有官方导入，Cursor 没有', () => {
   assert.equal(officialSupport('zcode').supported, true);
   assert.equal(officialSupport('qoder').supported, true);
   assert.equal(officialSupport('qoder-cn').supported, true);
+  assert.equal(officialSupport('codex').supported, true);
   assert.equal(officialSupport('cursor').supported, false);
   assert.deepEqual(officialSupport('zcode').sources, ['claude-code']);
   assert.deepEqual(officialSupport('qoder').sources, ['workbuddy', 'codex', 'cursor']);
   assert.deepEqual(officialSupport('qoder-cn').sources, ['workbuddy', 'codex', 'cursor']);
-  assert.ok(OFFICIAL_IMPORTS.length >= 4);
+  assert.deepEqual(officialSupport('codex').sources, ['claude-code', 'claude-desktop', 'cursor']);
+  assert.equal(officialAppLaunchTarget('codex').darwinBundleId, 'com.openai.codex');
+  assert.ok(OFFICIAL_IMPORTS.length >= 5);
 });
 
 test('planOfficialImport：源/目标不匹配时明确报错', async () => {
   const bundle = fakeBundle('workbuddy', '/tmp/x.jsonl', '/tmp', 't');
   await assert.rejects(() => planOfficialImport({ target: 'zcode', bundle }), /只扫描 Claude Code/);
+  await assert.rejects(() => planOfficialImport({ target: 'codex', bundle }), /Claude Code \/ Claude Desktop \/ Cursor/);
   const claude = fakeBundle('claude-code', '/tmp/y.jsonl', '/tmp', 't');
   await assert.rejects(() => planOfficialImport({ target: 'qoder', bundle: claude }), /WorkBuddy \/ Codex \/ Cursor/);
   await assert.rejects(() => planOfficialImport({ target: 'qoder-cn', bundle: claude }), /WorkBuddy \/ Codex \/ Cursor/);
@@ -140,5 +146,85 @@ test('verifyOfficialImport：Qoder 与 Qoder CN 从各自 projects/*.jsonl 里�
     assert.equal(cn.matches.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('planOfficialImport：Codex 确认 Claude Code / Claude Desktop / Cursor 数据存在并按来源提示', async () => {
+  const claudeDir = mkdtempSync(join(tmpdir(), 'sp-official-codex-cc-'));
+  try {
+    const missingClaude = fakeBundle('claude-code', join(claudeDir, '.claude', 'projects', 'p', 's.jsonl'), '/tmp/proj', 'CC');
+    await assert.rejects(() => planOfficialImport({ target: 'codex', bundle: missingClaude, home: claudeDir }), /没有找到 Claude Code 数据目录/);
+    const projects = join(claudeDir, '.claude', 'projects');
+    mkdirSync(projects, { recursive: true });
+    const ccResult = await planOfficialImport({ target: 'codex', bundle: missingClaude, home: claudeDir });
+    assert.equal(ccResult.prepared, projects);
+    assert.ok(ccResult.steps.some((step) => step.includes('Claude Code')));
+  } finally {
+    rmSync(claudeDir, { recursive: true, force: true });
+  }
+
+  const desktopDir = mkdtempSync(join(tmpdir(), 'sp-official-codex-cd-'));
+  try {
+    const missingDesktop = fakeBundle('claude-desktop', join(desktopDir, 'local-agent-mode-sessions', 's.jsonl'), '/tmp/proj', 'Desktop');
+    await assert.rejects(() => planOfficialImport({ target: 'codex', bundle: missingDesktop, home: desktopDir }), /没有找到 Claude Desktop 数据目录/);
+    const localSessions = join(desktopDir, 'local-agent-mode-sessions');
+    mkdirSync(localSessions, { recursive: true });
+    const cdResult = await planOfficialImport({ target: 'codex', bundle: missingDesktop, home: desktopDir });
+    assert.equal(cdResult.prepared, localSessions);
+    assert.ok(cdResult.steps.some((step) => step.includes('选择 Claude')));
+  } finally {
+    rmSync(desktopDir, { recursive: true, force: true });
+  }
+
+  const cursorDir = mkdtempSync(join(tmpdir(), 'sp-official-codex-cur-'));
+  try {
+    const missingCursor = fakeBundle('cursor', join(cursorDir, 'User', 'globalStorage', 'state.vscdb'), '/tmp/proj', 'Cursor');
+    await assert.rejects(() => planOfficialImport({ target: 'codex', bundle: missingCursor, home: cursorDir }), /没有找到 Cursor 数据文件/);
+    mkdirSync(join(cursorDir, 'User', 'globalStorage'), { recursive: true });
+    const vscdb = join(cursorDir, 'User', 'globalStorage', 'state.vscdb');
+    writeFileSync(vscdb, '');
+    const cursorResult = await planOfficialImport({ target: 'codex', bundle: missingCursor, home: cursorDir });
+    assert.equal(cursorResult.prepared, vscdb);
+    assert.ok(cursorResult.steps.some((step) => step.includes('Cursor')));
+  } finally {
+    rmSync(cursorDir, { recursive: true, force: true });
+  }
+});
+
+test('verifyOfficialImport：Codex 从 state_5.sqlite 的 threads 表匹配 cwd 与标题/name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-official-codex-v1-'));
+  try {
+    mkdirSync(join(dir, '.codex'), { recursive: true });
+    const db = new DatabaseSync(join(dir, '.codex', 'state_5.sqlite'));
+    db.exec('create table threads (id text primary key, name text, title text, cwd text, updated_at_ms integer)');
+    db.prepare('insert into threads values (?, ?, ?, ?, ?)').run('thr_1', '自定义线程名', '首条消息', '/tmp/proj-codex', Date.now());
+    db.close();
+
+    const byCwd = await verifyOfficialImport({ target: 'codex', cwd: '/tmp/proj-codex', home: dir });
+    assert.equal(byCwd.ok, true);
+    assert.equal(byCwd.target, 'codex');
+    assert.equal(byCwd.matches.length, 1);
+    assert.equal(byCwd.matches[0]!.id, 'thr_1');
+    assert.equal(byCwd.matches[0]!.title, '自定义线程名');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const legacyDir = mkdtempSync(join(tmpdir(), 'sp-official-codex-v2-'));
+  try {
+    mkdirSync(join(legacyDir, '.codex'), { recursive: true });
+    const db = new DatabaseSync(join(legacyDir, '.codex', 'state_5.sqlite'));
+    db.exec('create table threads (id text primary key, title text, cwd text, updated_at integer)');
+    db.prepare('insert into threads values (?, ?, ?, ?)').run('thr_2', '旧结构标题', '/tmp/other', Math.floor(Date.now() / 1000));
+    db.close();
+
+    const byTitle = await verifyOfficialImport({ target: 'codex', title: '旧结构标题', home: legacyDir });
+    assert.equal(byTitle.ok, true);
+    assert.equal(byTitle.matches.length, 1);
+    assert.equal(byTitle.matches[0]!.id, 'thr_2');
+    assert.equal(byTitle.matches[0]!.title, '旧结构标题');
+    assert.ok(byTitle.matches[0]!.at !== undefined);
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true });
   }
 });

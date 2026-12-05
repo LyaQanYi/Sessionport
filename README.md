@@ -175,7 +175,7 @@ sessionport undo    [<opId>] [--list] [--dry-run]
 sessionport status  [--state <dir>] [--json]
 sessionport doctor  [--agent <agent>] [--json] [--report]
 sessionport verify  --agent <agent> [options]
-sessionport import  --into <zcode|qoder|qoder-cn> <source> [--open] [--verify]
+sessionport import  --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--verify]
 ```
 
 Sources: `kimi:<dir>`, `claude:<path|id>`, `claude-desktop:<path|id>`, `commandcode:<path|id>`, `dsh:<dir>`, `codex:<path|id>`,
@@ -210,19 +210,21 @@ until they fit the budget).
 
 ### Reuse the target's official importer
 
-ZCode and Qoder ship their own migration flows, which also carry memories/MCP/skills and are
+ZCode, Qoder, and Codex ship their own migration flows, which also carry memories/MCP/skills and are
 maintained by the vendor. Prefer them when available:
 
 ```bash
 sessionport import --into zcode    claude:<id>     [--open] [--verify]
 sessionport import --into qoder    workbuddy:<id>  [--open] [--verify]   # also codex:<id> / cursor:<id>
 sessionport import --into qoder-cn workbuddy:<id>  [--open] [--verify]   # also codex:<id> / cursor:<id>
+sessionport import --into codex    claude:<id>     [--open] [--verify]   # also claude-desktop:<id> / cursor:<id>
 ```
 
 | Pair | Official path | Sessionport role |
 |---|---|---|
 | Claude Code → ZCode | ZCode onboarding / Settings → migrate sessions (scans `~/.claude/projects`) | ensure the Claude transcript exists, guide, verify against `tasks-index.sqlite` |
 | WorkBuddy / Codex / Cursor → Qoder / Qoder CN | Qoder / Qoder CN Settings → Data import → WorkBuddy / Codex / Cursor | confirm the source store, guide, verify against `~/.qoder/projects` or `~/.qoder-cn/projects` |
+| Claude Code / Claude Desktop / Cursor → Codex | Codex Desktop Settings → Data & Privacy → Import → Import from other AI apps | confirm the source store, launch Codex Desktop, verify against `~/.codex/state_5.sqlite` |
 | Claude Code → Cursor | none (only a feature request) | direct write: `push --to cursor --confirm-real` |
 
 Details and evidence: [research/official-import-paths.md](./research/official-import-paths.md).
@@ -257,7 +259,7 @@ Press **⌘K** (Ctrl+K) anywhere for a command palette to search sessions across
 The UI is bilingual (zh-CN / en-US): it follows the system language by default and Settings → Language can
 pin one; the choice is stored locally and applies immediately (loss/notice descriptions are translated by code).
 
-Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder / Qoder CN ← WorkBuddy / Codex / Cursor) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
+Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder / Qoder CN ← WorkBuddy / Codex / Cursor, Codex ← Claude Code / Claude Desktop / Cursor) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
 
 | Session browser (Dark) | Session browser (Light) |
 |---|---|

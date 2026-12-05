@@ -1,7 +1,7 @@
 # 官方会话导入路径调研（2026-10-21）
 
-结论：**ZCode 与 Qoder 各自内置了官方会话导入**，可直接复用；**Cursor 没有**（社区 feature request）。
-三家的官方入口都没有可脚本触发的 CLI / 深链，因此 sessionport 的策略是「准备源 → 引导操作 → 事后验证」。
+结论：**ZCode、Qoder 与 Codex 各自内置了官方会话导入**，可直接复用；**Cursor 没有**（社区 feature request）。
+四者的官方入口目前主要面向 GUI 操作（Codex 桌面端底层走内部 app-server RPC `externalAgentConfig/*`，同样无面向用户的 CLI import 子命令/深链），因此 sessionport 的策略是「准备源 → 引导操作 → 事后验证」。
 
 ## 1. 结论矩阵
 
@@ -9,6 +9,7 @@
 | --- | --- | --- | --- | --- | --- |
 | ZCode 3.15.3 | ✅ | 内置 Claude Code 迁移 | `~/.claude/projects`（及 CLAUDE_CONFIG_DIR / HOME） | `~/.zcode/v2/tasks-index.sqlite` 的 `tasks` 表（含 `migration_source`） | 首次引导「迁移会话数据」/ 设置 → 迁移会话数据（GUI） |
 | Qoder 0.6.2 / Qoder CN | ✅ | 设置 → 数据导入 | `~/.workbuddy`、`~/.codex`（`$CODEX_HOME`）、Cursor `state.vscdb`（以及 Kiro IDE 等来源） | `~/.qoder/projects/<projectKey>/<uuid>.jsonl` 或 `~/.qoder-cn/projects/<projectKey>/<uuid>.jsonl` | 设置 → 数据导入 → 选择来源 → 开始导入（GUI） |
+| Codex Desktop | ✅ | 设置 → 数据与隐私 → 导入 | Claude Code、Claude Desktop / Cowork、Cursor | `~/.codex/state_5.sqlite`（`threads`、`external_agent_config_imports`）+ `~/.codex/sessions/`（与 Codex CLI 共用） | 设置 → 数据与隐私 → 导入 → 从其他 AI 应用导入（GUI） |
 | Cursor 3.25.9 | ❌ | 无 | — | — | 官方论坛只有 feature request；需要直接写 `state.vscdb` |
 
 ## 2. 证据
@@ -43,6 +44,14 @@
 
 - **补充（2026-12-04，基于 `/Applications/Qoder.app` `0.6.2` 实测）**：
   - 解包 `app.asar` 后，`out/main/chunks/DHDYjwhj.js` 与 `out/renderer/assets/D1wVF1_s.js` 证实 Qoder 的「设置 → 数据导入」除了 WorkBuddy（`workbuddy`）外，还原生支持 **Codex**（`product="codex"`，扫描 `CODEX_HOME` / `~/.codex` 下的 `sessions/` 与 `archived_sessions/`）与 **Cursor**（`product="cursor"`，读取 `state.vscdb`），同时也支持 Kiro IDE（`kiroIde`）及 Qoder Quest / QoderWork 等内部来源；不仅迁移会话，还可同步迁移 MCP / 记忆 / 技能。
+
+### Codex [实测]
+
+- 本机实测入口：`/Applications/ChatGPT.app`（macOS bundle ID `com.openai.codex`；Codex Desktop 路由 `/settings/import`，设置 → 数据与隐私 → 导入 → 从其他 AI 应用导入）。
+- 解包 `app.asar` 与 `webview.asar` 后，渲染层与 app-server RPC 定义确认：
+  - 来源支持枚举：`claude-code`（Claude Code）、`claude-cowork`（Claude Cowork / Claude Desktop）、`cursor`（Cursor）。
+  - 协议入口：`externalAgentConfig/detect` 检测可导入项目，`externalAgentConfig/import/*` 执行导入；可导入项类型覆盖 `CONFIG`、`AGENTS_MD`、`SKILLS`、`COMMANDS`、`SUBAGENTS`、`HOOKS`、`PLUGINS`、`MCP_SERVER_CONFIG`、`MEMORY`、`SESSIONS`。
+- Codex Desktop 与 Codex CLI **共用 `~/.codex`（`$CODEX_HOME`）**：会话索引落在 `~/.codex/state_5.sqlite`（含 `threads` 与 `external_agent_config_imports` 表），rollout 文件落在 `~/.codex/sessions/`，CLI 与桌面端可互见，无需像 Claude Code / Claude Desktop 那样拆成两个适配器。
 
 ### Cursor [实测 + 官方文档 + 仓库]
 
@@ -84,17 +93,20 @@ environment history（远端环境历史，不是本地 chat）。结论：**没
 
 新增命令（不重复实现官方逻辑，只做「准备 + 引导 + 验证」）：
 
-    sessionport import --into zcode    claude:<id>                         [--open] [--verify]
-    sessionport import --into qoder    <workbuddy|codex|cursor>:<id|path>  [--open] [--verify]
-    sessionport import --into qoder-cn <workbuddy|codex|cursor>:<id|path>  [--open] [--verify]
-    sessionport import --into cursor   claude:<id>                         # 说明无原生 Claude 导入；Cursor 的 Developer Import Chat 只吃它自己的导出格式
+    sessionport import --into zcode    claude:<id>                                  [--open] [--verify]
+    sessionport import --into qoder    <workbuddy|codex|cursor>:<id|path>           [--open] [--verify]
+    sessionport import --into qoder-cn <workbuddy|codex|cursor>:<id|path>           [--open] [--verify]
+    sessionport import --into codex    <claude|claude-desktop|cursor>:<id|path>     [--open] [--verify]
+    sessionport import --into cursor   claude:<id>                                  # 说明无原生 Claude 导入；Cursor 的 Developer Import Chat 只吃它自己的导出格式
 
 - ZCode：确认 Claude transcript 已在 `~/.claude/projects`（源就是 Claude Code 时无需写任何东西），打印官方迁移步骤；
   `--verify` 读 `tasks-index.sqlite`，按 cwd/标题匹配已导入任务。
 - Qoder / Qoder CN：确认 `~/.workbuddy/projects`、`~/.codex/sessions`（或 `archived_sessions`）或 Cursor `state.vscdb` 存在，打印「设置 → 数据导入 → 选择对应来源 → 开始导入」；
   `--verify` 扫 `~/.qoder/projects`（或 `~/.qoder-cn/projects`），按 cwd/标题匹配新导入的 transcript。
-- 官方导入比我们直接写目标格式更完整（Qoder 还能带 MCP/记忆/技能），所以**优先引导官方路径**；
-  `push --to qoder` / `push --to qoder-cn`（配合 `--register`）仍作为其它源或无 GUI 环境的直接迁移路径。
+- Codex：确认 Claude Code（`~/.claude/projects`）、Claude Desktop / Cowork（`local-agent-mode-sessions` / `claude-code-sessions`）或 Cursor `state.vscdb` 存在，打印「设置 → 数据与隐私 → 导入 → 从其他 AI 应用导入」指引；
+  `--open` 在 macOS 优先通过 bundle ID `com.openai.codex` 拉起桌面端，`--verify` 查询 `~/.codex/state_5.sqlite` 的 `threads` 表按 cwd/标题匹配新导入会话。
+- 官方导入比我们直接写目标格式更完整（Qoder / Codex 还能带 MCP/记忆/技能/规则等），所以**优先引导官方路径**；
+  `push --to qoder` / `push --to qoder-cn` / `push --to codex` 仍作为其它源或无 GUI 环境的直接迁移路径。
 
 ## 4. 后续可做
 

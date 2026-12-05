@@ -22,6 +22,10 @@ export type {
 export function openTargetApp(target: LaunchableAppTarget): boolean {
   const launch = officialAppLaunchTarget(target);
   if (process.platform === 'darwin') {
+    if (launch.darwinBundleId !== undefined) {
+      const byBundle = spawnSync('open', ['-b', launch.darwinBundleId], { stdio: 'ignore' });
+      if (byBundle.status === 0) return true;
+    }
     const result = spawnSync('open', ['-a', launch.darwinAppName], { stdio: 'ignore' });
     return result.status === 0;
   }

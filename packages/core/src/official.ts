@@ -3,6 +3,7 @@
  *
  * - ZCode：内置 Claude Code 迁移（扫描 ~/.claude/projects，写 tasks-index.sqlite）
  * - Qoder / Qoder CN：设置 → 数据导入（原生读取 ~/.workbuddy / ~/.codex / Cursor state.vscdb 等，写 ~/.qoder/projects 或 ~/.qoder-cn/projects）
+ * - Codex：设置 → 数据与隐私 → 导入（原生检测 Claude Code / Claude Desktop / Cursor，写入 ~/.codex/state_5.sqlite + sessions/）
  * - Cursor：官方文档没有会话导入；3.25.9 有 Developer 的 Import Chat 命令但只吃 Cursor 自己的
  *   v1 导出（protobuf conversationState + blobs），不是 Claude Code transcript
  */
@@ -13,7 +14,7 @@ import { join } from 'node:path';
 import type { IrBundle } from './ir.ts';
 import { pathBaseName } from './paths.ts';
 
-export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'cursor';
+export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'codex' | 'cursor';
 
 const CURSOR_DEFAULT_STORE =
   process.platform === 'darwin'
@@ -39,7 +40,7 @@ export interface OfficialSupport {
   appName: string;
   supported: boolean;
   mechanism: 'gui-settings' | 'gui-onboarding' | 'none';
-  sources: Array<'claude-code' | 'codex' | 'cursor' | 'workbuddy' | 'qoder' | 'other'>;
+  sources: Array<'claude-code' | 'claude-desktop' | 'codex' | 'cursor' | 'workbuddy' | 'qoder' | 'other'>;
   store: string;
   steps: string[];
   notes: string[];
@@ -101,6 +102,24 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
     ],
   },
   {
+    target: 'codex',
+    appName: 'Codex',
+    supported: true,
+    mechanism: 'gui-settings',
+    sources: ['claude-code', 'claude-desktop', 'cursor'],
+    store: '~/.codex/state_5.sqlite',
+    steps: [
+      '打开 Codex 桌面端 → 设置 → 数据与隐私 → 导入',
+      '在「从其他 AI 应用导入」中选择对应来源（Claude Code / Claude / Cursor）→ 导入',
+      '勾选要迁移的配置或会话（支持 Config、AGENTS.md、Skills、Commands、Subagents、Hooks、Plugins、MCP、Memory、Sessions）→ 确认导入',
+      '导回 Sessionport 验证：import --into codex --source <来源> --verify',
+    ],
+    notes: [
+      'Codex 桌面端和 Codex CLI 共用 ~/.codex（state_5.sqlite + sessions/），官方导入通过内置 app-server 检测 Claude Code、Claude Desktop / Cowork 与 Cursor',
+      '没有独立的官方 CLI/深链触发入口；仅官方不支持的其它来源才需 sessionport push --to codex',
+    ],
+  },
+  {
     target: 'cursor',
     appName: 'Cursor',
     supported: false,
@@ -118,7 +137,7 @@ export const OFFICIAL_IMPORTS: OfficialSupport[] = [
 
 export function officialSupport(target: OfficialTarget): OfficialSupport {
   const found = OFFICIAL_IMPORTS.find((entry) => entry.target === target);
-  if (!found) throw new Error('未知目标: ' + target + '（可选 zcode / qoder / qoder-cn / cursor）');
+  if (!found) throw new Error('未知目标: ' + target + '（可选 zcode / qoder / qoder-cn / codex / cursor）');
   return found;
 }
 
@@ -159,14 +178,11 @@ export async function planOfficialImport(options: OfficialImportOptions): Promis
   }
 
   if (!support.sources.includes(sourceAgent as never)) {
-    throw new Error(
-      support.appName +
-        ' 官方导入的来源是 WorkBuddy / Codex / Cursor（及其它客户端）；源是 ' +
-        sourceAgent +
-        ' 时请用 push --to ' +
-        options.target +
-        ' 直接写入',
-    );
+    const hint =
+      options.target === 'codex'
+        ? 'Codex 官方导入的来源是 Claude Code / Claude Desktop / Cursor'
+        : support.appName + ' 官方导入的来源是 WorkBuddy / Codex / Cursor（及其它客户端）';
+    throw new Error(hint + '；源是 ' + sourceAgent + ' 时请用 push --to ' + options.target + ' 直接写入');
   }
   let prepared: string;
   let sourceLabel: string;
@@ -190,31 +206,95 @@ export async function planOfficialImport(options: OfficialImportOptions): Promis
     prepared = existing;
     sourceLabel = 'Codex';
   } else if (sourceAgent === 'cursor') {
-    const candidates =
-      home !== undefined
-        ? [
-            ...(home.endsWith('.vscdb') ? [home] : []),
-            join(home, 'User', 'globalStorage', 'state.vscdb'),
-            join(home, 'globalStorage', 'state.vscdb'),
-            join(home, 'state.vscdb'),
-          ]
-        : [
-            ...(session.source.nativePath !== undefined && session.source.nativePath.endsWith('.vscdb')
-              ? [session.source.nativePath]
-              : []),
-            defaultCursorDbPath(),
-          ];
-    const existing = candidates.find((candidate) => existsSync(candidate));
-    if (existing === undefined) {
-      throw new Error('没有找到 Cursor 数据文件：' + (candidates[0] ?? defaultCursorDbPath()));
-    }
-    prepared = existing;
+    prepared = resolveCursorOfficialStore(home, session.source.nativePath);
     sourceLabel = 'Cursor';
+  } else if (sourceAgent === 'claude-code') {
+    prepared = resolveClaudeCodeOfficialStore(home, session.source.nativePath);
+    sourceLabel = 'Claude Code';
+  } else if (sourceAgent === 'claude-desktop') {
+    prepared = resolveClaudeDesktopOfficialStore(home, session.source.nativePath);
+    sourceLabel = 'Claude';
   } else {
     throw new Error(support.appName + ' 官方导入暂不支持自动准备来源：' + sourceAgent);
   }
-  const steps = [support.steps[0]!, '选择 ' + sourceLabel + ' → 重新检测', ...support.steps.slice(2)];
+  const secondStep =
+    options.target === 'codex'
+      ? '在「从其他 AI 应用导入」中选择 ' + sourceLabel + ' → 导入'
+      : '选择 ' + sourceLabel + ' → 重新检测';
+  const steps = [support.steps[0]!, secondStep, ...support.steps.slice(2)];
   return { support, sourceAgent, sourceTitle: session.meta.title, sourceCwd: session.meta.cwd, prepared, steps };
+}
+
+function defaultClaudeDesktopRoots(): string[] {
+  const explicit = process.env['SESSIONPORT_CLAUDE_DESKTOP_HOME'];
+  if (explicit !== undefined && explicit.trim().length > 0) {
+    return [explicit.trim()];
+  }
+  const base =
+    process.platform === 'darwin'
+      ? join(homedir(), 'Library', 'Application Support')
+      : process.platform === 'win32'
+        ? (process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming'))
+        : (process.env['XDG_CONFIG_HOME'] ?? join(homedir(), '.config'));
+  return [join(base, 'Claude'), join(base, 'Claude-3p')];
+}
+
+function resolveCursorOfficialStore(home?: string, nativePath?: string): string {
+  const candidates =
+    home !== undefined
+      ? [
+          ...(home.endsWith('.vscdb') ? [home] : []),
+          join(home, 'User', 'globalStorage', 'state.vscdb'),
+          join(home, 'globalStorage', 'state.vscdb'),
+          join(home, 'state.vscdb'),
+        ]
+      : [
+          ...(nativePath !== undefined && nativePath.endsWith('.vscdb') ? [nativePath] : []),
+          defaultCursorDbPath(),
+        ];
+  const existing = candidates.find((candidate) => existsSync(candidate));
+  if (existing === undefined) {
+    throw new Error('没有找到 Cursor 数据文件：' + (candidates[0] ?? defaultCursorDbPath()));
+  }
+  return existing;
+}
+
+function resolveClaudeCodeOfficialStore(home?: string, nativePath?: string): string {
+  const claudeHome = home !== undefined ? join(home, '.claude') : (process.env['CLAUDE_CONFIG_DIR'] ?? join(homedir(), '.claude'));
+  const candidates = [
+    ...(home === undefined && nativePath !== undefined ? [nativePath] : []),
+    ...(home !== undefined ? [join(home, 'projects')] : []),
+    join(claudeHome, 'projects'),
+  ];
+  const existing = candidates.find((candidate) => existsSync(candidate));
+  if (existing === undefined) {
+    throw new Error('没有找到 Claude Code 数据目录：' + join(claudeHome, 'projects'));
+  }
+  return existing;
+}
+
+function resolveClaudeDesktopOfficialStore(home?: string, nativePath?: string): string {
+  const roots =
+    home !== undefined
+      ? [
+          home,
+          join(home, 'Claude'),
+          join(home, 'Claude-3p'),
+          join(home, 'Library', 'Application Support', 'Claude'),
+          join(home, 'Library', 'Application Support', 'Claude-3p'),
+          join(home, 'AppData', 'Roaming', 'Claude'),
+          join(home, '.config', 'Claude'),
+        ]
+      : defaultClaudeDesktopRoots();
+  const candidates = [
+    ...(home === undefined && nativePath !== undefined ? [nativePath] : []),
+    ...roots.flatMap((root) => [join(root, 'local-agent-mode-sessions'), join(root, 'claude-code-sessions')]),
+  ];
+  const existing = candidates.find((candidate) => existsSync(candidate));
+  if (existing === undefined) {
+    throw new Error('没有找到 Claude Desktop 数据目录：' + (candidates[0] ?? join(roots[0]!, 'local-agent-mode-sessions')));
+  }
+  return existing;
 }
 
 export interface OfficialVerifyResult {
@@ -269,6 +349,66 @@ export async function verifyOfficialImport(options: {
     }
   }
 
+  if (options.target === 'codex') {
+    const codexCandidates =
+      options.home !== undefined
+        ? [join(options.home, '.codex', 'state_5.sqlite'), join(options.home, 'state_5.sqlite')]
+        : [join(process.env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'state_5.sqlite')];
+    const dbPath = codexCandidates.find((candidate) => existsSync(candidate)) ?? codexCandidates[0]!;
+    if (!existsSync(dbPath)) throw new Error('找不到 Codex 索引库：' + dbPath);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const colsRaw = db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>;
+      const cols = new Set(colsRaw.map((row) => String(row.name ?? '')));
+      if (!cols.has('id')) {
+        return { target: 'codex', store: dbPath, ok: false, checked: 0, matches: [], lines: ['store    ' + dbPath, 'threads  缺少 threads.id 列'] };
+      }
+      const wanted = ['id', 'title', 'name', 'cwd', 'updated_at', 'updated_at_ms'].filter((col) => cols.has(col));
+      const orderBy =
+        cols.has('updated_at_ms') && cols.has('updated_at')
+          ? ' order by coalesce(updated_at_ms, updated_at * 1000) desc'
+          : cols.has('updated_at_ms')
+            ? ' order by updated_at_ms desc'
+            : cols.has('updated_at')
+              ? ' order by updated_at desc'
+              : '';
+      const rows = db
+        .prepare('select ' + wanted.join(', ') + ' from threads' + orderBy + ' limit 20')
+        .all() as Array<Record<string, unknown>>;
+      const matches: OfficialVerifyResult['matches'] = [];
+      for (const row of rows) {
+        const id = typeof row.id === 'string' && row.id.length > 0 ? row.id : undefined;
+        if (id === undefined) continue;
+        const name = typeof row.name === 'string' && row.name.length > 0 ? row.name : undefined;
+        const title = typeof row.title === 'string' && row.title.length > 0 ? row.title : undefined;
+        const cwd = typeof row.cwd === 'string' && row.cwd.length > 0 ? row.cwd : undefined;
+        const byCwd = options.cwd !== undefined && cwd === options.cwd;
+        const byTitle = options.title !== undefined && (name === options.title || title === options.title);
+        if (!byCwd && !byTitle) continue;
+        const rawMs =
+          typeof row.updated_at_ms === 'number' && Number.isFinite(row.updated_at_ms)
+            ? row.updated_at_ms
+            : typeof row.updated_at === 'number' && Number.isFinite(row.updated_at)
+              ? row.updated_at < 1e11
+                ? row.updated_at * 1000
+                : row.updated_at
+              : undefined;
+        matches.push({
+          id,
+          title: name ?? title,
+          workspace: cwd,
+          at: rawMs !== undefined ? new Date(rawMs).toISOString() : undefined,
+        });
+      }
+      const lines = ['store    ' + dbPath, 'threads  ' + rows.length + ' 条（最近 20）', 'matches  ' + matches.length + ' 条与来源 cwd/标题一致'];
+      for (const match of matches.slice(0, 5)) lines.push('  · ' + match.id + '  ' + (match.title ?? ''));
+      return { target: 'codex', store: dbPath, ok: matches.length > 0, checked: rows.length, matches, lines };
+    } finally {
+      db.close();
+    }
+  }
+
   const configDir = options.target === 'qoder-cn' ? '.qoder-cn' : '.qoder';
   const projects = join(home, configDir, 'projects');
   if (!existsSync(projects)) throw new Error('找不到 ' + support.appName + ' 数据目录：' + projects);
@@ -311,6 +451,7 @@ export type LaunchableAppTarget = OfficialTarget | 'antigravity';
 
 export interface OfficialAppLaunchTarget {
   darwinAppName: string;
+  darwinBundleId?: string;
   windowsExePath?: string;
   windowsCommand: string;
   linuxCommand: string;
@@ -322,7 +463,7 @@ export function officialAppLaunchTarget(target: LaunchableAppTarget): OfficialAp
   const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
   const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
 
-  const specs: Record<LaunchableAppTarget, { darwin: string; command: string; winCandidates: string[] }> = {
+  const specs: Record<LaunchableAppTarget, { darwin: string; darwinBundleId?: string; command: string; winCandidates: string[] }> = {
     zcode: {
       darwin: 'ZCode',
       command: 'zcode',
@@ -348,6 +489,17 @@ export function officialAppLaunchTarget(target: LaunchableAppTarget): OfficialAp
         join(programFiles, 'Qoder CN', 'Qoder CN.exe'),
       ],
     },
+    codex: {
+      darwin: 'Codex',
+      darwinBundleId: 'com.openai.codex',
+      command: 'codex',
+      winCandidates: [
+        join(localAppData, 'Programs', 'Codex', 'Codex.exe'),
+        join(programFiles, 'Codex', 'Codex.exe'),
+        join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
+        join(programFiles, 'ChatGPT', 'ChatGPT.exe'),
+      ],
+    },
     antigravity: {
       darwin: 'Antigravity',
       command: 'antigravity',
@@ -370,6 +522,7 @@ export function officialAppLaunchTarget(target: LaunchableAppTarget): OfficialAp
   const spec = specs[target];
   return {
     darwinAppName: spec.darwin,
+    darwinBundleId: spec.darwinBundleId,
     windowsExePath: process.platform === 'win32' ? spec.winCandidates.find((p) => existsSync(p)) : undefined,
     windowsCommand: spec.command,
     linuxCommand: spec.command,
