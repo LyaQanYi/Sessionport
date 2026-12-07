@@ -5,6 +5,41 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.22] — 2026-12-07
+
+npm：`sesport@0.1.22`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.22`。
+
+### 修复
+
+- **修复 Codex `0.174.0` 跨源导入（含 Devin → Codex）在列表不可见与轮次缺失的问题。**
+  - 在 `packages/adapters/codex/src/write.ts` 中将 UI 层 `event_msg` 镜像（`task_started`、
+    `user_message`、`agent_reasoning`、`agent_message`、`task_complete`）改为默认开启
+    （`emitUiEvents: true`），确保 Codex `app-server` 与桌面端在 `thread/list`、`thread/read`
+    与 `thread/resume` 时能够正常显示预览和完整对话轮次（`readCodexSession` 仍跳过 `event_msg`
+    不会重复）。
+  - 新增 `detectCodexModelProvider(home)`，优先解析 `$CODEX_HOME/config.toml` 顶层的
+    `model_provider`（依次回退至 `state_5.sqlite` `threads` 与 `'openai'`），不再写死 `'custom'`。
+  - 通过 `PRAGMA table_info(threads)` 动态适配 `state_5.sqlite` `threads` 表结构：写入
+    JSON `sandbox_policy`（`'{"type":"disabled"}'`）、`cliVersion` `'0.174.0'` 以及
+    `thread_source`、`preview`、`name`、`originator`、`created_at_ms`、`updated_at_ms`、
+    `recency_at`、`recency_at_ms` 等列，并将路径拼接统一改用 `dirname` / `join`。
+  - 同步将 `HARNESS_BASELINES.codex`（`packages/core/src/doctor.ts`）与 README 基线升级至
+    `0.174.0`，在 `research/codex-format.md` 新增第 5 节实测记录，并补充单测及隔离
+    `codex app-server` 的 `thread/list` / `thread/read` / `thread/resume` 冒烟测试。
+- **修复 Windows 下 `packages/adapters/devin/test/devin.test.ts` 的路径分隔符断言**（commit `1708337`）。
+
+### 变更
+
+- **新增 macOS 打包后深度 ad-hoc 签名（`afterPack`）与桌面端首次打开说明自动生成。**
+  - 新增 `apps/desktop/scripts/after-pack.cjs`（接入 `apps/desktop/electron-builder.yml` 与
+    `.github/workflows/ci.yml`），在未设置 `CSC_LINK` 时自动执行 `codesign --force --deep --sign -`
+    与 `codesign --verify --deep --strict` 严格校验，避免 Apple Silicon 因包内签名残缺误报“已损坏”。
+  - 更新 `scripts/extract-changelog.mjs` 与双语 README（`README.md`、`README.zh-CN.md`），
+    在每次 GitHub Release 说明中自动附带 macOS Sequoia（15+）`xattr -cr` / 系统设置放行步骤与
+    Windows SmartScreen 提示。
+  - 刷新 `v0.1.22` 桌面端截图。
+
 ## [0.1.21] — 2026-12-07
 
 npm：`sesport@0.1.21`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

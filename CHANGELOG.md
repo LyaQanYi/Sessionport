@@ -5,6 +5,44 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.22] — 2026-12-07
+
+npm: `sesport@0.1.22` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.22` GitHub release.
+
+### Fixed
+
+- **Fix Codex `0.174.0` cross-agent import visibility and turns rendering (including Devin → Codex).**
+  - Enabled `event_msg` UI mirror emission by default (`emitUiEvents: true` in
+    `packages/adapters/codex/src/write.ts`, emitting `task_started`, `user_message`,
+    `agent_reasoning`, `agent_message`, and `task_complete`) so imported sessions appear in
+    Codex `app-server` / Desktop `thread/list` and populate turns on `thread/read` and
+    `thread/resume` without duplicating events on `readCodexSession`.
+  - Added `detectCodexModelProvider(home)` reading top-level `model_provider` from
+    `$CODEX_HOME/config.toml` (falling back to `state_5.sqlite` `threads`, then `'openai'`)
+    instead of hardcoding `'custom'`.
+  - Updated `state_5.sqlite` `threads` registration via `PRAGMA table_info(threads)` dynamic
+    column matching to write JSON `sandbox_policy` (`'{"type":"disabled"}'`), `cliVersion`
+    `'0.174.0'`, and Codex `0.174.0` optional columns (`thread_source`, `preview`, `name`,
+    `originator`, `created_at_ms`, `updated_at_ms`, `recency_at`, `recency_at_ms`), and replaced
+    POSIX string slicing with `dirname` / `join`.
+  - Updated `HARNESS_BASELINES.codex` (`packages/core/src/doctor.ts`) and README baseline to
+    `0.174.0`, added §5 in `research/codex-format.md`, and added unit tests plus an isolated live
+    `codex app-server` `thread/list` / `thread/read` / `thread/resume` smoke test.
+- **Fixed Windows path assertions in `packages/adapters/devin/test/devin.test.ts`** (commit `1708337`).
+
+### Changed
+
+- **Add macOS deep ad-hoc signing (`afterPack`) and automatic Desktop first-launch guidance.**
+  - Added `apps/desktop/scripts/after-pack.cjs` (wired in `apps/desktop/electron-builder.yml`
+    and `.github/workflows/ci.yml`) running `codesign --force --deep --sign -` plus
+    `codesign --verify --deep --strict` when `CSC_LINK` is unset so Apple Silicon builds no longer
+    report broken-signature "damaged app" errors after clearing quarantine.
+  - Updated `scripts/extract-changelog.mjs` and bilingual READMEs (`README.md`, `README.zh-CN.md`)
+    to include macOS Sequoia (15+) `xattr -cr` / System Settings and Windows SmartScreen
+    first-launch instructions in every GitHub Release.
+  - Refreshed `v0.1.22` Desktop screenshots.
+
 ## [0.1.21] — 2026-12-07
 
 npm: `sesport@0.1.21` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
