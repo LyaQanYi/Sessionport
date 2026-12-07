@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
@@ -387,16 +387,16 @@ test('Devin: read 跳过 system/cache_keepalive、映射 compact 摘要，并支
 });
 
 test('Devin: 路径与输入解析 & adapter 接口契约', () => {
-  assert.equal(devinDataDir(undefined, { CHISEL_SESSION_DB: '/tmp/custom/sessions.db' }), '/tmp/custom');
-  assert.equal(devinDataDir(undefined, { DEVIN_SESSIONS_DIR: '/tmp/sessions-dir' }), '/tmp/sessions-dir');
-  assert.equal(devinDbPath(undefined, { CHISEL_SESSION_DB: '/tmp/a/custom.db' }), '/tmp/a/custom.db');
+  assert.equal(devinDataDir(undefined, { CHISEL_SESSION_DB: '/tmp/custom/sessions.db' }), resolve('/tmp/custom'));
+  assert.equal(devinDataDir(undefined, { DEVIN_SESSIONS_DIR: '/tmp/sessions-dir' }), resolve('/tmp/sessions-dir'));
+  assert.equal(devinDbPath(undefined, { CHISEL_SESSION_DB: '/tmp/a/custom.db' }), resolve('/tmp/a/custom.db'));
 
   const p1 = parseDevinInput('devin-desktop:/tmp/a/sessions.db#s1');
-  assert.equal(p1.dbPath, '/tmp/a/sessions.db');
+  assert.equal(p1.dbPath, resolve('/tmp/a/sessions.db'));
   assert.equal(p1.sessionId, 's1');
 
   const p2 = parseDevinInput('devin:abc#sub:sidekick', '/tmp/devin-home');
-  assert.equal(p2.dbPath, '/tmp/devin-home/sessions.db');
+  assert.equal(p2.dbPath, resolve('/tmp/devin-home', 'sessions.db'));
   assert.equal(p2.sessionId, 'abc');
   assert.equal(p2.subagentId, 'sidekick');
 
