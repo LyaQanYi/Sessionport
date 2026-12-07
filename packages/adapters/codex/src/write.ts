@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { LossCollector, normalizeToolCall } from '@sessionport/core';
@@ -30,7 +30,7 @@ export interface WriteCodexOptions {
   model?: string;
   provider?: string;
   cliVersion?: string;
-  /** 同时写 UI 层 event_msg 镜像（默认 false，仅 response_item） */
+  /** 同时写 UI 层 event_msg 镜像（默认 true；Codex 0.174+ Desktop/app-server 列表与 turns 读取依赖 event_msg） */
   emitUiEvents?: boolean;
   /** 顺带注册 session_index.jsonl 与 state_5.sqlite threads（默认 false） */
   register?: boolean;
@@ -85,6 +85,122 @@ function isoOf(at: string): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date().toISOString();
 }
 
+/** 从 $CODEX_HOME/config.toml 或 state_5.sqlite 解析当前激活的 model_provider，缺省回退 'openai' */
+export function detectCodexModelProvider(home: string): string {
+  const configPath = join(home, 'config.toml');
+  if (existsSync(configPath)) {
+    try {
+      const lines = readFileSync(configPath, 'utf8').split(/\r?\n/u);
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+        if (trimmed.startsWith('[')) break;
+        const match = /^model_provider\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s*(?:#.*)?)?$/u.exec(trimmed);
+        if (match !== null) {
+          const val = (match[1] ?? match[2] ?? '').trim();
+          if (val.length > 0) return val;
+        }
+      }
+    } catch {
+      // 忽略无法读取的配置，继续回退探测
+    }
+  }
+
+  const dbPath = join(home, 'state_5.sqlite');
+  if (existsSync(dbPath)) {
+    try {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const row = db
+          .prepare(
+            "SELECT model_provider FROM threads WHERE model_provider IS NOT NULL AND trim(model_provider) != '' ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get() as { model_provider?: unknown } | undefined;
+        if (typeof row?.model_provider === 'string' && row.model_provider.trim().length > 0) {
+          return row.model_provider.trim();
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      // 忽略库表缺失或锁定，回退默认值
+    }
+  }
+
+  return 'openai';
+}
+
+function upsertCodexThreadRow(
+  db: DatabaseSync,
+  fields: {
+    id: string;
+    rolloutPath: string;
+    createdAtMs: number;
+    updatedAtMs: number;
+    provider: string;
+    cwd: string;
+    title: string;
+    cliVersion: string;
+    firstUser: string;
+    historyMode: string;
+  },
+): boolean {
+  const existingCols = new Set(
+    (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: string }>).map((row) =>
+      String(row.name ?? ''),
+    ),
+  );
+  if (existingCols.size === 0) return false;
+
+  const createdAtSec = Math.floor(fields.createdAtMs / 1000);
+  const updatedAtSec = Math.floor(fields.updatedAtMs / 1000);
+  const preview = fields.firstUser.length > 0 ? fields.firstUser : fields.title;
+
+  const columnValues: Array<[string, string | number]> = [
+    ['id', fields.id],
+    ['rollout_path', fields.rolloutPath],
+    ['created_at', createdAtSec],
+    ['updated_at', updatedAtSec],
+    ['source', 'cli'],
+    ['model_provider', fields.provider],
+    ['cwd', fields.cwd],
+    ['title', fields.title],
+    ['sandbox_policy', '{"type":"disabled"}'],
+    ['approval_mode', 'never'],
+    ['cli_version', fields.cliVersion],
+    ['first_user_message', fields.firstUser],
+    ['has_user_event', 1],
+    ['history_mode', fields.historyMode],
+    ['thread_source', 'user'],
+    ['preview', preview],
+    ['name', fields.title],
+    ['originator', 'sessionport'],
+    ['created_at_ms', fields.createdAtMs],
+    ['updated_at_ms', fields.updatedAtMs],
+    ['recency_at', updatedAtSec],
+    ['recency_at_ms', fields.updatedAtMs],
+  ];
+
+  const selected = columnValues.filter(([col]) => existingCols.has(col));
+  if (selected.length === 0) return false;
+
+  const immutableOnConflict = new Set(['id', 'created_at', 'created_at_ms']);
+  const updateAssignments = selected
+    .filter(([col]) => !immutableOnConflict.has(col))
+    .map(([col]) => `${col}=excluded.${col}`)
+    .join(', ');
+
+  const colsSql = selected.map(([col]) => col).join(', ');
+  const placeholders = selected.map(() => '?').join(', ');
+  const sql =
+    updateAssignments.length > 0
+      ? `INSERT INTO threads (${colsSql}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updateAssignments}`
+      : `INSERT OR IGNORE INTO threads (${colsSql}) VALUES (${placeholders})`;
+
+  db.prepare(sql).run(...selected.map(([, val]) => val));
+  return true;
+}
+
 export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOptions = {}): Promise<WriteCodexResult> {
   const session = bundle.root;
   const home = codexHome(options.home);
@@ -97,8 +213,9 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
   }
   const title = options.title ?? session.meta.title ?? 'Sessionport import';
   const model = options.model ?? session.meta.model;
-  const provider = options.provider ?? 'custom';
-  const cliVersion = options.cliVersion ?? '0.163.0';
+  const provider = options.provider ?? detectCodexModelProvider(home);
+  const cliVersion = options.cliVersion ?? '0.174.0';
+  const emitUiEvents = options.emitUiEvents ?? true;
   const createdAt = session.meta.createdAt && Number.isFinite(Date.parse(session.meta.createdAt)) ? isoOf(session.meta.createdAt) : new Date().toISOString();
   const losses = new LossCollector();
   const counts = { messages: 0, toolCalls: 0, toolResults: 0, reasoning: 0 };
@@ -131,8 +248,34 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       ? { type: 'custom_tool_call_output', id: 'ctco_' + randomUUID(), call_id: callId, output }
       : { type: 'function_call_output', id: 'fco_' + randomUUID(), call_id: callId, output };
 
+  let currentTurnId: string | null = null;
+  let lastAgentText: string | undefined;
+  let lastEventAt = createdAt;
+  const openTurn = (at: string): void => {
+    currentTurnId = randomUUID();
+    lastAgentText = undefined;
+    push({ type: 'event_msg', payload: { type: 'task_started', turn_id: currentTurnId } }, at);
+  };
+  const closeTurn = (at: string): void => {
+    if (currentTurnId === null) return;
+    push(
+      {
+        type: 'event_msg',
+        payload: {
+          type: 'task_complete',
+          turn_id: currentTurnId,
+          ...(lastAgentText !== undefined ? { last_agent_message: lastAgentText } : {}),
+        },
+      },
+      at,
+    );
+    currentTurnId = null;
+    lastAgentText = undefined;
+  };
+
   for (const event of session.events) {
     const at = event.at;
+    lastEventAt = at;
     if (event.kind === 'message') {
       if (event.role === 'user' && event.synthetic && !options.keepInjected) {
         losses.add('codex.injected-message-dropped', '目标端注入的消息（运行时上下文、技能目录等）已丢弃；Codex 会注入自己的', { severity: 'info' });
@@ -140,6 +283,29 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       }
       const text = event.parts.filter((part) => part.type === 'text').map((part) => (part as { text: string }).text).join('\n');
       if (text.length === 0) continue;
+      if (emitUiEvents) {
+        if (event.role === 'user' && !event.synthetic) {
+          closeTurn(at);
+          openTurn(at);
+          push(
+            {
+              type: 'event_msg',
+              payload: {
+                type: 'user_message',
+                message: text,
+                images: [],
+                local_images: [],
+                text_elements: [],
+              },
+            },
+            at,
+          );
+        } else if (event.role === 'assistant') {
+          if (currentTurnId === null) openTurn(at);
+          lastAgentText = text;
+          push({ type: 'event_msg', payload: { type: 'agent_message', message: text } }, at);
+        }
+      }
       push(
         {
           type: 'response_item',
@@ -162,6 +328,16 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
         continue;
       }
       if (event.reasoning.text.length === 0) continue;
+      if (emitUiEvents) {
+        if (currentTurnId === null) openTurn(at);
+        push(
+          {
+            type: 'event_msg',
+            payload: { type: 'agent_reasoning', text: event.reasoning.text },
+          },
+          at,
+        );
+      }
       push(
         {
           type: 'response_item',
@@ -246,6 +422,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
   // 有调用无结果：补一条占位输出，保证 rollout 自洽
   for (const callId of pendingCallIds) {
     const lastAt = session.events.length > 0 ? session.events[session.events.length - 1]!.at : createdAt;
+    lastEventAt = lastAt;
     push(
       {
         type: 'response_item',
@@ -254,6 +431,9 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       lastAt,
     );
     losses.add('codex.tool-result-synthesized', '源会话里工具调用没有对应结果，已合成占位输出', { count: 1, severity: 'warning' });
+  }
+  if (emitUiEvents) {
+    closeTurn(lastEventAt);
   }
 
   if (session.source.agent !== 'codex') {
@@ -282,7 +462,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
   let threadsRowWritten = false;
 
   if (!options.dryRun) {
-    await mkdir(filePath.slice(0, filePath.lastIndexOf('/')), { recursive: true });
+    await mkdir(dirname(filePath), { recursive: true });
     await writeFile(filePath, body, 'utf8');
     if (options.register === true) {
       try {
@@ -292,31 +472,22 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
         losses.add('codex.session-index-failed', 'session_index.jsonl 写入失败: ' + String(error), { severity: 'warning' });
       }
       try {
-        const dbPath = home + '/state_5.sqlite';
+        const dbPath = join(home, 'state_5.sqlite');
         if (existsSync(dbPath)) {
           const db = new DatabaseSync(dbPath);
           try {
-            db.prepare(
-              'INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, cli_version, first_user_message, has_user_event, history_mode) ' +
-                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ' +
-                'rollout_path=excluded.rollout_path, updated_at=excluded.updated_at, title=excluded.title, cwd=excluded.cwd, first_user_message=excluded.first_user_message',
-            ).run(
-              sessionId,
-              filePath,
-              Math.floor(at.getTime() / 1000),
-              Math.floor(Date.now() / 1000),
-              'cli',
+            threadsRowWritten = upsertCodexThreadRow(db, {
+              id: sessionId,
+              rolloutPath: filePath,
+              createdAtMs: at.getTime(),
+              updatedAtMs: Date.now(),
               provider,
               cwd,
               title,
-              'danger-full-access',
-              'never',
               cliVersion,
-              firstUserMessage(session) ?? '',
-              1,
-              'legacy',
-            );
-            threadsRowWritten = true;
+              firstUser: firstUserMessage(session) ?? '',
+              historyMode: header.history_mode ?? 'legacy',
+            });
           } finally {
             db.close();
           }

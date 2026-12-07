@@ -71,3 +71,11 @@ CODEX_HOME=<iso> codex exec resume <id> --skip-git-repo-check --json "Reply with
 - 0.163 已忽略 `disable_response_storage`，`--json` 会多出非致命 error item，解析要容忍
 
 > 逐字段探针记录见 `.spikes/codex-resume/evidence/variants*.json`（本地，gitignored）。
+
+## 5. Codex 0.174 Desktop / `app-server` 兼容补充（2026-12-07 实测）
+
+针对本机 `codex-cli 0.174.0` 运行 `codex app-server`（JSON-RPC `initialize` / `thread/list` / `thread/read` / `thread/resume`）验证确认：
+
+1. **必须写 `event_msg` UI 镜像**：`app-server` 的 `thread/list`、`thread/read(includeTurns: true)` 与 `thread/resume` 依赖 `event_msg`（`task_started`、`user_message`、`agent_reasoning`、`agent_message`、`task_complete`）重建会话预览与轮次列表；仅写 `response_item` 时，`thread/list` 返回空、`thread/read` 的 `turns` 为空数组 `[]`。
+2. **`model_provider` 必须匹配 `$CODEX_HOME/config.toml`**：`thread/list` 会按当前生效的 `model_provider` 过滤线程；写死 `'custom'` 会在默认 `'openai'` 或其他 provider 配置下隐藏会话，需从 `config.toml` 顶层或已有 `state_5.sqlite` `threads` 读取并默认回退 `'openai'`。
+3. **`state_5.sqlite` `threads` 列演进**：`0.174.0` 新增 `thread_source`、`preview`、`name`、`originator`、`created_at_ms`、`updated_at_ms`、`recency_at`、`recency_at_ms`，且 `sandbox_policy` 为 JSON（如 `'{"type":"disabled"}'`）；写入器需通过 `PRAGMA table_info(threads)` 动态适配新旧表结构。

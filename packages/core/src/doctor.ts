@@ -89,9 +89,9 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   codex: {
     agent: 'codex',
     displayName: 'Codex',
-    verifiedVersion: '0.167.0',
-    verifiedLabel: '0.167.0',
-    verifiedAt: '2026-11-09',
+    verifiedVersion: '0.174.0',
+    verifiedLabel: '0.174.0',
+    verifiedAt: '2026-12-07',
     verificationScope: 'resume',
   },
   opencode: {

@@ -58,14 +58,14 @@ test('probeHarnessVersion：覆盖 macOS Info.plist、CLI 输出、Windows app p
       exists: (p) => p === '/Users/alice/.codex' || p === '/Users/alice/.npm-global/bin/codex',
       exec: (cmd) =>
         cmd.endsWith('/codex')
-          ? { code: 0, stdout: 'codex-cli 0.172.0\n', stderr: '' }
+          ? { code: 0, stdout: 'codex-cli 0.176.0\n', stderr: '' }
           : { code: 1, stdout: '', stderr: '' },
     }),
   );
   assert.equal(codex.dataDirExists, true);
-  assert.equal(codex.installedVersion, '0.172.0');
+  assert.equal(codex.installedVersion, '0.176.0');
   assert.equal(codex.status, 'newer');
-  assert.match(codex.warning ?? '', /0\.167\.0.*0\.172\.0/);
+  assert.match(codex.warning ?? '', /0\.174\.0.*0\.176\.0/);
 
   const cursorPlist = '/Applications/Cursor.app/Contents/Info.plist';
   const cursor = probeHarnessVersion(
@@ -189,7 +189,7 @@ test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness �
       exists: (p) => p === '/Users/alice/.codex' || p === '/Users/alice/.npm-global/bin/codex',
       exec: (cmd) =>
         cmd.endsWith('/codex')
-          ? { code: 0, stdout: 'codex-cli 0.172.0', stderr: '' }
+          ? { code: 0, stdout: 'codex-cli 0.176.0', stderr: '' }
           : { code: 1, stdout: '', stderr: '' },
     }),
   });
@@ -203,7 +203,7 @@ test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness �
 
   const md = formatDoctorMarkdownReport(report);
   assert.match(md, /Sessionport: 0\.1\.15/);
-  assert.match(md, /\| codex \| present \| 0\.172\.0 \| 0\.167\.0 \(2026-11-09\) \| newer \(unverified\) \|/);
+  assert.match(md, /\| codex \| present \| 0\.176\.0 \| 0\.174\.0 \(2026-12-07\) \| newer \(unverified\) \|/);
   assert.ok(!md.includes('/Users/alice'), '诊断报告不得包含用户家目录路径');
   assert.ok(formatDriftWarning(report.entries.find((e) => e.agent === 'codex')!) !== undefined);
 });
