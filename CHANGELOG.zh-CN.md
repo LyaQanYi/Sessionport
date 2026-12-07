@@ -5,6 +5,33 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.21] — 2026-12-07
+
+npm：`sesport@0.1.21`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.21`。
+
+### 新增
+
+- **新增 Devin（`devin`）CLI 与 Desktop 合一适配器（共 14 个 harness，全部支持读写）。**
+  - 新增 `@sessionport/adapter-devin`（`packages/adapters/devin`），统一读写 Devin CLI
+    （`3000.15.14`）与 Devin Desktop（`3.15.14`）共用的本地 SQLite 数据库
+    `~/.local/share/devin/cli/sessions.db`（支持 `$XDG_DATA_HOME/devin/cli/sessions.db`、
+    Windows `%APPDATA%\devin\cli\sessions.db` / `%LOCALAPPDATA%\devin\cli\sessions.db` 与
+    `CHISEL_SESSION_DB` / `DEVIN_SESSIONS_DIR` / `SESSIONPORT_DEVIN_HOME` 覆盖）。
+  - 实现完整的 `sessions`、`message_nodes` 树形消息链与 `subagent_heads` 双向读写
+    （新建库自动初始化完整 21 步 `refinery_schema_history`、`app_state` 与 `message_search`
+    FTS5 触发器）、`appendDevinDelta` 原生尾部追加以支持 `merge-back`、`--keep-thinking`
+    对 `devin acp --process-model in-process` 的字段兼容（`thinking.signature: ""`、
+    `signature_type: "anthropic"`、`is_stale: true`）、结构化自检以及 `verify --agent devin --resume`
+    （`devin acp session/load`）实机冒烟校验。
+  - 在 `@sessionport/core`（`ir.ts`、`sessions.ts`、`merge.ts`、`tools.ts` 双向工具归一
+    `exec`/`read`/`write`/`edit`/`grep`/`find_file_by_name`/`todo_write` 以及 `doctor.ts`
+    `HARNESS_BASELINES`）、CLI 与桌面端（`DevinIcon`、双语文案及 14 端界面）接入 `devin`
+    （兼容 `devin-cli` / `devin-desktop` 来源前缀与别名），并为共享 `sessions.db` 加入非破坏性备份与
+    `undo` 保护（回滚不复制、不删除共享数据库）。
+  - 新增 `research/devin-format.md` 与 `docs/decisions/2026-12-07-devin-cli-desktop-shared-adapter.md`，
+    更新双语 README，刷新 `v0.1.21` 桌面端截图，并补充单元测试、集成测试与桌面端端到端测试。
+
 ## [0.1.20] — 2026-12-05
 
 npm：`sesport@0.1.20`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

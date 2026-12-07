@@ -5,6 +5,34 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.21] — 2026-12-07
+
+npm: `sesport@0.1.21` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.21` GitHub release.
+
+### Added
+
+- **Add unified Devin (`devin`) adapter for Devin CLI and Devin Desktop (14 harnesses total, all readable and writable).**
+  - Added `@sessionport/adapter-devin` (`packages/adapters/devin`) targeting the shared SQLite
+    store at `~/.local/share/devin/cli/sessions.db` (`$XDG_DATA_HOME/devin/cli/sessions.db`,
+    Windows `%APPDATA%\devin\cli\sessions.db` / `%LOCALAPPDATA%\devin\cli\sessions.db`, env
+    overrides `CHISEL_SESSION_DB`, `DEVIN_SESSIONS_DIR`, `SESSIONPORT_DEVIN_HOME`) used by both
+    Devin CLI (`3000.15.14`) and Devin Desktop (`3.15.14`).
+  - Implemented full SQLite `sessions` + `message_nodes` forest + `subagent_heads` reader/writer
+    (including 21-step `refinery_schema_history`, `app_state`, and `message_search` FTS5 triggers),
+    lossless `appendDevinDelta` tail-append for `merge-back`, `--keep-thinking` compatibility
+    with `devin acp --process-model in-process` (`thinking.signature: ""`,
+    `signature_type: "anthropic"`, `is_stale: true`), structural checks, and live
+    `verify --agent devin --resume` (`devin acp session/load`) smoke verification.
+  - Wired `devin` (plus `devin-cli` / `devin-desktop` source prefixes and aliases) into
+    `@sessionport/core` (`ir.ts`, `sessions.ts`, `merge.ts`, bidirectional `tools.ts` normalization
+    for `exec`/`read`/`write`/`edit`/`grep`/`find_file_by_name`/`todo_write`, and `doctor.ts`
+    `HARNESS_BASELINES`), CLI, and Desktop (`DevinIcon`, i18n, and 14-harness UI), along with
+    non-destructive backup/undo guards so `undo` never copies or deletes the shared `sessions.db`.
+  - Added `research/devin-format.md`, `docs/decisions/2026-12-07-devin-cli-desktop-shared-adapter.md`,
+    updated bilingual READMEs, refreshed `v0.1.21` Desktop screenshots, and added unit, integration,
+    and Desktop tests.
+
 ## [0.1.20] — 2026-12-05
 
 npm: `sesport@0.1.20` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
