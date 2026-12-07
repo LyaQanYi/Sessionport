@@ -246,6 +246,8 @@ macOS Sequoia（15+）已不再支持“右键 → 打开”直接绕过 Gatekee
 迁移页还会列出厂商自己的导入流程（ZCode ← Claude Code、Qoder / Qoder CN ← WorkBuddy / Codex / Cursor、Codex ← Claude Code / Claude Desktop / Cursor），
 带「一键打开 app」和「验证导入」按钮（直接读目标 app 自己的存储），并在底部提供常驻的**备份与撤销历史**面板，支持展开查看批量导入记录并对近期写入一键整批回滚。
 
+**设置 → 关于** 内置了基于 GitHub Releases 的应用内更新器（支持 **稳定版 / Beta** 渠道切换且切回稳定版绝不强制降级；每 12 小时自动检查默认关闭，严格 opt-in）。已安装且目录可写的 macOS 正式包会在严格校验 `SHA256SUMS.txt` 与 `codesign` 完整性后原地替换 `.app` 并重启；在开发态、`/Volumes/` 只读映像、App Translocation 或缺少校验清单时安全降级为打开 `.dmg` 安装包（Windows 端校验可选 `SHA256SUMS.txt` 后拉起 NSIS `.exe` 安装器）。
+
 | 会话浏览（深色） | 会话浏览（浅色） |
 |---|---|
 | ![会话浏览（深色）](docs/desktop-sessions.png) | ![会话浏览（浅色）](docs/desktop-sessions-light.png) |

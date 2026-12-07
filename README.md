@@ -266,6 +266,8 @@ pin one; the choice is stored locally and applies immediately (loss/notice descr
 
 Migrate also lists vendor-native import flows (ZCode ← Claude Code, Qoder / Qoder CN ← WorkBuddy / Codex / Cursor, Codex ← Claude Code / Claude Desktop / Cursor) with one-click "open app" and "verify import" actions that read the target app's own store, alongside a persistent **Backup & Undo History** panel at the bottom with expandable batch records and one-click atomic batch undo.
 
+**Settings → About** includes a local-first GitHub Releases updater (opt-in auto-check every 12 hours is **off by default**, with **Stable** / **Beta** channel switching that never forces a downgrade). On packaged macOS installs with a verified `SHA256SUMS.txt` and `codesign` seal, updates swap `.app` in place and relaunch; otherwise (dev mode, `/Volumes/`, App Translocation, or missing checksums), it downloads and opens the `.dmg` installer (and on Windows, verifies SHA-256 when available and launches the NSIS `.exe` installer).
+
 | Session browser (Dark) | Session browser (Light) |
 |---|---|
 | ![session browser (dark)](docs/desktop-sessions.png) | ![session browser (light)](docs/desktop-sessions-light.png) |

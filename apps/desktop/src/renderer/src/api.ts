@@ -319,9 +319,77 @@ export class IpcError extends Error {
 
 interface SessionportBridge {
   invoke: (channel: string, payload?: unknown) => Promise<unknown>;
+  onUpdateProgress?: (listener: (progress: UpdateProgressEvent) => void) => () => void;
   platform: string;
+  isSmoke?: boolean;
   initialTheme?: string | null;
   initialTarget?: string | null;
+}
+
+export type UpdateChannel = 'stable' | 'beta';
+export type UpdateInstallStrategy = 'mac-zip-replace' | 'mac-dmg' | 'win-nsis' | 'manual';
+export type UpdateProgressPhase = 'fetching' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'launching';
+
+export interface UpdateAssetInfo {
+  name: string;
+  url: string;
+  size: number;
+}
+
+export interface UpdateProgressEvent {
+  phase: UpdateProgressPhase;
+  receivedBytes?: number;
+  totalBytes?: number;
+  percent?: number;
+  assetName?: string;
+}
+
+export type SelfInstallDisableReason =
+  | 'unpackaged'
+  | 'unsupported-platform'
+  | 'readonly-volume'
+  | 'app-translocation'
+  | 'bundle-not-found'
+  | 'unwritable-destination'
+  | 'missing-checksum';
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  channel: UpdateChannel;
+  updateAvailable: boolean;
+  latestVersion: string;
+  latestTag: string;
+  prerelease: boolean;
+  publishedAt?: string;
+  releaseUrl: string;
+  releaseNotes?: string;
+  releaseNotesZh?: string;
+  releaseNotesEn?: string;
+  strategy: UpdateInstallStrategy;
+  canSelfInstall: boolean;
+  selfInstallReason?: SelfInstallDisableReason;
+  primaryAsset?: UpdateAssetInfo;
+  fallbackAsset?: UpdateAssetInfo;
+  checksumAsset?: UpdateAssetInfo;
+  checkedAt: string;
+}
+
+export interface UpdateInstallRequest {
+  version: string;
+  tag: string;
+  releaseUrl: string;
+  primaryAsset?: UpdateAssetInfo;
+  fallbackAsset?: UpdateAssetInfo;
+  checksumAsset?: UpdateAssetInfo;
+}
+
+export interface UpdateInstallResult {
+  mode: 'replaced-and-relaunching' | 'opened-installer' | 'opened-release-page';
+  assetName?: string;
+  verifiedSha256: boolean;
+  verifiedCodesign?: boolean;
+  fallbackReason?: string;
+  path?: string;
 }
 
 declare global {
@@ -528,6 +596,13 @@ export const api = {
   officialVerify: (target: OfficialTarget, options: { cwd?: string; title?: string } = {}) =>
     invoke<OfficialVerifyRow>('official:verify', { target, ...options }),
   officialOpen: (target: OfficialTarget) => invoke<{ opened: boolean }>('official:open', { target }),
+  checkForUpdates: (channel: UpdateChannel, locale?: 'zh-CN' | 'en-US') =>
+    invoke<UpdateCheckResult>('updater:check', { channel, ...(locale ? { locale } : {}) }),
+  downloadAndInstallUpdate: (request: UpdateInstallRequest) =>
+    invoke<UpdateInstallResult>('updater:downloadAndInstall', request),
+  openReleasePage: (url?: string) => invoke<{ opened: string }>('updater:openRelease', url ? { url } : {}),
+  onUpdateProgress: (listener: (progress: UpdateProgressEvent) => void): (() => void) =>
+    window.sessionport?.onUpdateProgress?.(listener) ?? (() => {}),
 };
 
 export function formatTime(iso?: string, locale: string = 'zh-CN'): string {

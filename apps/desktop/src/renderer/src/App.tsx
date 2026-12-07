@@ -9,6 +9,7 @@ import { CommandPalette } from './CommandPalette.tsx';
 import { nextTheme } from './commandPalette.ts';
 import { filterSessionsByEnabled, HOME_TO_AGENT, useAgentPreferences } from './preferences.ts';
 import { countRootSessionsByAgent, filterRootSessions } from './sessionTree.ts';
+import { useAppUpdater } from './updatePreferences.ts';
 import { useT } from './i18n/I18nProvider.tsx';
 import { Kbd, WindowChromeProvider, cn } from './ui.tsx';
 import { SessionsPage } from './pages/SessionsPage.tsx';
@@ -45,7 +46,7 @@ function useTheme(): [ThemeMode, (mode: ThemeMode) => void] {
 }
 
 export function App() {
-  const { t } = useT();
+  const { t, locale } = useT();
   const [view, setView] = useState<View>('sessions');
   const [active, setActive] = useState<SessionRow | null>(null);
   const [agentFilter, setAgentFilter] = useState<string | null>(null);
@@ -80,6 +81,7 @@ export function App() {
   }, [pathsQuery.data]);
 
   const prefs = useAgentPreferences(detected);
+  const updater = useAppUpdater(locale);
   const prefsReady = prefs.customized || !pathsQuery.isLoading;
   const enabledAgents = prefs.enabled;
   const allSessions = sessionsQuery.data?.sessions ?? [];
@@ -270,6 +272,11 @@ export function App() {
               {view === 'settings' ? <span className="absolute left-0 top-1.5 h-5 w-0.5 rounded-full bg-ring" /> : null}
               <Settings2 className="h-4 w-4 shrink-0 opacity-80" />
               <span className="truncate">{t('app.settings')}</span>
+              {updater.result?.updateAvailable ? (
+                <span className="ml-auto rounded-full bg-primary/15 px-1.5 py-0.5 text-3xs font-medium text-primary">
+                  v{updater.result.latestVersion}
+                </span>
+              ) : null}
             </button>
             <div className="flex items-center justify-between rounded-control px-1.5">
               <span className="text-3xs text-sidebar-muted">v{pathsQuery.data?.version ?? '—'} · alpha</span>
@@ -335,7 +342,7 @@ export function App() {
               sourceIntent={migrateIntent}
             />
           ) : null}
-          {view === 'settings' ? <SettingsPage theme={theme} onThemeChange={setTheme} prefs={prefs} /> : null}
+          {view === 'settings' ? <SettingsPage theme={theme} onThemeChange={setTheme} prefs={prefs} updater={updater} /> : null}
         </main>
 
         {paletteOpen ? (

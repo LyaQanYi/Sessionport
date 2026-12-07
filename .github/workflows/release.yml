@@ -95,6 +95,13 @@ jobs:
           path: release-assets
           pattern: release-*
           merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.tmp
+          LC_ALL=C bash -c 'for f in *; do [ -f "$f" ] && sha256sum "$f"; done' > SHA256SUMS.txt.tmp
+          mv SHA256SUMS.txt.tmp SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Extract release notes from CHANGELOG.md
         run: node scripts/extract-changelog.mjs "${{ github.ref_name }}" --repo "${{ github.repository }}" --out release-notes.md
       - uses: softprops/action-gh-release@v2

@@ -8,6 +8,15 @@ import { z } from 'zod';
 import { officialAppLaunchTarget } from '@sessionport/core';
 import { AppError } from './errors.ts';
 import {
+  GITHUB_RELEASES_URL,
+  GITHUB_REPO_URL,
+  checkForUpdates,
+  downloadAndInstallUpdate,
+  isTrustedDownloadUrl,
+  isTrustedReleasePageUrl,
+  type UpdateProgressEvent,
+} from './updater.ts';
+import {
   detectHomes,
   exportSessionToFile,
   exportSessionsToArchive,
@@ -96,6 +105,12 @@ const archiveMigrateInputSchema = z.object({
   filePath: z.string().min(1),
   entryIds: z.array(z.string()).optional(),
   ...migrateTargetOptionsShape,
+});
+
+const updateAssetSchema = z.object({
+  name: z.string().min(1),
+  url: z.string().refine(isTrustedDownloadUrl, 'Untrusted download URL'),
+  size: z.number().nonnegative(),
 });
 
 function extractMigrationOptions(
@@ -208,6 +223,21 @@ const channelSchemas = {
   'official:list': z.object({}).default({}),
   'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
   'official:open': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor', 'antigravity']) }),
+  'updater:check': z
+    .object({
+      channel: z.enum(['stable', 'beta']).default('stable'),
+      locale: z.enum(['zh-CN', 'en-US']).optional(),
+    })
+    .default({ channel: 'stable' }),
+  'updater:downloadAndInstall': z.object({
+    version: z.string().min(1),
+    tag: z.string().min(1),
+    releaseUrl: z.string().refine(isTrustedReleasePageUrl, 'Untrusted release URL'),
+    primaryAsset: updateAssetSchema.optional(),
+    fallbackAsset: updateAssetSchema.optional(),
+    checksumAsset: updateAssetSchema.optional(),
+  }),
+  'updater:openRelease': z.object({ url: z.string().optional() }).default({}),
 } as const;
 
 type Channel = keyof typeof channelSchemas;
@@ -417,6 +447,48 @@ export function registerIpc(): void {
     const error = await shell.openPath(target);
     if (error) throw new AppError('path.openFailed', error, { message: error });
     return { opened: target };
+  }));
+  ipcMain.handle('updater:check', async (_event, payload: unknown) => wrap(async () => {
+    const input = channelSchemas['updater:check'].parse(payload ?? {});
+    return checkForUpdates(input.channel, {
+      currentVersion: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      locale: input.locale,
+    });
+  }));
+  ipcMain.handle('updater:downloadAndInstall', async (event, payload: unknown) => wrap(async () => {
+    const input = channelSchemas['updater:downloadAndInstall'].parse(payload);
+    return downloadAndInstallUpdate(input, {
+      currentVersion: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      downloadsDir: app.getPath('downloads'),
+      onProgress: (progress: UpdateProgressEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('updater:progress', progress);
+        }
+      },
+      openPath: (targetPath) => shell.openPath(targetPath),
+      showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+      openExternal: (url) => shell.openExternal(url),
+      quitApp: () => app.quit(),
+    });
+  }));
+  ipcMain.handle('updater:openRelease', async (_event, payload: unknown) => wrap(async () => {
+    const input = channelSchemas['updater:openRelease'].parse(payload ?? {});
+    const targetUrl =
+      input.url === 'repo'
+        ? GITHUB_REPO_URL
+        : input.url && isTrustedReleasePageUrl(input.url)
+          ? input.url
+          : GITHUB_RELEASES_URL;
+    await shell.openExternal(targetUrl);
+    return { opened: targetUrl };
   }));
 }
 
