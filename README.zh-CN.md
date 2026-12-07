@@ -10,8 +10,8 @@
 在 Kimi Code 里开始的对话，可以变成 Claude Code 里能用 `/resume` 接着聊的原生会话。
 不是粘贴转录，也不是注入一段摘要：目标 CLI 会像对待自己的会话一样把它加载起来。
 
-> **状态：alpha。** 十三个适配器——**13 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`command-code`、
-> `dsh`、`codex`、`opencode`、`kimi-code`、`cursor`、`qoder`、`qoder-cn`、`step-code`、`workbuddy`（读写），以及
+> **状态：alpha。** 十四个适配器——**14 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`command-code`、
+> `dsh`、`codex`、`opencode`、`kimi-code`、`cursor`、`qoder`、`qoder-cn`、`step-code`、`workbuddy`、`devin`（读写），以及
 > `antigravity`（原生读取 + 官方安全上下文交接写入）；任意 harness 均可导出/导入可移植的 `.ir.json` 单会话文件与 `.zip` 批量归档。每次导出都会明确列出丢了什么。
 > 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。更新日志：[CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（[English](./CHANGELOG.md)）。
 
@@ -97,6 +97,7 @@ sesport undo
 | Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI 加载 | CLI 1.1.103 |
 | Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents`（矩阵） | CLI 1.1.75-hotfix.1 |
 | Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` 注册 | ✅ 结构校验 + 原生 CLI `--export` 加载冒烟 | 1.0.0 |
+| Devin | ✅ `~/.local/share/devin/cli/sessions.db`（CLI 与 Desktop 共用） | ✅ `sessions` + `message_nodes` 森林 + `subagent_heads` | ✅ 结构校验 + `devin acp session/load` 冒烟 | CLI 3000.15.14 / Desktop 3.15.14 |
 | WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + 子代理 + `--register` `workbuddy.db` | ✅ 结构校验 + 往返读写 + `--register` 冒烟 | 5.11.3 |
 | Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ 降级上下文交接（`.md` + `.ir.json` + 可选 `CreateConversation` API） | ⚠️ 官方安全交接入口（App/IDE + `agy` CLI；不支持 `merge-back`） | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL 会话文件 | ✅ `claude --resume` TUI（矩阵） | CLI 2.1.312 |
@@ -109,9 +110,9 @@ sesport undo
 > **平台支持状态**：Core、各适配器、CLI 与桌面端单测以及 Windows NSIS `.exe` 打包已在
 > `windows-latest` CI 通过；在真实 Windows 环境下对应客户端的实机 `--resume` 验证仍有待补充。
 
-子代理会话：加 `--include-children`。`claude-code`、`claude-desktop`、`dsh`、`kimi-code`、`qoder`、`qoder-cn`、`workbuddy`
-和 `step-code` 会保留原生父子结构或关联（例如 Claude Code / Qoder / Qoder CN / WorkBuddy 写入 `<sessionId>/subagents/agent-<id>.jsonl`，
-Kimi Code 写入子代理 wire 日志，Step Code 写入 `origin: "subagent"` 与 `parentSessionId`）；`command-code` 没有父子概念，
+子代理会话：加 `--include-children`。`claude-code`、`claude-desktop`、`dsh`、`kimi-code`、`qoder`、`qoder-cn`、`workbuddy`、
+`step-code` 和 `devin` 会保留原生父子结构或关联（例如 Claude Code / Qoder / Qoder CN / WorkBuddy 写入 `<sessionId>/subagents/agent-<id>.jsonl`，
+Kimi Code 写入子代理 wire 日志，Step Code 写入 `origin: "subagent"` 与 `parentSessionId`，Devin 写入 `subagent_heads` 链）；`command-code` 没有父子概念，
 子代理会被写成独立会话（内容保留，父子关系记入损失清单）。
 
 有些源会把子代理存成独立会话、父会话里没有对应的工具调用（例如 DSH）。Claude Code 的 UI 只会在派生它的
@@ -143,7 +144,7 @@ system prompt）和**可修的能力缺口**（无 sidechain 的目标端的子�
 详见 [DESIGN.md §6.1](./DESIGN.md)。
 
 跨端导出时，常见工具调用（shell/read/write/edit/grep/glob/list/todo）默认会改写为目标端原生工具
-（`claude-code`、`claude-desktop`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`、`qoder-cn`、`kimi-code`、`workbuddy`、`step-code`），
+（`claude-code`、`claude-desktop`、`codex`、`opencode`、`cursor`、`command-code`、`qoder`、`qoder-cn`、`kimi-code`、`workbuddy`、`step-code`、`devin`），
 改写与未命中条目均会写入损失清单；传 `--raw-tools` 可保留源端原始工具名。
 
 ## 命令
@@ -166,8 +167,8 @@ sessionport import     --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--
 ```
 
 源：`kimi:<目录>`、`claude:<路径|id>`、`claude-desktop:<路径|id>`、`commandcode:<路径|id>`、`dsh:<目录>`、`codex:<路径|id>`、
-`opencode:<路径|id>`、`cursor:<composerId>`、`qoder:<路径|id>`、`qoder-cn:<路径|id>`、`step-code:<路径|id>`、`workbuddy:<路径|id>`、`antigravity:<路径|id>`，`.ir.json` / IR `.json` 文件，或 `.zip` 批量归档 / 导出目录。
-目标：`claude-code`、`claude-desktop`、`command-code`、`dsh`、`codex`、`opencode`、`kimi-code`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`qoder-cn`、`step-code`、`workbuddy`、`antigravity`（上下文交接）。
+`opencode:<路径|id>`、`cursor:<composerId>`、`qoder:<路径|id>`、`qoder-cn:<路径|id>`、`step-code:<路径|id>`、`workbuddy:<路径|id>`、`devin:<id|db#id>`、`antigravity:<路径|id>`，`.ir.json` / IR `.json` 文件，或 `.zip` 批量归档 / 导出目录。
+目标：`claude-code`、`claude-desktop`、`command-code`、`dsh`、`codex`、`opencode`、`kimi-code`、`cursor`（写真实库需 `--confirm-real`）、`qoder`、`qoder-cn`、`step-code`、`workbuddy`、`devin`、`antigravity`（上下文交接）。
 
 换机迁移与批量安全：跨电脑迁移可重复传入 `--map-cwd <旧前缀=新前缀>`（按路径段边界最长前缀匹配）以及回退 `--cwd <目录>`；批量导入支持 `--on-diverged skip|fork|force`，每条独立登记 `sync` 锚点并归入同一个整批快照，运行一次 `sessionport undo` 即可撤销整批导入。
 
@@ -175,7 +176,7 @@ sessionport import     --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--
 Codex `threads` + `session_index.jsonl` / Kimi Code `session_index.jsonl` + `projects.json` / WorkBuddy `workbuddy.db` / Step Code `web-workspaces.json` / Qoder & Qoder CN `main.sqlite`（`workspaces` + `chat_sessions` + v2 `chat_session_messages`，可用 `--user-data-dir` 覆盖））。在 `push`/`sync`/`merge-back` 时传 `--raw-tools` 可关闭工具语义归一。
 每次真实写入前会自动把目标原文件与 `registry.json` 备份到 `~/.sessionport/history/<opId>/`，支持用
 `sessionport undo`（及桌面端一键撤销）回滚；当在目标 app 里继续聊过之后，可用 `merge-back` 或
-`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `claude-desktop` / `codex` / `command-code` / `kimi-code` / `workbuddy` / `step-code` 走原生尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
+`sync --merge-back` 把新增轮次增量合回源端（`claude-code` / `claude-desktop` / `codex` / `command-code` / `kimi-code` / `workbuddy` / `step-code` / `devin` 走原生尾部追加），并用 `sessionport status` 一览所有已登记会话的实时同步状态与建议操作。
 
 `doctor` 与版本漂移检测：`sessionport doctor [--agent <agent>] [--json] [--report]` 会探测本机已安装的各 harness 版本，并与 Sessionport 已验证基线对比。当检测到本机版本高于或低于已验证版本时，CLI（`push`/`sync`，可用 `--no-version-check` 跳过）与桌面端均会给出非阻塞提示；加 `--report` 会输出不含本地 home 路径的脱敏 Markdown 诊断块，方便直接贴进 GitHub 格式漂移 Issue。
 
@@ -286,6 +287,7 @@ packages/
 │   ├── qoder/            # 读/写/verify + Desktop main.sqlite 注册（qoder + qoder-cn）
 │   ├── step-code/        # 读/写/verify + workspace 注册
 │   ├── workbuddy/        # 读/写/verify + workbuddy.db 注册
+│   ├── devin/            # 读/写/verify + 子代理（CLI/Desktop 共用 sessions.db）
 │   └── antigravity/      # 读/交接写/verify（transcript_full.jsonl + handoff/API）
 ├── cli/                  # inspect / list / export / pull / push / sync / merge-back / undo / status / doctor / verify / import
 └── e2e fixtures 放在各 adapter 的 test/ 下

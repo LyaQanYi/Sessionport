@@ -39,6 +39,9 @@ importers:
       '@sessionport/adapter-cursor':
         specifier: workspace:*
         version: link:../../packages/adapters/cursor
+      '@sessionport/adapter-devin':
+        specifier: workspace:*
+        version: link:../../packages/adapters/devin
       '@sessionport/adapter-dsh':
         specifier: workspace:*
         version: link:../../packages/adapters/dsh
@@ -148,6 +151,12 @@ importers:
         specifier: workspace:*
         version: link:../../core
 
+  packages/adapters/devin:
+    dependencies:
+      '@sessionport/core':
+        specifier: workspace:*
+        version: link:../../core
+
   packages/adapters/dsh:
     dependencies:
       '@sessionport/core':
@@ -201,6 +210,9 @@ importers:
       '@sessionport/adapter-cursor':
         specifier: workspace:*
         version: link:../adapters/cursor
+      '@sessionport/adapter-devin':
+        specifier: workspace:*
+        version: link:../adapters/devin
       '@sessionport/adapter-dsh':
         specifier: workspace:*
         version: link:../adapters/dsh

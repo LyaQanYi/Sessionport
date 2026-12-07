@@ -374,6 +374,10 @@ function resolveReadInput(agent: AgentId, input: SessionRefInput): string {
     return input.sessionId ?? requirePath(input);
   }
   if (agent === 'codex') return input.sessionId ?? requirePath(input);
+  if (agent === 'devin') {
+    if (input.nativePath && input.sessionId) return input.nativePath + '#' + input.sessionId;
+    return input.sessionId ?? requirePath(input);
+  }
   return requirePath(input);
 }
 
@@ -595,7 +599,7 @@ function buildAdapterWriteOpts(
     ...(target === 'cursor' && !options.dryRun
       ? { confirmReal: true, ...(options.allowOverwrite ? { allowOverwrite: true } : {}) }
       : {}),
-    ...((target === 'qoder' || target === 'qoder-cn') && !options.dryRun && options.allowOverwrite
+    ...((target === 'qoder' || target === 'qoder-cn' || target === 'devin') && !options.dryRun && options.allowOverwrite
       ? { overwrite: true }
       : {}),
   };
@@ -653,6 +657,9 @@ function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string
   if (agent === 'codex') {
     return dirname(dirname(dirname(dirname(dirname(abs)))));
   }
+  if (agent === 'devin') {
+    return dirname(abs);
+  }
   return undefined;
 }
 
@@ -675,6 +682,12 @@ async function readTargetSessionBundle(
     const adapter = await requireReader(agent, 'session.noReader', 'opencode 缺少 reader');
     return adapter.read(targetId);
   }
+  if (agent === 'devin') {
+    const mod = await import('@sessionport/adapter-devin');
+    return mod.readDevinSession(targetPath ? targetPath + '#' + targetId : targetId, {
+      ...(targetHome !== undefined && targetHome.length > 0 ? { home: targetHome } : {}),
+    });
+  }
   const adapter = await requireReader(agent, 'session.noReader', agent + ' 缺少 reader');
   return adapter.read(targetPath ?? targetId);
 }
@@ -683,6 +696,9 @@ function backupCaveatsFor(target: AgentId, register?: boolean): string[] {
   const caveats: string[] = [];
   if (target === 'opencode') {
     caveats.push('opencode 会话写入共享数据库/外部进程，undo 仅还原 registry 而不回滚 opencode 库内消息');
+  }
+  if (target === 'devin') {
+    caveats.push('Devin 会话写入共用 SQLite 数据库（sessions.db），undo 仅还原 registry 而不回滚库内记录');
   }
   if (target === 'antigravity') {
     caveats.push('若通过 ConversationService API 创建了新 Antigravity 对话，undo 仅删除本地交接文件并还原 registry，不删除 Antigravity 侧已建对话');
@@ -960,7 +976,7 @@ async function executeMigration(
     : (prepared.extRef?.targetPath ?? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined));
 
   const plannedPaths =
-    target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
+    target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(lockedPreview);
   const handle = beginBackup({
     stateHome: prepared.stateHome,
     action: 'desktop-migrate',
@@ -1030,7 +1046,7 @@ async function executeMigration(
         : undefined;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
-      actualPaths: target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(outcome),
+      actualPaths: target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
     });
 
@@ -1396,7 +1412,7 @@ export async function runImportArchive(
           ? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined)
           : (prepared.extRef?.targetPath ?? ((target === 'codex' || target === 'step-code') ? lockedPreview.paths[0] : undefined));
 
-        const plannedPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
+        const plannedPaths = target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(lockedPreview);
         batchHandle.snapshotPaths(plannedPaths);
 
         const writeOpts = buildAdapterWriteOpts(target, prepared.bundle, {
@@ -1453,7 +1469,7 @@ export async function runImportArchive(
                 ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
               }
             : undefined;
-        const actualPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(outcome);
+        const actualPaths = target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome);
         batchHandle.recordItem({
           sourceKey: prepared.sync.sourceKey,
           sourceAgent: entry.sourceAgent,
@@ -1731,7 +1747,7 @@ export async function runMergeBack(
   const strategy = prep.strategy!;
 
   let plannedPaths: string[] = [];
-  if (prep.sourceAgent !== 'cursor' && prep.sourceAgent !== 'opencode') {
+  if (prep.sourceAgent !== 'cursor' && prep.sourceAgent !== 'opencode' && prep.sourceAgent !== 'devin') {
     if (strategy === 'appendDelta' && prep.sourcePath) {
       const previewAppend = await prep.sourceAdapter.appendDelta!(prep.sourcePath, built.deltaBundle, {
         id: prep.sourceId,
@@ -1851,7 +1867,7 @@ export async function runMergeBack(
         : undefined;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
-      actualPaths: prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' ? [] : collectOutcomePaths(outcome),
+      actualPaths: prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
     });
 
@@ -1950,6 +1966,36 @@ function stepCodeDataPath(): string {
   return join(homedir(), '.stepcode');
 }
 
+function devinDataPath(): string {
+  const explicit = process.env.SESSIONPORT_DEVIN_HOME?.trim();
+  if (explicit) {
+    const abs = resolve(explicit);
+    const lower = abs.toLowerCase();
+    return lower.endsWith('.db') || lower.endsWith('.sqlite') ? dirname(abs) : abs;
+  }
+  const dbEnv = process.env.CHISEL_SESSION_DB?.trim();
+  if (dbEnv) return dirname(resolve(dbEnv));
+  const sessionsDir = process.env.DEVIN_SESSIONS_DIR?.trim();
+  if (sessionsDir) return resolve(sessionsDir);
+  const home = homedir();
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA?.trim() || join(home, 'AppData', 'Roaming');
+    const localAppData = process.env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+    const candidates = [
+      join(appData, 'devin', 'cli'),
+      join(localAppData, 'devin', 'cli'),
+      join(home, '.local', 'share', 'devin', 'cli'),
+    ];
+    return (
+      candidates.find((dir) => existsSync(join(dir, 'sessions.db'))) ??
+      candidates.find((dir) => existsSync(dir)) ??
+      candidates[0]!
+    );
+  }
+  const xdg = process.env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share');
+  return join(xdg, 'devin', 'cli');
+}
+
 /** 各 agent 的数据目录（设置页展示 + 打开用） */
 export function pathsInfo(): PathsInfo {
   const home = homedir();
@@ -1973,6 +2019,7 @@ export function pathsInfo(): PathsInfo {
           : join(home, '.gemini', 'antigravity'),
     },
     stepCode: { label: 'Step Code', path: stepCodeDataPath() },
+    devin: { label: 'Devin', path: devinDataPath() },
   };
   const registryDir = sessionportHome();
   return {
@@ -2002,6 +2049,7 @@ export function detectHomes(): Record<string, boolean> {
     antigravity:
       existsSync(join(home, '.gemini', 'antigravity')) || existsSync(join(home, '.gemini', 'antigravity-cli')),
     stepCode: existsSync(stepCodeDataPath()),
+    devin: existsSync(devinDataPath()),
   };
 }
 /** 官方导入支持矩阵（ZCode/Qoder 有，Cursor 没有） */

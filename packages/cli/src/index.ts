@@ -97,16 +97,17 @@ const USAGE = [
   '  qoder-cn:<路径|id>     Qoder CN 国内版 transcript（~/.qoder-cn/projects/.../<uuid>.jsonl）',
   '  workbuddy:<路径|id>    WorkBuddy transcript（~/.workbuddy/projects/...）',
   '  step-code:<路径|id>    Step Code 会话（~/.stepcode/agent/sessions/--...--/*.jsonl）',
+  '  devin:<id|db#id>       Devin CLI / Desktop 会话（~/.local/share/devin/cli/sessions.db）',
   '  antigravity:<路径|id>  Antigravity 对话（~/.gemini/antigravity/brain/...，兼容 agy CLI，只读）',
   '  <ir.json>              已有 IR 文件',
   '  <archive.zip|目录>     Sessionport 批量导出归档（.zip 或包含 manifest.json / *.ir.json 的目录）',
   '  <无前缀目录/文件>      按结构自动识别',
   '',
   '目标 agent（--to）:',
-  '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  qoder-cn  |  workbuddy  |  step-code  |  antigravity (上下文交接)',
+  '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  qoder-cn  |  workbuddy  |  step-code  |  devin  |  antigravity (上下文交接)',
   '',
   '通用选项:',
-  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；antigravity: ~/.gemini/antigravity）',
+  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；devin: ~/.local/share/devin/cli；antigravity: ~/.gemini/antigravity）',
   '  --cwd <dir>            目标会话的工作目录；批量导入且同时有 --map-cwd 时作为未命中规则的回退目录',
   '  --map-cwd <old=new>    跨机 cwd 前缀重映射（可多次传入，按最长前缀优先，例如 --map-cwd /Users/a=/Users/b）',
   '  --all                  export: 导出全部已检测且可读的根会话（需配合 --out <backup.zip|dir>）',
@@ -121,7 +122,7 @@ const USAGE = [
   '  --json                 输出机器可读 JSON',
   '  --force                sync: 目标端有新增时仍然覆盖（会丢目标端新内容）',
   '  --confirm-real         写 Cursor 真实库时必须显式确认（先用 --dry-run 看计划）',
-  '  --include-children     子代理会话一并导出（dsh / claude-code / claude-desktop / kimi-code / command-code / qoder / qoder-cn / workbuddy / step-code 支持；其余记入损失清单）',
+  '  --include-children     子代理会话一并导出（dsh / claude-code / claude-desktop / kimi-code / command-code / qoder / qoder-cn / workbuddy / step-code / devin 支持；其余记入损失清单）',
   '  --synthesize-agent-calls  源端缺触发子代理的调用时，补一对合成的 Agent 调用（claude-code；默认关，会记一条 info 损失）',
   '  --keep-injected        保留源端注入消息（默认在支持的目标上丢弃并记损失）',
   '  --raw-tools            关闭工具语义归一（默认把工具调用改写为目标端原生工具）',
@@ -174,6 +175,7 @@ function detectSource(raw: string): SourceKind {
     if (raw.startsWith(tag)) return { kind, target: raw.slice(tag.length) };
   }
   if (raw.endsWith('.json') && existsSync(raw) && !existsSync(join(raw, 'state.json'))) return { kind: 'ir', target: raw };
+  if (/sessions\.db#/iu.test(raw)) return { kind: 'devin', target: raw };
   if (existsSync(join(raw, 'state.json'))) return { kind: 'kimi-code', target: raw };
   if (
     existsSync(join(raw, '.system_generated', 'logs', 'transcript_full.jsonl')) ||
@@ -239,7 +241,7 @@ function detectSource(raw: string): SourceKind {
     return { kind: 'command-code', target: raw };
   }
   if (existsSync(raw) && existsSync(join(raw, 'agents'))) return { kind: 'kimi-code', target: raw };
-  fail('无法识别的 source: ' + raw + '（可以显式加 step-code: / antigravity: / kimi: / commandcode: / dsh: 前缀）');
+  fail('无法识别的 source: ' + raw + '（可以显式加 devin: / step-code: / antigravity: / kimi: / commandcode: / dsh: 前缀）');
 }
 
 async function loadBundle(source: string): Promise<IrBundle> {
@@ -343,6 +345,7 @@ function commonTargetOptions(values: CliValues): Record<string, unknown> {
       typeof values['max-chars'] === 'string' && Number.isFinite(Number(values['max-chars'])) && Number(values['max-chars']) > 0
         ? Number(values['max-chars'])
         : undefined,
+    ...(values.force === true ? { overwrite: true, allowOverwrite: true } : {}),
   };
 }
 
@@ -392,6 +395,11 @@ async function readTargetBundle(
     if (!adapter?.read) fail('opencode adapter 缺少 read');
     return adapter.read(targetId);
   }
+  if (agent === 'devin') {
+    const mod = await import('@sessionport/adapter-devin');
+    const devinInput = targetPath ? targetPath + '#' + targetId : targetId;
+    return mod.readDevinSession(devinInput, targetHome !== undefined ? { home: targetHome } : {});
+  }
   const adapter = await getAdapter(agent);
   if (!adapter?.read) fail('不支持读取目标 agent: ' + agent);
   return adapter.read(targetPath ?? targetId);
@@ -439,6 +447,9 @@ function inferHomeFromPath(agent: AgentId, filePath: string | undefined): string
     // <home>/sessions/YYYY/MM/DD/rollout-*.jsonl
     return dirname(dirname(dirname(dirname(dirname(abs)))));
   }
+  if (agent === 'devin') {
+    return dirname(abs);
+  }
   return undefined;
 }
 
@@ -446,6 +457,9 @@ function buildBackupCaveats(target: AgentId, opts: Record<string, unknown>): str
   const caveats: string[] = [];
   if (target === 'opencode') {
     caveats.push('opencode 会话写入共享数据库/外部进程，sessionport undo 仅还原 registry 而不回滚 opencode 库内消息');
+  }
+  if (target === 'devin') {
+    caveats.push('Devin 会话写入共用 SQLite 数据库（sessions.db），sessionport undo 仅还原 registry 而不回滚库内记录');
   }
   if (target === 'antigravity') {
     caveats.push('Antigravity 通过 CreateConversation API 创建的新对话位于外部应用进程内，sessionport undo 仅清理本地交接 .md/.ir.json 文件');
@@ -488,7 +502,9 @@ async function writeWithBackup(input: {
   };
 
   const plannedPaths =
-    input.target === 'cursor' || input.target === 'opencode' ? [] : collectOutcomePaths(preview);
+    input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
+      ? []
+      : collectOutcomePaths(preview);
   const handle = beginBackup({
     stateHome: typeof input.opts.stateHome === 'string' ? input.opts.stateHome : undefined,
     action: input.action,
@@ -518,7 +534,10 @@ async function writeWithBackup(input: {
         : undefined;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
-      actualPaths: input.target === 'cursor' || input.target === 'opencode' ? [] : collectOutcomePaths(outcome),
+      actualPaths:
+        input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
+          ? []
+          : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
     });
     return { outcome, backupRecord };
@@ -774,7 +793,7 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
     opts.confirmReal = true;
     opts.allowOverwrite = true;
   }
-  if (to === 'qoder' || to === 'qoder-cn') opts.overwrite = true;
+  if (to === 'qoder' || to === 'qoder-cn' || to === 'devin') opts.overwrite = true;
 
   const dryRun = Boolean(values['dry-run']);
   let savedRegistryFile = '';
@@ -997,7 +1016,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
   }
 
   let plannedPaths: string[] = [];
-  if (sourceAgent !== 'cursor' && sourceAgent !== 'opencode') {
+  if (sourceAgent !== 'cursor' && sourceAgent !== 'opencode' && sourceAgent !== 'devin') {
     if (strategy === 'appendDelta' && sourcePath) {
       const previewAppend = await sourceAdapter!.appendDelta!(sourcePath, built.deltaBundle, {
         id: sourceId,
@@ -1107,7 +1126,10 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
         : undefined;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
-      actualPaths: sourceAgent === 'cursor' || sourceAgent === 'opencode' ? [] : collectOutcomePaths(outcome),
+      actualPaths:
+        sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
+          ? []
+          : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
     });
 
@@ -1154,6 +1176,7 @@ const AGENT_SOURCE_PREFIX: Record<AgentId, string> = {
   'qoder-cn': 'qoder-cn',
   workbuddy: 'workbuddy',
   'step-code': 'step-code',
+  devin: 'devin',
   antigravity: 'antigravity',
 };
 
@@ -1328,6 +1351,9 @@ const AGENT_ALIASES: Record<string, AgentId> = {
   'step-code': 'step-code',
   stepcode: 'step-code',
   step: 'step-code',
+  devin: 'devin',
+  'devin-cli': 'devin',
+  'devin-desktop': 'devin',
   antigravity: 'antigravity',
   agy: 'antigravity',
 };
@@ -1572,6 +1598,16 @@ async function cmdVerify(values: CliValues): Promise<void> {
     if (!file) fail('step-code 校验需要 --file 或 --id');
     const report = await mod.verifyStepCodeSession({ filePath: file, home: opts.home as string | undefined });
     result = { ok: report.ok, checks: report.checks };
+  } else if (agent === 'devin') {
+    const mod = await import('@sessionport/adapter-devin');
+    const target = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+    if (!target) fail('devin 校验需要 --file <sessions.db#id> 或 --id <sessionId>');
+    const report = await mod.verifyDevinSession(target, {
+      home: opts.home as string | undefined,
+      expectedCwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+      expectedTitle: typeof opts.title === 'string' ? opts.title : undefined,
+    });
+    result = { ok: report.ok, checks: report.checks };
   } else {
     const mod = await import('@sessionport/adapter-dsh');
     const id = opts.id;
@@ -1676,6 +1712,30 @@ async function cmdVerify(values: CliValues): Promise<void> {
       if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
       if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
       process.stdout.write(smoke.ok ? 'EXPORT SMOKE: PASS\n' : 'EXPORT SMOKE: FAIL\n');
+      if (!smoke.ok) process.exit(2);
+    } else if (agent === 'devin') {
+      const mod = await import('@sessionport/adapter-devin');
+      const rawRef = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+      if (!rawRef) fail('devin --resume 冒烟需要 --id <sessionId> 或 --file <sessions.db#id>');
+      const parsedRef = mod.parseDevinInput(rawRef, opts.home as string | undefined);
+      let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
+      if (smokeCwd === undefined) {
+        try {
+          const bundle = await mod.readDevinSession(rawRef, { home: opts.home as string | undefined });
+          smokeCwd = bundle.root.meta.cwd;
+        } catch {
+          smokeCwd = undefined;
+        }
+      }
+      process.stdout.write('\nDevin ACP session/load 冒烟验收…\n');
+      const smoke = await mod.verifyDevinAcpSmoke(parsedRef.sessionId, {
+        cwd: smokeCwd ?? process.cwd(),
+        home: parsedRef.dbPath,
+      });
+      process.stdout.write('command: ' + smoke.command + '\n');
+      process.stdout.write('listed=' + String(smoke.listed) + ' loaded=' + String(smoke.loaded) + ' updates=' + smoke.updates.length + '\n');
+      if (smoke.error) process.stdout.write('error: ' + smoke.error + '\n');
+      process.stdout.write(smoke.ok ? 'ACP SMOKE: PASS\n' : 'ACP SMOKE: FAIL\n');
       if (!smoke.ok) process.exit(2);
     } else {
       const mod = await import('@sessionport/adapter-dsh');
@@ -2136,12 +2196,12 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         if (!useFork && extRef !== undefined) lockedOpts.allowOverwrite = true;
         if (lockedOpts.backupDir === undefined) lockedOpts.backupDir = batchHandle!.cursorBackupDir;
       }
-      if ((target === 'qoder' || target === 'qoder-cn') && !useFork && extRef !== undefined) {
+      if ((target === 'qoder' || target === 'qoder-cn' || target === 'devin') && !useFork && extRef !== undefined) {
         lockedOpts.overwrite = true;
       }
 
       const plannedPaths =
-        target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(lockedPreview);
+        target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(lockedPreview);
       batchHandle!.snapshotPaths(plannedPaths);
 
       const outcome = await adapter.write(effectiveBundle, lockedOpts);
@@ -2187,7 +2247,8 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
               ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
             }
           : undefined;
-      const actualPaths = target === 'cursor' || target === 'opencode' ? [] : collectOutcomePaths(outcome);
+      const actualPaths =
+        target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome);
       batchHandle!.recordItem({
         sourceKey,
         sourceAgent: effectiveBundle.root.source.agent,

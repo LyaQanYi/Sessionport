@@ -8,6 +8,7 @@ import {
   CommandCodeIcon,
   CursorIcon,
   DeepSeekIcon,
+  DevinIcon,
   KimiCodeIcon,
   OpenCodeIcon,
   QoderIcon,
@@ -41,6 +42,7 @@ export const AGENT_META: Record<string, AgentMeta> = {
   workbuddy: { label: 'WorkBuddy', short: 'WorkBuddy', icon: WorkBuddyIcon, tile: OFFICIAL_TILE, dot: 'bg-[#01C886]' },
   antigravity: { label: 'Antigravity', short: 'Antigravity', icon: AntigravityIcon, tile: OFFICIAL_TILE, dot: 'bg-[#3186FF]' },
   'step-code': { label: 'Step Code', short: 'Step', icon: StepCodeIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
+  devin: { label: 'Devin', short: 'Devin', icon: DevinIcon, tile: OFFICIAL_TILE, dot: 'bg-[#12B981]' },
 };
 
 export function agentLabel(agent: string): string {

@@ -14,6 +14,7 @@ const LOADERS: Record<AgentId, () => Promise<AgentAdapter>> = {
   'qoder-cn': async () => (await import('@sessionport/adapter-qoder')).qoderCnAdapter,
   'step-code': async () => (await import('@sessionport/adapter-step-code')).stepCodeAdapter,
   workbuddy: async () => (await import('@sessionport/adapter-workbuddy')).workbuddyAdapter,
+  devin: async () => (await import('@sessionport/adapter-devin')).devinAdapter,
 };
 
 export const WRITE_TARGETS = [
@@ -29,6 +30,7 @@ export const WRITE_TARGETS = [
   'qoder-cn',
   'workbuddy',
   'step-code',
+  'devin',
   'antigravity',
 ] as const;
 
@@ -52,6 +54,9 @@ const PREFIXES: ReadonlyArray<[string, AgentId]> = [
   ['step-code', 'step-code'],
   ['stepcode', 'step-code'],
   ['step', 'step-code'],
+  ['devin-desktop', 'devin'],
+  ['devin-cli', 'devin'],
+  ['devin', 'devin'],
   ['workbuddy', 'workbuddy'],
   ['wb', 'workbuddy'],
 ];

@@ -154,6 +154,32 @@ test('probeHarnessVersion：覆盖 macOS Info.plist、CLI 输出、Windows app p
   assert.equal(qoderCn.dataDirExists, true);
   assert.equal(qoderCn.installedVersion, '1.1.75-hotfix.1');
   assert.equal(qoderCn.status, 'match');
+
+  const devinBin = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin';
+  const devinMac = probeHarnessVersion(
+    'devin',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.local/share/devin/cli' || p === devinBin,
+      exec: (cmd) => (cmd === devinBin ? { code: 0, stdout: 'devin 3000.15.14 (cfa79668e1a5)', stderr: '' } : { code: 1, stdout: '', stderr: '' }),
+    }),
+  );
+  assert.equal(devinMac.dataDir, '/Users/alice/.local/share/devin/cli');
+  assert.equal(devinMac.dataDirExists, true);
+  assert.equal(devinMac.installedVersion, '3000.15.14');
+  assert.equal(devinMac.status, 'match');
+
+  const devinWinDir = 'C:\\Users\\alice\\AppData\\Roaming\\devin\\cli';
+  const devinWin = probeHarnessVersion(
+    'devin',
+    mockDeps({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' },
+      exists: (p) => p === devinWinDir,
+    }),
+  );
+  assert.equal(devinWin.dataDir, devinWinDir);
+  assert.equal(devinWin.dataDirExists, true);
 });
 
 test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness 且不泄露家目录或会话路径', () => {

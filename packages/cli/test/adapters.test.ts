@@ -32,7 +32,7 @@ function makeBundle(events: IrEvent[], sourceAgent: 'claude-code' | 'codex' = 'c
   };
 }
 
-test('adapter 注册表：13 家全部可加载，WRITE_TARGETS 具备 write', async () => {
+test('adapter 注册表：14 家全部可加载，WRITE_TARGETS 具备 write', async () => {
   for (const agentId of SESSION_AGENTS) {
     const adapter = await getAdapter(agentId);
     assert.ok(adapter !== undefined, 'missing adapter: ' + agentId);
@@ -49,6 +49,7 @@ test('adapter 注册表：13 家全部可加载，WRITE_TARGETS 具备 write', a
   const wb = await getAdapter('workbuddy');
   const cd = await getAdapter('claude-desktop');
   const agy = await getAdapter('antigravity');
+  const dv = await getAdapter('devin');
   assert.equal(typeof kimi?.write, 'function');
   assert.equal(typeof kimi?.appendDelta, 'function');
   assert.equal(typeof wb?.write, 'function');
@@ -57,6 +58,8 @@ test('adapter 注册表：13 家全部可加载，WRITE_TARGETS 具备 write', a
   assert.equal(typeof cd?.appendDelta, 'function');
   assert.equal(typeof agy?.write, 'function');
   assert.equal(agy?.supportsInPlaceRewrite, false);
+  assert.equal(typeof dv?.write, 'function');
+  assert.equal(typeof dv?.appendDelta, 'function');
   assert.equal(await getAdapter('unknown-agent'), undefined);
   assert.ok(prefixTable().length >= SESSION_AGENTS.length);
 });
@@ -80,6 +83,7 @@ test('adapter dryRun：全部 WRITE_TARGETS 产出有效 targetId 与 paths', as
       'dsh',
       'kimi-code',
       'step-code',
+      'devin',
       'antigravity',
     ] as const) {
       const adapter = await getAdapter(target);

@@ -79,6 +79,7 @@ export const SESSION_AGENTS: readonly AgentId[] = [
   'workbuddy',
   'antigravity',
   'step-code',
+  'devin',
 ];
 
 export const DEFAULT_SESSION_LIMIT = 200;
@@ -169,6 +170,10 @@ async function loadBuiltinLister(agent: AgentId): Promise<SessionLister> {
     case 'step-code': {
       const mod = await import('../../adapters/step-code/src/index.ts');
       return (options) => mod.listStepCodeSessions(options);
+    }
+    case 'devin': {
+      const mod = await import('../../adapters/devin/src/index.ts');
+      return (options) => mod.listDevinSessions(options);
     }
   }
 }

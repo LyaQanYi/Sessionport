@@ -25,6 +25,7 @@ const HOME_KEY: Record<string, string> = {
   workbuddy: 'workbuddy',
   antigravity: 'antigravity',
   'step-code': 'stepCode',
+  devin: 'devin',
 };
 
 function Capability(props: { ok: boolean; label: string }) {

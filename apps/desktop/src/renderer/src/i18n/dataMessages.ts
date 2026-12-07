@@ -238,6 +238,23 @@ export const enLossMessages: Record<string, string> = {
   'workbuddy.subagent-empty-skipped': 'Empty subagent session had no writable events and was skipped',
   'workbuddy.source-undo': 'Content undone at the source was already removed in the IR; the target sees the post-undo context',
   'workbuddy.db-register-failed': 'Failed to update workbuddy.db index (does not affect the JSONL transcript file)',
+
+  'devin.cross-agent-import':
+    "The session came from another agent and was converted into Devin's SQLite message forest format",
+  'devin.reasoning-dropped':
+    'Source reasoning was dropped by default (pass --keep-thinking to keep plaintext reasoning as is_stale)',
+  'devin.thinking-marked-stale':
+    'Plaintext reasoning was preserved with is_stale:true and an empty signature for history display',
+  'devin.tool-normalized': "Tool calls were rewritten to Devin's native tools (disable with --raw-tools)",
+  'devin.tool-unmapped': 'Tool calls with no native equivalent in Devin kept their source tool names',
+  'devin.tool-result-synthesized':
+    'Tool calls without a matching result were given placeholder tool_result nodes so Devin can load cleanly',
+  'devin.orphan-tool-result': 'Orphan tool_result without a matching tool_call was downgraded to a user-side text node',
+  'devin.synthetic-user-dropped': 'Runtime-injected user messages (synthetic) were dropped to keep Devin context clean',
+  'devin.image-dropped': 'Image references cannot be written natively as Devin blobs; converted to text placeholders',
+  'devin.boundary-dropped': 'Conversation boundary events (fork/undo/compact/cancel) have no Devin node equivalent and were skipped',
+  'devin.subagent-dropped': 'Subagent sessions were not exported (enable --include-children to write subagent_heads chains)',
+  'devin.subagent-events-dropped': 'Subagent session events were not exported',
 };
 
 export const enNoticeMessages: Record<string, string> = {
@@ -427,4 +444,9 @@ export const enNoticeMessages: Record<string, string> = {
   'step-code.tool-without-result': 'Tool calls have no matching result (in progress or interrupted)',
   'step-code.orphan-tool-result': 'Orphan toolResult entries without a matching toolCall were kept',
   'step-code.subagents': 'Subagent sessions from the same project directory were attached as children',
+
+  'devin.bad-node-json': 'Unparseable message_nodes.chat_message rows were skipped',
+  'devin.system-skipped': 'Runtime-injected system context rows were skipped',
+  'devin.cache-keepalive-skipped': 'Prompt cache keepalive placeholder user rows were skipped',
+  'devin.unknown-role-skipped': 'Message nodes with an unrecognized role were skipped',
 };

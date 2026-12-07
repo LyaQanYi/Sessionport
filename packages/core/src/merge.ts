@@ -44,6 +44,7 @@ const TOOL_TARGETS = new Set<ToolRenderTarget>([
   'qoder-cn',
   'workbuddy',
   'step-code',
+  'devin',
 ]);
 
 function canonicalSort(value: unknown): unknown {

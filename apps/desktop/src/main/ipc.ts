@@ -48,6 +48,7 @@ const agentSchema = z.enum([
   'workbuddy',
   'antigravity',
   'step-code',
+  'devin',
 ]);
 
 const cwdRemapSchema = z.object({
@@ -203,7 +204,7 @@ const channelSchemas = {
   'app:capabilities': z.object({}).default({}),
   'app:paths': z.object({}).default({}),
   'app:doctor': z.object({ refresh: z.boolean().optional() }).default({}),
-  'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'qoderCn', 'workbuddy', 'antigravity', 'stepCode', 'registry']) }),
+  'app:openPath': z.object({ key: z.enum(['kimi', 'claude', 'claudeDesktop', 'commandCode', 'dsh', 'codex', 'opencode', 'cursor', 'qoder', 'qoderCn', 'workbuddy', 'antigravity', 'stepCode', 'devin', 'registry']) }),
   'official:list': z.object({}).default({}),
   'official:verify': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor']), cwd: z.string().optional(), title: z.string().optional() }),
   'official:open': z.object({ target: z.enum(['zcode', 'qoder', 'qoder-cn', 'codex', 'cursor', 'antigravity']) }),

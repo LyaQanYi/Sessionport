@@ -1,5 +1,5 @@
 /** renderer 侧的类型化 API（与主进程 services.ts 的 DTO 对齐） */
-export type AgentId = 'claude-code' | 'claude-desktop' | 'command-code' | 'dsh' | 'codex' | 'opencode' | 'kimi-code' | 'cursor' | 'qoder' | 'qoder-cn' | 'workbuddy' | 'antigravity' | 'step-code';
+export type AgentId = 'claude-code' | 'claude-desktop' | 'command-code' | 'dsh' | 'codex' | 'opencode' | 'kimi-code' | 'cursor' | 'qoder' | 'qoder-cn' | 'workbuddy' | 'antigravity' | 'step-code' | 'devin';
 
 export interface SessionRow {
   agent: AgentId;

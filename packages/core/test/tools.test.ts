@@ -285,6 +285,34 @@ test('classifyTool 与 renderTool：覆盖 Step Code 工具与双向归一', () 
 
   assert.equal(isNativeToolName('step-code', 'find'), true);
   assert.equal(isNativeToolName('step-code', 'edit'), true);
+
+  const devinFind = classifyTool('find_file_by_name', { pattern: '*.ts', path: 'packages' })!;
+  assert.deepEqual(devinFind, { kind: 'glob', pattern: '*.ts', path: 'packages' });
+  assert.deepEqual(renderTool('devin', devinFind), {
+    name: 'find_file_by_name',
+    input: { pattern: '*.ts', path: 'packages' },
+  });
+
+  const devinGrep = classifyTool('grep', { pattern: 'foo', path: 'src', glob_pattern: '*.ts', case_insensitive: true })!;
+  assert.deepEqual(devinGrep, { kind: 'grep', pattern: 'foo', path: 'src', glob: '*.ts', caseInsensitive: true });
+  assert.deepEqual(renderTool('devin', devinGrep), {
+    name: 'grep',
+    input: { pattern: 'foo', path: 'src', glob_pattern: '*.ts', case_insensitive: true },
+  });
+
+  const devinExec = classifyTool('exec', { command: 'pnpm test', workdir: '/repo', timeout: 5000 })!;
+  assert.deepEqual(devinExec, { kind: 'shell', command: 'pnpm test', cwd: '/repo', timeoutMs: 5000 });
+  assert.deepEqual(renderTool('claude-code', devinExec), {
+    name: 'Bash',
+    input: { command: 'pnpm test', timeout: 5000 },
+  });
+
+  assert.deepEqual(renderTool('devin', bashTool), {
+    name: 'exec',
+    input: { command: 'pnpm test', timeout: 5000 },
+  });
+  assert.equal(isNativeToolName('devin', 'exec'), true);
+  assert.equal(isNativeToolName('devin', 'find_file_by_name'), true);
 });
 
 test('classifyTool 与 renderTool：覆盖 Kimi Code 工具与双向归一', () => {

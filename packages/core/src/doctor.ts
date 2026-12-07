@@ -16,6 +16,10 @@ function joinFor(platform: NodeJS.Platform, ...parts: string[]): string {
   return platform === 'win32' ? win32.join(...parts) : posix.join(...parts);
 }
 
+function dirnameFor(platform: NodeJS.Platform, filePath: string): string {
+  return platform === 'win32' ? win32.dirname(filePath) : posix.dirname(filePath);
+}
+
 export type VerificationScope = 'resume' | 'structural' | 'handoff' | 'read-only';
 
 export type DriftStatus = 'match' | 'newer' | 'older' | 'unknown' | 'not-installed';
@@ -168,6 +172,14 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
     verifiedVersion: '1.0.0',
     verifiedLabel: '1.0.0',
     verifiedAt: '2026-12-01',
+    verificationScope: 'structural',
+  },
+  devin: {
+    agent: 'devin',
+    displayName: 'Devin',
+    verifiedVersion: '3000.15.14',
+    verifiedLabel: 'CLI 3000.15.14 / Desktop 3.15.14',
+    verifiedAt: '2026-12-07',
     verificationScope: 'structural',
   },
 };
@@ -393,6 +405,30 @@ export function defaultDataDirForAgent(
     case 'step-code': {
       const explicit = firstNonEmpty(env.SESSIONPORT_STEP_CODE_HOME, env.STEP_CODING_AGENT_DIR, env.STEPCODE_CONFIG_DIR);
       return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.stepcode');
+    }
+    case 'devin': {
+      const explicit = firstNonEmpty(env.SESSIONPORT_DEVIN_HOME);
+      if (explicit) {
+        const resolved = resolve(expandHome(explicit));
+        const lower = resolved.toLowerCase();
+        return lower.endsWith('.db') || lower.endsWith('.sqlite') ? dirnameFor(platform, resolved) : resolved;
+      }
+      const dbEnv = firstNonEmpty(env.CHISEL_SESSION_DB);
+      if (dbEnv) return dirnameFor(platform, resolve(expandHome(dbEnv)));
+      const dirEnv = firstNonEmpty(env.DEVIN_SESSIONS_DIR);
+      if (dirEnv) return resolve(expandHome(dirEnv));
+      if (platform === 'win32') {
+        const appData = firstNonEmpty(env.APPDATA) ?? joinFor(platform, home, 'AppData', 'Roaming');
+        const localAppData = firstNonEmpty(env.LOCALAPPDATA) ?? joinFor(platform, home, 'AppData', 'Local');
+        const candidates = [
+          joinFor(platform, appData, 'devin', 'cli'),
+          joinFor(platform, localAppData, 'devin', 'cli'),
+          joinFor(platform, home, '.local', 'share', 'devin', 'cli'),
+        ];
+        return candidates.find((dir) => exists(joinFor(platform, dir, 'sessions.db'))) ?? pickExisting(candidates);
+      }
+      const xdg = firstNonEmpty(env.XDG_DATA_HOME) ?? joinFor(platform, home, '.local', 'share');
+      return joinFor(platform, xdg, 'devin', 'cli');
     }
   }
 }
@@ -621,6 +657,30 @@ function probeRawHarness(agent: AgentId, deps: DoctorProbeDeps): ProbeResult | u
         probePackageJson(winProgramPkgCandidates(deps, ['StepCode', 'step-code']), deps) ??
         probeCliCandidates(posixAndWinCliPaths(deps, 'step'), deps, 'step')
       );
+
+    case 'devin': {
+      const localAppData = firstNonEmpty(deps.env.LOCALAPPDATA) ?? joinFor('win32', deps.homeDir, 'AppData', 'Local');
+      const cliBins = [
+        firstNonEmpty(deps.env.DEVIN_BIN),
+        ...(deps.platform === 'darwin'
+          ? [
+              '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin',
+              joinFor(deps.platform, deps.homeDir, 'Applications', 'Devin.app', 'Contents', 'Resources', 'app', 'extensions', 'windsurf', 'devin', 'bin', 'devin'),
+            ]
+          : []),
+        ...(deps.platform === 'win32'
+          ? [
+              joinFor('win32', localAppData, 'Programs', 'Devin', 'resources', 'app', 'extensions', 'windsurf', 'devin', 'bin', 'devin.exe'),
+            ]
+          : []),
+        ...posixAndWinCliPaths(deps, 'devin'),
+      ].filter((item): item is string => item !== undefined);
+      return (
+        probeCliCandidates(cliBins, deps, 'devin') ??
+        probeMacAppBundle(['Devin.app'], deps) ??
+        probePackageJson(winProgramPkgCandidates(deps, ['Devin']), deps)
+      );
+    }
   }
 }
 

@@ -14,6 +14,7 @@ const LOADERS: Record<AgentId, () => Promise<AgentAdapter>> = {
   'qoder-cn': async () => (await import('@sessionport/adapter-qoder')).qoderCnAdapter,
   'step-code': async () => (await import('@sessionport/adapter-step-code')).stepCodeAdapter,
   workbuddy: async () => (await import('@sessionport/adapter-workbuddy')).workbuddyAdapter,
+  devin: async () => (await import('@sessionport/adapter-devin')).devinAdapter,
 };
 
 export const READABLE_AGENTS: readonly AgentId[] = [
@@ -30,6 +31,7 @@ export const READABLE_AGENTS: readonly AgentId[] = [
   'workbuddy',
   'antigravity',
   'step-code',
+  'devin',
 ];
 
 export const WRITABLE_AGENTS: readonly AgentId[] = [
@@ -46,6 +48,7 @@ export const WRITABLE_AGENTS: readonly AgentId[] = [
   'workbuddy',
   'antigravity',
   'step-code',
+  'devin',
 ];
 
 /** 按 agent id 懒加载对应的 AgentAdapter；未知 id 返回 undefined */

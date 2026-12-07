@@ -17,6 +17,7 @@ export const HOME_TO_AGENT: Record<string, string> = {
   workbuddy: 'workbuddy',
   antigravity: 'antigravity',
   stepCode: 'step-code',
+  devin: 'devin',
 };
 
 /** agent id → 本机数据目录 key */
@@ -24,7 +25,7 @@ export const AGENT_TO_HOME: Record<string, string> = Object.fromEntries(
   Object.entries(HOME_TO_AGENT).map(([homeKey, agent]) => [agent, homeKey]),
 );
 
-export const ALL_AGENTS = ['claude-code', 'claude-desktop', 'codex', 'command-code', 'dsh', 'opencode', 'kimi-code', 'cursor', 'qoder', 'qoder-cn', 'workbuddy', 'antigravity', 'step-code'];
+export const ALL_AGENTS = ['claude-code', 'claude-desktop', 'codex', 'command-code', 'dsh', 'opencode', 'kimi-code', 'cursor', 'qoder', 'qoder-cn', 'workbuddy', 'antigravity', 'step-code', 'devin'];
 
 export function resolveEnabledAgents(detected: readonly string[], stored: readonly string[] | null): string[] {
   const base = stored ?? detected;

@@ -18,6 +18,7 @@
     "@sessionport/adapter-command-code": "workspace:*",
     "@sessionport/adapter-codex": "workspace:*",
     "@sessionport/adapter-cursor": "workspace:*",
+    "@sessionport/adapter-devin": "workspace:*",
     "@sessionport/adapter-dsh": "workspace:*",
     "@sessionport/adapter-kimi-code": "workspace:*",
     "@sessionport/adapter-opencode": "workspace:*",

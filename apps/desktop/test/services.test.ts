@@ -28,10 +28,10 @@ import {
 } from '../src/main/services.ts';
 
 test('capabilities：可读/可写 agent 列表', () => {
-  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort());
+  assert.deepEqual(readableAgents().sort(), ['antigravity', 'claude-code', 'claude-desktop', 'codex', 'command-code', 'cursor', 'devin', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort());
   assert.deepEqual(
     writableAgents().sort(),
-    ['antigravity', 'claude-code', 'claude-desktop', 'command-code', 'codex', 'cursor', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort(),
+    ['antigravity', 'claude-code', 'claude-desktop', 'command-code', 'codex', 'cursor', 'devin', 'dsh', 'kimi-code', 'opencode', 'qoder', 'qoder-cn', 'step-code', 'workbuddy'].sort(),
   );
 });
 
@@ -495,10 +495,10 @@ test('antigravity：桌面端 claude-code -> antigravity handoffOnly 迁移与 u
   }
 });
 
-test('getDoctorReport：返回全部 13 个 harness 的基线状态并支持缓存刷新', () => {
+test('getDoctorReport：返回全部 14 个 harness 的基线状态并支持缓存刷新', () => {
   const report = getDoctorReport({ sessionportVersion: '0.1.16', refresh: true });
   assert.equal(report.sessionportVersion, '0.1.16');
-  assert.equal(report.entries.length, 13);
+  assert.equal(report.entries.length, 14);
   for (const entry of report.entries) {
     assert.ok(entry.verifiedLabel.length > 0);
     assert.ok(['match', 'newer', 'older', 'unknown', 'not-installed'].includes(entry.status));
@@ -1206,6 +1206,181 @@ test('runImportFile：导出至 qoder 并启用 register + userDataDir 写入 ma
 
     const backup = listBackups(stateHome).find((entry) => entry.id === run.backupId);
     assert.ok(backup?.caveats.some((c) => c.includes('main.sqlite')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('devin：桌面端迁移、appendDelta merge-back 与 undo 不删 sessions.db 共享库', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-desktop-devin-'));
+  try {
+    const claudeId = 'f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f1f1';
+    const repoDir = join(dir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    const claudeHome = join(dir, 'claude-src');
+    const claudePath = join(claudeHome, 'projects', '-tmp-repo', claudeId + '.jsonl');
+    mkdirSync(dirname(claudePath), { recursive: true });
+    writeFileSync(
+      claudePath,
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          timestamp: '2026-12-07T02:00:00Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'user', content: 'Inspect package.json' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          timestamp: '2026-12-07T02:00:01Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'package.json', offset: 1, limit: 10 } }],
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'a1',
+          timestamp: '2026-12-07T02:00:02Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '{"name":"demo"}' }],
+          },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'u2',
+          timestamp: '2026-12-07T02:00:03Z',
+          cwd: repoDir,
+          sessionId: claudeId,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Done reading.' }] },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const stateHome = join(dir, 'state');
+    const devinHome = join(dir, 'devin-home');
+
+    // 1. claude-code -> devin 迁移 + 回读 + merge-back 回 Claude + undo 不删 sessions.db
+    const preview = await previewMigration('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'devin', {
+      stateHome,
+      home: devinHome,
+    });
+    assert.equal(preview.target, 'devin');
+    assert.ok(preview.losses.some((l) => l.code === 'devin.tool-normalized'));
+
+    const migrated = await runMigration('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'devin', {
+      stateHome,
+      home: devinHome,
+    });
+    assert.equal(migrated.target, 'devin');
+    const dbPath = migrated.paths[0]!;
+    assert.ok(existsSync(dbPath));
+
+    const readBack = await readSession('devin', { nativePath: dbPath, sessionId: migrated.sessionId });
+    assert.equal(readBack.agent, 'devin');
+    assert.ok(readBack.events.some((e) => e.kind === 'tool_call' && e.toolName === 'read'));
+
+    // 模拟在 Devin 续写一轮，再 merge-back 回 Claude Code
+    const db = new DatabaseSync(dbPath);
+    const sess = db.prepare('SELECT main_chain_id FROM sessions WHERE id = ?').get(migrated.sessionId) as { main_chain_id: number };
+    const maxRow = db.prepare('SELECT MAX(node_id) AS m FROM message_nodes WHERE session_id = ?').get(migrated.sessionId) as { m: number };
+    const uNode = maxRow.m + 1;
+    const aNode = maxRow.m + 2;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ins = db.prepare('INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at) VALUES (?, ?, ?, ?, ?)');
+    ins.run(migrated.sessionId, uNode, sess.main_chain_id, JSON.stringify({ message_id: 'du1', role: 'user', content: 'Continue in Devin', metadata: { is_user_input: true } }), nowSec);
+    ins.run(migrated.sessionId, aNode, uNode, JSON.stringify({ message_id: 'da1', role: 'assistant', content: 'Continued in Devin.' }), nowSec);
+    db.prepare('UPDATE sessions SET main_chain_id = ? WHERE id = ?').run(aNode, migrated.sessionId);
+    db.close();
+
+    const mbToClaude = await runMergeBack('claude-code', { nativePath: claudePath, sessionId: claudeId }, 'devin', {
+      stateHome,
+      home: claudeHome,
+      targetHome: devinHome,
+    });
+    assert.equal(mbToClaude.mergedEvents, 2);
+    assert.ok(readFileSync(claudePath, 'utf8').includes('Continued in Devin.'));
+
+    const undoneMb = await undoBackup(mbToClaude.backupId!, { stateHome });
+    assert.equal(undoneMb.opId, mbToClaude.backupId);
+    assert.equal(readFileSync(claudePath, 'utf8').includes('Continued in Devin.'), false);
+
+    // undo 迁往 devin 的记录只能回滚 registry，绝对不能删除共用的 sessions.db
+    const undoneMigrate = await undoBackup(migrated.backupId, { stateHome });
+    assert.equal(undoneMigrate.opId, migrated.backupId);
+    assert.equal(existsSync(dbPath), true);
+
+    // 2. 反向：devin -> claude-code -> Claude 续写 -> runMergeBack 走 appendDevinDelta 合回 sessions.db
+    const stateHome2 = join(dir, 'state2');
+    const migratedFromDevin = await runMigration('devin', { nativePath: dbPath, sessionId: migrated.sessionId }, 'claude-code', {
+      stateHome: stateHome2,
+      home: claudeHome,
+    });
+    const targetClaudeFile = migratedFromDevin.paths[0]!;
+    const lines = readFileSync(targetClaudeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { uuid?: string });
+    const tailUuid = lines[lines.length - 1]!.uuid!;
+    appendFileSync(
+      targetClaudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'c_new_1',
+          parentUuid: tailUuid,
+          timestamp: '2026-12-07T03:00:00Z',
+          cwd: repoDir,
+          sessionId: migratedFromDevin.sessionId,
+          message: { role: 'user', content: 'Follow up from Claude' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'c_new_2',
+          parentUuid: 'c_new_1',
+          timestamp: '2026-12-07T03:00:01Z',
+          cwd: repoDir,
+          sessionId: migratedFromDevin.sessionId,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Answer merged back to Devin.' }] },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mbIntoDevinPreview = await previewMergeBack(
+      'devin',
+      { nativePath: dbPath, sessionId: migrated.sessionId },
+      'claude-code',
+      { stateHome: stateHome2, home: devinHome, targetHome: claudeHome },
+    );
+    assert.equal(mbIntoDevinPreview.strategy, 'appendDelta');
+    assert.equal(mbIntoDevinPreview.deltaEvents, 2);
+
+    const mbIntoDevin = await runMergeBack(
+      'devin',
+      { nativePath: dbPath, sessionId: migrated.sessionId },
+      'claude-code',
+      { stateHome: stateHome2, home: devinHome, targetHome: claudeHome },
+    );
+    assert.equal(mbIntoDevin.strategy, 'appendDelta');
+    assert.equal(mbIntoDevin.mergedEvents, 2);
+
+    const devinAfterMb = await readSession('devin', { nativePath: dbPath, sessionId: migrated.sessionId });
+    assert.ok(devinAfterMb.events.some((e) => e.text?.includes('Answer merged back to Devin.')));
+
+    await undoBackup(mbIntoDevin.backupId!, { stateHome: stateHome2 });
+    assert.equal(existsSync(dbPath), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
