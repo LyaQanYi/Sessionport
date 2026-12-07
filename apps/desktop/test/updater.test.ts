@@ -240,6 +240,14 @@ describe('SHA256SUMS parsing & self-install capability', () => {
       evaluateSelfInstallCapability({ isPackaged: true, platform: 'darwin', execPath: '/Applications/Sessionport.app/Contents/MacOS/Sessionport' }),
       { supported: true, appBundlePath: '/Applications/Sessionport.app' },
     );
+    assert.deepEqual(
+      evaluateSelfInstallCapability({
+        isPackaged: true,
+        platform: 'darwin',
+        execPath: 'C:\\Temp\\sesp-upd-mac\\Applications\\Sessionport.app\\Contents\\MacOS\\Sessionport',
+      }),
+      { supported: true, appBundlePath: 'C:\\Temp\\sesp-upd-mac\\Applications\\Sessionport.app' },
+    );
   });
 
   it('extracts concise locale-specific release notes without first-launch boilerplate', () => {

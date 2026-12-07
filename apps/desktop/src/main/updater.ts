@@ -371,17 +371,18 @@ export function evaluateSelfInstallCapability(input: {
   if (input.platform !== 'darwin') {
     return { supported: false, reason: 'unsupported-platform' };
   }
-  if (input.execPath.includes('/AppTranslocation/')) {
+  const normalized = input.execPath.replaceAll('\\', '/');
+  if (normalized.includes('/AppTranslocation/')) {
     return { supported: false, reason: 'app-translocation' };
   }
-  if (input.execPath.startsWith('/Volumes/')) {
+  if (normalized.startsWith('/Volumes/')) {
     return { supported: false, reason: 'readonly-volume' };
   }
-  const match = /^(.*\.app)(?:\/Contents\/|$)/.exec(input.execPath);
+  const match = /^(.*\.app)(?:\/Contents\/|$)/.exec(normalized);
   if (!match?.[1]) {
     return { supported: false, reason: 'bundle-not-found' };
   }
-  return { supported: true, appBundlePath: match[1] };
+  return { supported: true, appBundlePath: input.execPath.slice(0, match[1].length) };
 }
 
 function cleanLocaleNoteBlock(rawSection: string): string | undefined {
