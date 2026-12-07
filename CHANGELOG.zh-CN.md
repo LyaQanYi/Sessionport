@@ -5,6 +5,25 @@
 本项目的所有重要变更均记录于此。格式参考
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)；当前处于 pre-1.0 阶段。
 
+## [0.1.23] — 2026-12-07
+
+npm：`sesport@0.1.23`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与
+Windows NSIS 安装包已附带于 GitHub Release `v0.1.23`。
+
+### 新增
+
+- **在桌面端（`设置 → 关于`）内置基于 GitHub Releases 的应用内更新器，并在发版流程新增 `SHA256SUMS.txt` 校验清单。**
+  - 在 `.github/workflows/release.yml` 中为全部桌面端安装包产物统一生成 `SHA256SUMS.txt` 并随 Release 一并上传。
+  - 新增 `apps/desktop/src/main/updater.ts`（零新增第三方运行时依赖），支持 **稳定版（Stable）/ 测试版（Beta）** 渠道选择且切回稳定版绝不强制降级，完整实现 SemVer 2.0.0 比较、平台与架构安装包匹配（含 macOS `x64` 不带 `-x64` 后缀的 `*-mac.zip`）、下载域名及每一跳重定向白名单校验与流式 SHA-256 摘要校验。
+  - 在目录可写的 macOS 正式 `.app` 安装环境中，下载 `.zip` 并依次通过 `SHA256SUMS.txt` 校验、`/usr/bin/ditto` 解压与 `/usr/bin/codesign --verify --deep --strict` 签名完整性校验后，通过位置参数执行 `.app` 原子替换并 `open -n` 重启；在开发模式、`/Volumes` 只读磁盘映像、App Translocation 或缺失 `SHA256SUMS.txt` 时安全降级为下载并打开 `.dmg` 安装包（哈希或签名不匹配则直接报错中止）。
+  - 在 Windows 端于存在 `SHA256SUMS.txt` 时校验安装包 SHA-256，随后分离拉起 NSIS `.exe` 安装程序并退出主进程。
+  - 打通 IPC 校验通道（`updater:check`、`updater:downloadAndInstall`、`updater:openRelease`、`updater:progress`）与「设置 → 关于」界面：包含 GitHub 仓库入口、版本徽标、检查更新按钮、双语发布说明裁剪预览、下载进度条、侧栏更新提示胶囊、更新渠道下拉框及默认严格关闭的 12 小时启动自动检查开关（`SESSIONPORT_SMOKE=1` 下自动禁止联网）。
+  - 补充离线单元测试 `apps/desktop/test/updater.test.ts`、架构决策记录 `docs/decisions/2026-12-07-desktop-self-update-without-developer-id.md` 并同步更新双语 README 桌面端章节。
+
+### 变更
+
+- **更新桌面端应用图标**（`apps/desktop/build/icon.icns`、`icon.ico`、`icon.png`，commit `d6a73f1`）并刷新 `v0.1.23` 桌面端截图。
+
 ## [0.1.22] — 2026-12-07
 
 npm：`sesport@0.1.22`（命令入口 `sesport` / `sesp` / `sessionport`）。macOS 桌面端 dmg/zip 与

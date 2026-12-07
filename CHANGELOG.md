@@ -5,6 +5,25 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are pre-1.0.
 
+## [0.1.23] — 2026-12-07
+
+npm: `sesport@0.1.23` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
+Windows NSIS setup exe attached to the `v0.1.23` GitHub release.
+
+### Added
+
+- **Add built-in GitHub Releases self-updater in Desktop (`Settings → About`) and `SHA256SUMS.txt` release manifest.**
+  - Added `.github/workflows/release.yml` generation of `SHA256SUMS.txt` across all desktop release artifacts prior to GitHub Release creation.
+  - Added `apps/desktop/src/main/updater.ts` (zero new third-party runtime dependencies) supporting `Stable` / `Beta` channel selection without forced downgrade, SemVer 2.0.0 ordering, platform/arch asset resolution (including macOS `x64` `*-mac.zip`), strict HTTPS host & redirect allowlist validation, and streaming SHA-256 verification.
+  - On packaged, writable macOS `.app` installs, extracts verified `.zip` updates with `/usr/bin/ditto`, verifies `/usr/bin/codesign --verify --deep --strict`, atomically swaps the `.app` bundle, and relaunches via `open -n`; cleanly falls back to downloading and opening `.dmg` installers when unpackaged, on `/Volumes`, under App Translocation, or when `SHA256SUMS.txt` is absent (SHA-256 or codesign mismatches abort immediately).
+  - On Windows, verifies SHA-256 when `SHA256SUMS.txt` is present, spawns the NSIS `.exe` installer detached, and exits cleanly for installation.
+  - Wired typed IPC allowlist (`updater:check`, `updater:downloadAndInstall`, `updater:openRelease`, `updater:progress`) and upgraded **Settings → About** with GitHub repository link, version badge, check-for-updates button, locale-aware release notes preview, live progress bar, sidebar update pill, `Stable` / `Beta` selector, and an opt-in 12-hour startup auto-check switch (**off by default**, suppressed in `SESSIONPORT_SMOKE=1`).
+  - Added offline unit tests in `apps/desktop/test/updater.test.ts`, ADR `docs/decisions/2026-12-07-desktop-self-update-without-developer-id.md`, and updated bilingual README Desktop sections.
+
+### Changed
+
+- **Update Desktop application icons** (`apps/desktop/build/icon.icns`, `icon.ico`, `icon.png`, commit `d6a73f1`) and refreshed `v0.1.23` Desktop screenshots.
+
 ## [0.1.22] — 2026-12-07
 
 npm: `sesport@0.1.22` (bins `sesport` / `sesp` / `sessionport`). Desktop macOS dmg/zip and
