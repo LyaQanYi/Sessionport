@@ -34,8 +34,10 @@ npm install -g sesport          # 命令：sesport / sesp / sessionport
 sesport inspect "kimi:./session_.../"
 ```
 
-桌面端单独以未签名的 macOS `.dmg`/`.zip` 或 Windows NSIS `.exe` 安装包分发（见 [releases 页面](https://github.com/LyaQanYi/Sessionport/releases)，或在 checkout 里跑
-`pnpm dist:desktop` / `pnpm dist:desktop:win`）。
+桌面端单独以 ad-hoc 签名（未经过 Apple 公证）的 macOS `.dmg`/`.zip` 或未签名 Windows NSIS `.exe` 安装包分发（见
+[releases 页面](https://github.com/LyaQanYi/Sessionport/releases)，或在 checkout 里跑
+`pnpm dist:desktop` / `pnpm dist:desktop:win`；macOS 15+ 首次打开需运行
+`xattr -cr /Applications/Sessionport.app` 或在系统设置中放行）。
 
 ## 快速开始
 
@@ -104,7 +106,7 @@ sesport undo
 | Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code 模式（`jsonl` + `local_*.json`）；Cowork 只读 | ✅ 结构 + entrypoint / 元数据校验 | Desktop（Code 读写） |
 | Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session`（矩阵，可选冒烟） | 1.86.1 |
 | DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 0.2.2-rc.1（format v4） |
-| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` | 0.167.0 |
+| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` + `app-server` | 0.174.0 |
 | opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
 
 > **平台支持状态**：Core、各适配器、CLI 与桌面端单测以及 Windows NSIS `.exe` 打包已在
@@ -230,8 +232,9 @@ pnpm --dir apps/desktop dist:dir   # 只产出未压缩 .app，更快
 cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 ```
 
-打包产物默认未签名（macOS 设为 `mac.identity: null`，Windows 为未签名 NSIS 安装包）：
-macOS 首次打开需要右键 → 打开，或执行 `xattr -dr com.apple.quarantine`；Windows 首次运行可能会弹出 SmartScreen 确认提示。
+打包产物默认不接入付费签名证书（macOS 保持 `mac.identity: null` 并通过 `afterPack` 补做深度 ad-hoc 签名、未做 Apple 公证；Windows 为未签名 NSIS 安装包）：
+macOS Sequoia（15+）已不再支持“右键 → 打开”直接绕过 Gatekeeper，拖入 `/Applications` 后请执行
+`xattr -cr /Applications/Sessionport.app`，或打开「系统设置 → 隐私与安全性」点击「仍要打开」；Windows 首次运行可能弹出 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
 
 当前界面包括：**会话**浏览页（支持多选批量打包导出 `.zip` 以及单条导出 `.ir.json`）、**阅读器**（IR 事件流、notices、单条导出 `.ir.json`、resume 命令，并可逐条点进 Claude Code 落盘的子代理会话）、**适配器**、**设置**和**迁移**页。
 迁移页提供统一的 `.ir.json` / `.zip` 导入入口，支持按会话勾选清单、交互式 `cwd` 路径前缀重映射（含已检测 `cwd` 快捷填充与目录选择器）、写入前 dry-run 损失预览，以及迁移前 harness 版本漂移告警。

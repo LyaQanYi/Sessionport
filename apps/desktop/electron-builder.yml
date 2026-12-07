@@ -13,6 +13,9 @@ files:
 
 asar: true
 npmRebuild: false
+# 未配置 Developer ID 时通过 afterPack 为 macOS 补做深度 ad-hoc 签名；
+# 保留 identity: null 以免自动匹配本机无关证书或在 PR 构建中被跳过
+afterPack: ./scripts/after-pack.cjs
 
 mac:
   category: public.app-category.developer-tools

@@ -37,8 +37,10 @@ npm install -g sesport          # commands: sesport / sesp / sessionport
 sesport inspect "kimi:./session_.../"
 ```
 
-The desktop app is distributed separately as an unsigned macOS `.dmg`/`.zip` or Windows NSIS `.exe` installer
-(see the [releases page](https://github.com/LyaQanYi/Sessionport/releases), or run `pnpm dist:desktop` / `pnpm dist:desktop:win` from a checkout).
+The desktop app is distributed separately as an ad-hoc signed (non-notarized) macOS `.dmg`/`.zip` or unsigned
+Windows NSIS `.exe` installer (see the [releases page](https://github.com/LyaQanYi/Sessionport/releases), or run
+`pnpm dist:desktop` / `pnpm dist:desktop:win` from a checkout; macOS 15+ requires `xattr -cr /Applications/Sessionport.app`
+or System Settings → Privacy & Security → Open Anyway).
 
 ## Quick start
 
@@ -107,7 +109,7 @@ sesport undo
 | Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code mode (`jsonl` + `local_*.json`); Cowork read-only | ✅ structural + entrypoint / metadata checks | Desktop (Code read/write) |
 | Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + desktop registration | ✅ `cmd -p --session` (matrix, opt-in smoke) | 1.86.1 |
 | DeepSeek Harness | ✅ multi-frame zstd event log | ✅ native workspace layout | ✅ headless load (matrix) | 0.2.2-rc.1 (format v4) |
-| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index registration | ✅ `codex exec resume` | 0.167.0 |
+| Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index registration | ✅ `codex exec resume` + `app-server` | 0.174.0 |
 | opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
 
 > **Platform status:** Core, adapter, CLI, and Desktop unit tests plus Windows NSIS `.exe` packaging pass on
@@ -249,9 +251,11 @@ pnpm --dir apps/desktop dist:dir   # unpacked .app only, faster
 cd apps/desktop && SESSIONPORT_SMOKE=1 ./node_modules/.bin/electron .
 ```
 
-The packaged apps are unsigned by default (`mac.identity: null` on macOS, unsigned NSIS installer on Windows):
-on macOS, first launch needs right-click → Open or `xattr -dr com.apple.quarantine`; on Windows, SmartScreen
-may prompt before allowing the installer to run.
+By default, macOS packages are deep ad-hoc signed via an `afterPack` hook (`mac.identity: null`, non-notarized)
+and Windows builds produce an unsigned NSIS installer: on macOS Sequoia (15+), right-click → Open no longer
+bypasses Gatekeeper, so after dragging `Sessionport.app` into `/Applications`, run
+`xattr -cr /Applications/Sessionport.app` or click **Open Anyway** in **System Settings → Privacy & Security**;
+on Windows, SmartScreen may prompt before allowing the installer to run (**More info → Run anyway**).
 
 Current screens: **Sessions** browser (all harnesses, with multi-select batch `.zip` export and single-session `.ir.json` export), **Reader** (IR events, notices, single-session `.ir.json` export, resume command, and sub-agent drill-down into e.g. Claude Code's on-disk sidecars), **Adapters**, **Settings**, and **Migrate**.
 Migrate supports unified `.ir.json` / `.zip` import with a per-session checklist, interactive `cwd` prefix remapping (detected `cwd` quick-fill and folder picker), dry-run loss preview before writing, and pre-migration harness version-drift warnings.

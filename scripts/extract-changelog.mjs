@@ -55,6 +55,24 @@ function resolvePreviousTag(tag) {
   }
 }
 
+const ZH_DESKTOP_NOTES = [
+  '### 桌面端首次打开说明（ad-hoc 签名 / 未公证）',
+  '',
+  '- **macOS（`.dmg` / `.zip`）**：安装包已做深度 ad-hoc 签名（`codesign --sign -`），但**未经过 Apple 公证（Notarization）**。从 GitHub 下载后会带有 `com.apple.quarantine` 隔离标记，且 **macOS Sequoia（15+）已不再支持「右键 → 打开」直接绕过 Gatekeeper**。将 `Sessionport.app` 拖入 `/Applications` 后，请按以下任一方式放行：',
+  '  - 在终端运行 `xattr -cr /Applications/Sessionport.app`（推荐，一键清除隔离标记）；',
+  '  - 或弹窗拦截后打开「系统设置 → 隐私与安全性」，滑到底部点击「仍要打开」。',
+  '- **Windows（`*-setup.exe`）**：未签名 NSIS 安装包。若弹出 Windows Defender SmartScreen 提示，请点击「更多信息 → 仍要运行」。',
+].join('\n');
+
+const EN_DESKTOP_NOTES = [
+  '### Desktop First-Launch Notes (Ad-hoc Signed / Non-Notarized)',
+  '',
+  '- **macOS (`.dmg` / `.zip`)**: Builds are deep ad-hoc signed (`codesign --sign -`) so bundle integrity checks pass, but are **not Apple-notarized**. Downloads carry `com.apple.quarantine`, and **macOS Sequoia (15+) no longer bypasses Gatekeeper via right-click → Open**. After dragging `Sessionport.app` into `/Applications`, allow launch via either method:',
+  '  - Run `xattr -cr /Applications/Sessionport.app` in Terminal (recommended);',
+  '  - Or after the Gatekeeper prompt, open **System Settings → Privacy & Security** and click **Open Anyway**.',
+  '- **Windows (`*-setup.exe`)**: Unsigned NSIS installer. If Windows Defender SmartScreen appears, click **More info → Run anyway**.',
+].join('\n');
+
 function main() {
   const parsed = parseArgs({
     args: process.argv.slice(2),
@@ -91,12 +109,12 @@ function main() {
 
   const blocks = [];
   if (zhSection && enSection) {
-    blocks.push(`## 简体中文\n\n${zhSection}`);
-    blocks.push(`## English\n\n${enSection}`);
+    blocks.push(`## 简体中文\n\n${zhSection}\n\n${ZH_DESKTOP_NOTES}`);
+    blocks.push(`## English\n\n${enSection}\n\n${EN_DESKTOP_NOTES}`);
   } else if (zhSection) {
-    blocks.push(`## 简体中文\n\n${zhSection}`);
+    blocks.push(`## 简体中文\n\n${zhSection}\n\n${ZH_DESKTOP_NOTES}`);
   } else if (enSection) {
-    blocks.push(`## English\n\n${enSection}`);
+    blocks.push(`## English\n\n${enSection}\n\n${EN_DESKTOP_NOTES}`);
   }
   blocks.push(`**Full Changelog**: ${compareUrl}`);
 
