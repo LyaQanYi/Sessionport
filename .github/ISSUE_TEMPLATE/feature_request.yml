@@ -1,0 +1,39 @@
+name: "功能建议 / Feature Request"
+description: "提出新功能、交互优化、IR 能力或文档改进建议 / Propose a new feature, UX improvement, or workflow enhancement"
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: scope
+    attributes:
+      label: "涉及范围 / Scope"
+      options:
+        - "CLI (sesport / sesp / sessionport)"
+        - "Desktop app UI / UX (桌面端界面与交互)"
+        - "IR / Losses / Sync / Merge-back / Archive (核心协议与归档能力)"
+        - "Desktop updater / Packaging / Docs (自更新、打包或文档)"
+        - "Other (其他)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "使用场景与痛点 / Problem & use case"
+      description: "你希望解决什么问题？当前流程有哪些不便？ / What workflow problem or limitation are you running into?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "期望方案 / Proposed solution"
+      description: "描述你期望的命令参数、界面交互或行为 / Describe the expected CLI flags, UI flow, or behavior"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "备选思路或补充参考（可选） / Alternatives & context (optional)"
+      description: "其他替代方案、相关产品参考或示意图 / Any workarounds, references, or mockups"

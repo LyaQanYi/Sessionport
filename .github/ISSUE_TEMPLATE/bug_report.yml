@@ -1,5 +1,5 @@
-name: Bug report
-description: Report a bug in Sessionport CLI or Desktop (includes environment diagnostics checklist)
+name: "Bug 反馈 / Bug Report"
+description: "反馈 Sessionport CLI 或桌面端的故障、报错或迁移异常 / Report a bug in Sessionport CLI or Desktop"
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -7,40 +7,57 @@ body:
     attributes:
       value: |
         > [!CAUTION]
-        > **Privacy notice:** Session logs often contain private prompts, source code, file paths, or API tokens.
-        > Do **NOT** paste raw conversation transcripts (`.jsonl`, `state.vscdb`, etc.) or unredacted local home paths.
-        > Use `sessionport doctor --report` — it strips user home paths and session content automatically.
+        > **隐私提醒 / Privacy notice:** 会话文件通常包含私密提示词、源码、本机路径或 API Token。请**不要**直接粘贴原始会话记录（`.jsonl`、`state.vscdb`、`sessions.db` 等）或未脱敏的本机家目录路径。
+        >
+        > Session logs often contain private prompts, source code, local paths, or API tokens. Do **NOT** paste raw conversation transcripts or unredacted home paths. Prefer `sesport doctor --report`, which strips home and session paths automatically.
 
   - type: dropdown
     id: surface
     attributes:
-      label: Where did this happen?
+      label: "出现问题的端 / Surface"
+      description: "问题发生在 CLI 还是桌面端？ / Where did this happen?"
       options:
-        - CLI (sesport / sessionport)
-        - Desktop app (macOS)
-        - Desktop app (Windows)
-        - Desktop app (from source)
+        - "CLI (sesport / sesp / sessionport)"
+        - "Desktop app (macOS)"
+        - "Desktop app (Windows)"
+        - "Desktop updater / installer (桌面端自动更新或安装包)"
+        - "Desktop app (from source / 源码运行)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "问题类别 / Area"
+      description: "选择最接近的功能模块 / Pick the closest subsystem"
+      options:
+        - "Migration & sync (push / sync / merge-back)"
+        - "Session list & reader / inspect (会话列表、阅读器或 inspect)"
+        - "Portable archive (.ir.json / .zip 导入导出)"
+        - "Backup & undo (备份与撤销回滚)"
+        - "Desktop UI / theme / i18n / updater (桌面界面或自更新)"
+        - "Install / packaging / CLI (安装、打包或命令行)"
+        - "Other (其他)"
     validations:
       required: true
 
   - type: input
     id: harness_pair
     attributes:
-      label: Source -> Target harness
-      description: Which harness(es) were involved (e.g. claude-code -> codex, or inspector/reader only)?
-      placeholder: "claude-code -> codex"
-    validations:
-      required: true
+      label: "涉及的 Harness（可选） / Source -> Target harness (optional)"
+      description: "若涉及会话读写或迁移，请填写源端与目标端 / Fill in source and/or target harness if applicable"
+      placeholder: "claude-code -> codex / devin -> codex / Desktop only"
 
   - type: textarea
-    id: doctor_report
+    id: environment
     attributes:
-      label: Output of `sesport doctor --report`
-      description: Run `npx sesport doctor --report` (or `sessionport doctor --report`) and paste the Markdown output below.
+      label: "环境信息 / Environment (`sesport doctor --report`)"
+      description: "推荐运行 `npx sesport doctor --report` 或 `sesport doctor --report` 并粘贴输出；若仅使用桌面端，请填写「设置 -> 关于」中的版本号、操作系统及 Electron 版本。"
       placeholder: |
         ### Environment
-        - Sessionport: 0.1.15
+        - Sessionport: 0.1.23
         - Node: v24.x.x
+        - OS: macOS 15 arm64 / Windows 11 x64
         ...
     validations:
       required: true
@@ -48,21 +65,21 @@ body:
   - type: textarea
     id: description
     attributes:
-      label: What happened vs. what you expected?
-      description: Describe the issue, reproduction steps, and the error message or target app symptom.
+      label: "现象与复现步骤 / What happened & steps to reproduce"
+      description: "请描述实际行为、期望行为、复现步骤及完整报错信息 / Describe actual vs. expected behavior, repro steps, and error messages"
     validations:
       required: true
 
   - type: textarea
     id: redacted_details
     attributes:
-      label: Redacted notices / losses / inspect summary (optional)
-      description: Paste `notices` or `losses` codes/messages if relevant (redact any private repo or user paths first).
+      label: "脱敏后的 losses / notices / verify 输出（可选） / Redacted diagnostics (optional)"
+      description: "如相关，可粘贴脱敏后的 `losses`、`notices`、`verify` 结果或截图 / Paste redacted `losses`, `notices`, `verify` output, or screenshots"
 
   - type: checkboxes
     id: privacy_confirm
     attributes:
-      label: Privacy check
+      label: "隐私确认 / Privacy check"
       options:
-        - label: I confirm I removed all raw conversation transcripts, credentials, and private paths.
+        - label: "我确认已移除全部原始对话内容、密钥凭证与隐私路径 / I confirm I removed all raw conversation transcripts, credentials, and private paths."
           required: true

@@ -1,54 +1,84 @@
-name: Format drift / New harness
-description: Report a harness format change after an upstream update, or request a new harness adapter
-title: "[Adapter]: "
-labels: ["adapter"]
+name: "客户端格式漂移 / Format Drift"
+description: "已支持的 Agent 升级后无法读取、写入、索引或恢复会话 / Report a format or path change in an existing harness"
+title: "[Drift]: "
+labels: ["bug", "adapter"]
 body:
   - type: markdown
     attributes:
       value: |
         > [!CAUTION]
-        > **Privacy notice:** Never upload real user sessions or credentials. Provide anonymized synthetic/minimal schema samples only.
+        > **隐私提醒 / Privacy notice:** 请勿上传真实用户会话或凭证，仅提供脱敏或最小化的合成数据结构样本。
+        >
+        > Never upload real user sessions or credentials. Provide anonymized synthetic/minimal schema samples only.
 
   - type: dropdown
-    id: request_kind
+    id: harness
     attributes:
-      label: Request type
+      label: "受影响的 Harness / Affected harness"
+      description: "选择出现格式变化或路径不匹配的现有适配器 / Select the existing harness adapter"
       options:
-        - Upstream format drift (existing harness stopped loading/reading)
-        - New harness adapter request
-        - Windows / Linux path discovery mismatch
+        - "claude-code (Claude Code)"
+        - "claude-desktop (Claude Desktop)"
+        - "codex (Codex)"
+        - "opencode (opencode)"
+        - "kimi-code (Kimi Code)"
+        - "command-code (Command Code)"
+        - "dsh (DeepSeek Harness)"
+        - "cursor (Cursor)"
+        - "qoder (Qoder)"
+        - "qoder-cn (Qoder CN)"
+        - "workbuddy (WorkBuddy)"
+        - "antigravity (Antigravity)"
+        - "step-code (Step Code)"
+        - "devin (Devin CLI / Desktop)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: "变化类型 / Symptom"
+      options:
+        - "Read / list failed (无法发现或读取会话)"
+        - "Write / native resume failed (写入后目标端不可见或无法恢复)"
+        - "Path discovery mismatch (Windows / macOS / Linux 默认目录路径变化)"
+        - "Subagents / tools / metadata regression (子代理、工具归一或元数据异常)"
     validations:
       required: true
 
   - type: input
     id: harness_version
     attributes:
-      label: Harness name & exact version
-      description: Include the harness name and its version (`--version` or App About dialog).
-      placeholder: "Codex 0.172.0 / Cursor 3.32.10"
+      label: "上游客户端精确版本 / Exact harness version"
+      description: "填写 `--version` 输出或桌面端关于页版本号 / Include `--version` output or the app's About version"
+      placeholder: "Codex 0.174.0 / Claude Code 2.1.337 / Devin 3000.15.14"
     validations:
       required: true
 
   - type: textarea
     id: doctor_report
     attributes:
-      label: Output of `sesport doctor --report`
-      description: Helps us compare your local version against the last verified baseline.
+      label: "`sesport doctor --report` 输出 / Output of `sesport doctor --report`"
+      description: "用于对比你本机安装版本与当前验证基线（已自动脱敏路径） / Compares your installed version against our verified baseline"
+      placeholder: |
+        ### Environment
+        - Sessionport: 0.1.23
+        ...
     validations:
       required: true
 
   - type: textarea
     id: schema_sample
     attributes:
-      label: Observed format change / minimal redacted structure
-      description: What file path layout, JSON keys, sqlite schema, or CLI behavior changed? Paste only synthetic/redacted structure samples.
+      label: "观测到的格式或路径变化 / Observed format or path change"
+      description: "说明目录布局、JSON 字段、SQLite 表/列或 CLI 行为发生了哪些变化，可附最小脱敏样本 / Describe changed files, JSON keys, SQLite schema, or CLI behavior with a minimal redacted sample"
     validations:
       required: true
 
   - type: checkboxes
     id: privacy_confirm
     attributes:
-      label: Privacy check
+      label: "隐私确认 / Privacy check"
       options:
-        - label: I confirm this report contains no personal data, tokens, or real conversation contents.
+        - label: "我确认本反馈不含任何个人数据、密钥或真实对话内容 / I confirm this report contains no personal data, tokens, or real conversation contents."
           required: true

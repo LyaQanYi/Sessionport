@@ -1,0 +1,65 @@
+name: "新适配器请求 / New Harness Request"
+description: "申请支持新的 AI 编程助手（CLI 或桌面端） / Request support for a new AI coding-agent harness"
+title: "[Adapter]: "
+labels: ["enhancement", "adapter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!NOTE]
+        > Sessionport 坚持**本地优先、零遥测**：适配器通过读写客户端本地会话存储（JSONL / JSON / SQLite / LevelDB 等）实现无损转换。请勿在 Issue 中粘贴真实对话内容或密钥。
+        >
+        > Sessionport is local-first with zero telemetry. New adapters rely on local on-disk session stores. Never paste real conversations or credentials.
+
+  - type: input
+    id: harness_name
+    attributes:
+      label: "目标工具名称与官网链接 / Harness name & link"
+      description: "请提供产品名称及官网 / 仓库链接 / Provide the agent name and official website or repository URL"
+      placeholder: "Example Agent CLI (https://example.dev)"
+    validations:
+      required: true
+
+  - type: input
+    id: harness_version
+    attributes:
+      label: "当前版本与系统（可选） / Version & OS (optional)"
+      placeholder: "v1.2.3 on macOS arm64 / Windows 11"
+
+  - type: dropdown
+    id: desired_scope
+    attributes:
+      label: "期望支持范围 / Desired support level"
+      options:
+        - "Read + Write + Native resume (双向读写并支持原生恢复)"
+        - "Read-only first (先支持读取与导出到其他端)"
+        - "Official handoff / context import (官方交接或上下文导入)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: storage_details
+    attributes:
+      label: "本地会话存储路径与恢复方式 / Local storage paths & resume behavior"
+      description: "如果已知，请列出 macOS / Windows / Linux 下的会话存储路径、文件类型（JSONL / SQLite 等）以及恢复命令 / Share known disk paths, storage format, and resume command if any"
+      placeholder: |
+        - macOS: ~/.example/sessions/
+        - Windows: %APPDATA%\example\sessions\
+        - Format: JSONL / SQLite
+        - Resume: example --resume <session-id>
+    validations:
+      required: true
+
+  - type: textarea
+    id: schema_sample
+    attributes:
+      label: "最小脱敏结构样例或文档链接（可选） / Minimal synthetic schema or docs link (optional)"
+      description: "请只提供构造的脱敏字段示例或公开文档链接 / Synthetic redacted sample or public documentation only"
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: "隐私确认 / Privacy check"
+      options:
+        - label: "我确认已移除全部真实对话记录、密钥凭证与私人路径 / I confirm no real conversation transcripts, tokens, or private paths are included."
+          required: true
