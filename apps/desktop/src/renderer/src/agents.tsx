@@ -35,7 +35,7 @@ export const AGENT_META: Record<string, AgentMeta> = {
   'command-code': { label: 'Command Code', short: 'Command', icon: CommandCodeIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
   dsh: { label: 'DeepSeek Harness', short: 'DSH', icon: DeepSeekIcon, tile: OFFICIAL_TILE, dot: 'bg-[#4D6BFE]' },
   codex: { label: 'Codex', short: 'Codex', icon: CodexIcon, tile: OFFICIAL_TILE, dot: 'bg-[#7A9DFF]' },
-  opencode: { label: 'opencode', short: 'opencode', icon: OpenCodeIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
+  opencode: { label: 'OpenCode', short: 'OpenCode', icon: OpenCodeIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
   cursor: { label: 'Cursor', short: 'Cursor', icon: CursorIcon, tile: OFFICIAL_TILE, dot: 'bg-fg-2' },
   qoder: { label: 'Qoder', short: 'Qoder', icon: QoderIcon, tile: OFFICIAL_TILE, dot: 'bg-[#2ADB5C]' },
   'qoder-cn': { label: 'Qoder CN', short: 'Qoder CN', icon: QoderIcon, tile: OFFICIAL_TILE, dot: 'bg-[#2ADB5C]' },

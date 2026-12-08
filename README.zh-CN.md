@@ -10,9 +10,9 @@
 在 Kimi Code 里开始的对话，可以变成 Claude Code 里能用 `/resume` 接着聊的原生会话。
 不是粘贴转录，也不是注入一段摘要：目标 CLI 会像对待自己的会话一样把它加载起来。
 
-> **状态：alpha。** 十四个适配器——**14 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`command-code`、
-> `dsh`、`codex`、`opencode`、`kimi-code`、`cursor`、`qoder`、`qoder-cn`、`step-code`、`workbuddy`、`devin`（读写），以及
-> `antigravity`（原生读取 + 官方安全上下文交接写入）；任意 harness 均可导出/导入可移植的 `.ir.json` 单会话文件与 `.zip` 批量归档。每次导出都会明确列出丢了什么。
+> **状态：alpha。** 十四个适配器——**14 家全部支持读写**：`claude-code`、`claude-desktop`（Code 读写 / Cowork 只读）、`codex`、`cursor`、
+> `antigravity`（原生读取 + 官方安全上下文交接写入）、`opencode`、`devin`（读写）、`kimi-code`、`dsh`、`qoder`、`qoder-cn`、
+> `workbuddy`、`command-code`、`step-code`；任意 harness 均可导出/导入可移植的 `.ir.json` 单会话文件与 `.zip` 批量归档。每次导出都会明确列出丢了什么。
 > 设计说明：[DESIGN.md](./DESIGN.md)。格式研究：[research/](./research/)。更新日志：[CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（[English](./CHANGELOG.md)）。
 
 ## 为什么
@@ -94,20 +94,20 @@ sesport undo
 
 | Agent | 读 | 写 | Resume 验证 | 验证版本 |
 |---|---|---|---|---|
-| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 会话目录 + `--register` 索引 | ✅ 离线 CLI `session list / fork / export` 冒烟 | CLI 2.8.1 / format v2 |
-| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ 新建 composer + headers | ✅ app 内可见；原生工具卡片（含 read）+ 编辑 diff（2026-10-30 CDP 验证） | 3.27.22 |
-| Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI 加载 | CLI 1.1.103 |
-| Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents`（矩阵） | CLI 1.1.75-hotfix.1 |
-| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` 注册 | ✅ 结构校验 + 原生 CLI `--export` 加载冒烟 | 1.0.0 |
-| Devin | ✅ `~/.local/share/devin/cli/sessions.db`（CLI 与 Desktop 共用） | ✅ `sessions` + `message_nodes` 森林 + `subagent_heads` | ✅ 结构校验 + `devin acp session/load` 冒烟 | CLI 3000.15.14 / Desktop 3.15.14 |
-| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + 子代理 + `--register` `workbuddy.db` | ✅ 结构校验 + 往返读写 + `--register` 冒烟 | 5.11.3 |
-| Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ 降级上下文交接（`.md` + `.ir.json` + 可选 `CreateConversation` API） | ⚠️ 官方安全交接入口（App/IDE + `agy` CLI；不支持 `merge-back`） | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL 会话文件 | ✅ `claude --resume` TUI（矩阵） | CLI 2.1.312 |
 | Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code 模式（`jsonl` + `local_*.json`）；Cowork 只读 | ✅ 结构 + entrypoint / 元数据校验 | Desktop（Code 读写） |
-| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session`（矩阵，可选冒烟） | 1.86.1 |
-| DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 0.2.2-rc.1（format v4） |
 | Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index 注册 | ✅ `codex exec resume` + `app-server` | 0.174.0 |
-| opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ 新建 composer + headers | ✅ app 内可见；原生工具卡片（含 read）+ 编辑 diff（2026-10-30 CDP 验证） | 3.27.22 |
+| Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ 降级上下文交接（`.md` + `.ir.json` + 可选 `CreateConversation` API） | ⚠️ 官方安全交接入口（App/IDE + `agy` CLI；不支持 `merge-back`） | App 2.35.2 / CLI |
+| OpenCode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+| Devin | ✅ `~/.local/share/devin/cli/sessions.db`（CLI 与 Desktop 共用） | ✅ `sessions` + `message_nodes` 森林 + `subagent_heads` | ✅ 结构校验 + `devin acp session/load` 冒烟 | CLI 3000.15.14 / Desktop 3.15.14 |
+| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 会话目录 + `--register` 索引 | ✅ 离线 CLI `session list / fork / export` 冒烟 | CLI 2.8.1 / format v2 |
+| DeepSeek Harness | ✅ 多帧 zstd 事件日志 | ✅ 原生 workspace 布局 | ✅ 无头加载（矩阵） | 0.2.2-rc.1（format v4） |
+| Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI 加载 | CLI 1.1.103 |
+| Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + 子代理 + `--register` `main.sqlite`（workspaces / chat_sessions / v2 messages） | ✅ Qoder SDK `listSessions/listSubagents`（矩阵） | CLI 1.1.75-hotfix.1 |
+| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + 子代理 + `--register` `workbuddy.db` | ✅ 结构校验 + 往返读写 + `--register` 冒烟 | 5.11.3 |
+| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + 桌面端注册 | ✅ `cmd -p --session`（矩阵，可选冒烟） | 1.86.1 |
+| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` 注册 | ✅ 结构校验 + 原生 CLI `--export` 加载冒烟 | 1.0.0 |
 
 > **平台支持状态**：Core、各适配器、CLI 与桌面端单测以及 Windows NSIS `.exe` 打包已在
 > `windows-latest` CI 通过；在真实 Windows 环境下对应客户端的实机 `--resume` 验证仍有待补充。

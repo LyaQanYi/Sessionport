@@ -96,7 +96,7 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
   },
   opencode: {
     agent: 'opencode',
-    displayName: 'opencode',
+    displayName: 'OpenCode',
     verifiedVersion: '1.19.5',
     verifiedLabel: '1.19.5',
     verifiedAt: '2026-11-09',

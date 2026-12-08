@@ -11,10 +11,10 @@ A conversation started in Kimi Code becomes a Claude Code session you can `/resu
 Not a pasted transcript, not a summarized context blob: a native session the target CLI loads by itself.
 
 > **Status: alpha.** Fourteen adapters — **all 14 readable and writable**: `claude-code`,
-> `claude-desktop` (Code read/write, Cowork read-only), `command-code`, `dsh`, `codex`, `opencode`,
-> `kimi-code`, `cursor`, `qoder`, `qoder-cn`, `step-code`, `workbuddy`, `devin` (read/write), and
-> `antigravity` (native read + official degraded context handoff write). Any harness can also export/import
-> portable `.ir.json` files and `.zip` batch archives. Every export prints exactly what it lost.
+> `claude-desktop` (Code read/write, Cowork read-only), `codex`, `cursor`,
+> `antigravity` (native read + official degraded context handoff write), `opencode`, `devin` (read/write),
+> `kimi-code`, `dsh`, `qoder`, `qoder-cn`, `workbuddy`, `command-code`, and `step-code`.
+> Any harness can also export/import portable `.ir.json` files and `.zip` batch archives. Every export prints exactly what it lost.
 > Design notes: [DESIGN.md](./DESIGN.md). Format research: [research/](./research/). Changelog: [CHANGELOG.md](./CHANGELOG.md).
 
 ## Why
@@ -97,20 +97,20 @@ sesport undo
 
 | Agent | Read | Write | Resume verified | Against |
 |---|---|---|---|---|
-| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 session dir + `--register` index | ✅ offline CLI `session list / fork / export` smoke | CLI 2.8.1 / format v2 |
-| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ new composer + headers | ✅ app-visible; native tool cards incl. read + edit diff (CDP-verified 2026-10-30) | 3.27.22 |
-| Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI load | CLI 1.1.103 |
-| Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` (matrix) | CLI 1.1.75-hotfix.1 |
-| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` registration | ✅ structural + native CLI `--export` load smoke | 1.0.0 |
-| Devin | ✅ `~/.local/share/devin/cli/sessions.db` (shared by CLI & Desktop) | ✅ `sessions` + `message_nodes` forest + `subagent_heads` | ✅ structural + `devin acp session/load` smoke | CLI 3000.15.14 / Desktop 3.15.14 |
-| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + subagents + `--register` `workbuddy.db` | ✅ structural + roundtrip + `--register` smoke | 5.11.3 |
-| Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ degraded context handoff (`.md` + `.ir.json` + optional `CreateConversation` API) | ⚠️ official starter handoff (`App/IDE` + `agy` CLI; no `merge-back`) | App 2.35.2 / CLI |
 | Claude Code | ✅ `~/.claude/projects/**/*.jsonl` | ✅ JSONL session files | ✅ `claude --resume` TUI (matrix) | CLI 2.1.312 |
 | Claude Desktop | ✅ `claude-code-sessions` + Cowork `local-agent-mode-sessions` | ✅ Code mode (`jsonl` + `local_*.json`); Cowork read-only | ✅ structural + entrypoint / metadata checks | Desktop (Code read/write) |
-| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + desktop registration | ✅ `cmd -p --session` (matrix, opt-in smoke) | 1.86.1 |
-| DeepSeek Harness | ✅ multi-frame zstd event log | ✅ native workspace layout | ✅ headless load (matrix) | 0.2.2-rc.1 (format v4) |
 | Codex | ✅ `sessions/**/rollout-*.jsonl` | ✅ + `threads` / index registration | ✅ `codex exec resume` + `app-server` | 0.174.0 |
-| opencode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+| Cursor | ✅ `state.vscdb` composerData/bubbleId | ✅ new composer + headers | ✅ app-visible; native tool cards incl. read + edit diff (CDP-verified 2026-10-30) | 3.27.22 |
+| Antigravity | ✅ `brain/*/logs/transcript_full.jsonl` + `conversation_summaries.db` | ⚠️ degraded context handoff (`.md` + `.ir.json` + optional `CreateConversation` API) | ⚠️ official starter handoff (`App/IDE` + `agy` CLI; no `merge-back`) | App 2.35.2 / CLI |
+| OpenCode | ✅ `opencode export` JSON | ✅ `opencode import` | ✅ `opencode run --session` | 1.19.5 |
+| Devin | ✅ `~/.local/share/devin/cli/sessions.db` (shared by CLI & Desktop) | ✅ `sessions` + `message_nodes` forest + `subagent_heads` | ✅ structural + `devin acp session/load` smoke | CLI 3000.15.14 / Desktop 3.15.14 |
+| Kimi Code | ✅ `state.json` + `agents/*/wire.jsonl` | ✅ v2 session dir + `--register` index | ✅ offline CLI `session list / fork / export` smoke | CLI 2.8.1 / format v2 |
+| DeepSeek Harness | ✅ multi-frame zstd event log | ✅ native workspace layout | ✅ headless load (matrix) | 0.2.2-rc.1 (format v4) |
+| Qoder | ✅ `~/.qoder/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` + Desktop 0.6.1 UI load | CLI 1.1.103 |
+| Qoder CN | ✅ `~/.qoder-cn/projects/*.jsonl` | ✅ transcript JSONL + subagents + `--register` `main.sqlite` (workspaces / chat_sessions / v2 messages) | ✅ Qoder SDK `listSessions/listSubagents` (matrix) | CLI 1.1.75-hotfix.1 |
+| WorkBuddy | ✅ `~/.workbuddy/projects/*.jsonl` | ✅ OpenAI Responses JSONL + subagents + `--register` `workbuddy.db` | ✅ structural + roundtrip + `--register` smoke | 5.11.3 |
+| Command Code | ✅ `projects/<slug>/<uuid>.jsonl` | ✅ + desktop registration | ✅ `cmd -p --session` (matrix, opt-in smoke) | 1.86.1 |
+| Step Code | ✅ `~/.stepcode/agent/sessions/--<cwd>--/*.jsonl` | ✅ v3 JSONL + `web-workspaces.json` registration | ✅ structural + native CLI `--export` load smoke | 1.0.0 |
 
 > **Platform status:** Core, adapter, CLI, and Desktop unit tests plus Windows NSIS `.exe` packaging pass on
 > `windows-latest` CI; live native `--resume` checks against installed Windows harnesses remain to be

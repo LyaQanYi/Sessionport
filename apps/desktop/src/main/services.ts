@@ -2006,7 +2006,7 @@ export function pathsInfo(): PathsInfo {
     commandCode: { label: 'Command Code', path: join(home, '.commandcode') },
     dsh: { label: 'DeepSeek Harness', path: join(home, '.dsh') },
     codex: { label: 'Codex', path: join(home, '.codex') },
-    opencode: { label: 'opencode', path: opencodeDataPath() },
+    opencode: { label: 'OpenCode', path: opencodeDataPath() },
     cursor: { label: 'Cursor', path: cursorDataPath() },
     qoder: { label: 'Qoder', path: qoderDataPath('qoder') },
     qoderCn: { label: 'Qoder CN', path: qoderDataPath('qoder-cn') },

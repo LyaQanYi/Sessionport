@@ -20,7 +20,7 @@ body:
         - "claude-code (Claude Code)"
         - "claude-desktop (Claude Desktop)"
         - "codex (Codex)"
-        - "opencode (opencode)"
+        - "opencode (OpenCode)"
         - "kimi-code (Kimi Code)"
         - "command-code (Command Code)"
         - "dsh (DeepSeek Harness)"

@@ -136,7 +136,7 @@ export const enLossMessages: Record<string, string> = {
 
   'opencode.injected-message-dropped': 'Target-injected messages (runtime context/skill listings, etc.) were dropped',
   'opencode.image-part-flattened': 'Image parts keep only an [image: ref] text reference; no inline image data',
-  'opencode.model-not-migrated': 'Source model binding was not migrated by design; opencode will use its own default model',
+  'opencode.model-not-migrated': 'Source model binding was not migrated by design; OpenCode will use its own default model',
   'opencode.opaque-reasoning-dropped': 'Source reasoning is encrypted and was dropped',
   'opencode.orphan-tool-result': 'Orphan tool_result (no matching call) was dropped',
   'opencode.boundary-dropped': 'Conversation boundary events were not mapped into the opencode export format',
