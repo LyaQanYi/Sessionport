@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import {
@@ -21,6 +21,7 @@ import {
   eventKindCounts,
   findRef,
   formatDoctorMarkdownReport,
+  isLoopbackUrl,
   isZipBuffer,
   latestUndoableRecord,
   listAllSessions,
@@ -32,6 +33,7 @@ import {
   planMergeBack,
   planSync,
   probeHarnessVersion,
+  readFileHead,
   runDoctor,
   saveRegistry,
   sessionportHome,
@@ -39,6 +41,7 @@ import {
   sourceKeyOf,
   upsertRef,
   validateIrBundle,
+  writeFileAtomic,
 } from '@sessionport/core';
 import type {
   AdapterWriteOutcome,
@@ -64,13 +67,15 @@ const USAGE = [
   'Sessionport — 在 AI 编程 agent 之间搬运会话',
   '',
   '用法:',
-  '  sessionport inspect <source>',
-  '  sessionport export <source> [--out session.ir.json]   # 导出可移植 IR 文件（等同 pull）',
+  '  sessionport --version | -v                             # 查看版本号',
+  '  sessionport [<command>] --help | -h                    # 查看帮助',
+  '  sessionport inspect <source> [--json]',
+  '  sessionport export <source> [--out session.ir.json|backup.zip] [--json]  # 导出可移植 IR 或 .zip 归档（等同 pull）',
   '  sessionport export --all|--agent <agent> [--cwd <dir>] [--limit <n>] --out <backup.zip|dir>',
   '                        批量导出多条会话为 .zip 压缩包或归档目录（含 manifest.json + *.ir.json）',
-  '  sessionport pull <source> [--out ir.json]',
+  '  sessionport pull <source> [--out ir.json|backup.zip] [--json]',
   '  sessionport push <source|archive.zip|dir> --to <agent> [options]  # 支持任意 harness 源、.ir.json、.zip 或批量目录',
-  '  sessionport sync <source|archive.zip|dir> --to <agent> [options]  # 安全重推：不覆盖目标端新增内容',
+  '  sessionport sync <source|archive.zip|dir> --to <agent> [options]  # 安全重推：不覆盖目标端新增内容（支持 --json）',
   '  sessionport merge-back <source> --from <agent> [options]',
   '                        把目标端续写出来的新轮次增量合并回源会话（默认无损尾部追加）',
   '  sessionport undo [<opId>] [--list] [--dry-run] [--state <dir>]',
@@ -81,7 +86,7 @@ const USAGE = [
   '  sessionport list [--agent <agent>] [--limit <n>] [--json]',
   '  sessionport doctor [--agent <agent>] [--json] [--report]',
   '                        探测本机各 harness 版本、检查与已验证基线的漂移（--report 输出脱敏 Markdown）',
-  '  sessionport import --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--verify]',
+  '  sessionport import --into <zcode|qoder|qoder-cn|codex> <source> [--open] [--verify] [--json]',
   '                        复用目标 app 自带的官方会话导入（准备源 + 引导 + 事后验证）',
   '',
   '<source> 形式:',
@@ -98,7 +103,7 @@ const USAGE = [
   '  workbuddy:<路径|id>    WorkBuddy transcript（~/.workbuddy/projects/...）',
   '  step-code:<路径|id>    Step Code 会话（~/.stepcode/agent/sessions/--...--/*.jsonl）',
   '  devin:<id|db#id>       Devin CLI / Desktop 会话（~/.local/share/devin/cli/sessions.db）',
-  '  antigravity:<路径|id>  Antigravity 对话（~/.gemini/antigravity/brain/...，兼容 agy CLI，只读）',
+  '  antigravity:<路径|id>  Antigravity 对话（~/.gemini/antigravity/brain/...，兼容 agy CLI；读/交接写）',
   '  <ir.json>              已有 IR 文件',
   '  <archive.zip|目录>     Sessionport 批量导出归档（.zip 或包含 manifest.json / *.ir.json 的目录）',
   '  <无前缀目录/文件>      按结构自动识别',
@@ -107,7 +112,7 @@ const USAGE = [
   '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  qoder-cn  |  workbuddy  |  step-code  |  devin  |  antigravity (上下文交接)',
   '',
   '通用选项:',
-  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；devin: ~/.local/share/devin/cli；antigravity: ~/.gemini/antigravity）',
+  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；codex: ~/.codex；opencode: XDG_DATA_HOME；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；devin: ~/.local/share/devin/cli；antigravity: ~/.gemini/antigravity）',
   '  --cwd <dir>            目标会话的工作目录；批量导入且同时有 --map-cwd 时作为未命中规则的回退目录',
   '  --map-cwd <old=new>    跨机 cwd 前缀重映射（可多次传入，按最长前缀优先，例如 --map-cwd /Users/a=/Users/b）',
   '  --all                  export: 导出全部已检测且可读的根会话（需配合 --out <backup.zip|dir>）',
@@ -116,7 +121,7 @@ const USAGE = [
   '  --model <name>         目标模型名',
   '  --title <text>         目标会话标题',
   '  --dry-run              只生成不落盘',
-  '  --register             写完顺带注册进目标 app：dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json，kimi-code 写 session_index.jsonl + projects.json，workbuddy 写 workbuddy.db，step-code 写 web-workspaces.json，qoder / qoder-cn 写 main.sqlite（workspaces + chat_sessions + chat_session_messages）',
+  '  --register             写完顺带注册进目标 app：codex 写 session_index.jsonl + state_5.sqlite (threads)，dsh 写 workspace.json，command-code 写 thread-index.db + app-state.json，kimi-code 写 session_index.jsonl + projects.json，workbuddy 写 workbuddy.db，step-code 写 web-workspaces.json，qoder / qoder-cn 写 main.sqlite（workspaces + chat_sessions + chat_session_messages）',
   '  --user-data-dir <dir>  桌面端数据目录覆盖（command-code 默认 ~/Library/Application Support/Command Code；qoder / qoder-cn 默认 com.qoder.app.stable / com.qodercn.app.stable）',
   '  --write-ir <file>      同时把 IR 落盘',
   '  --json                 输出机器可读 JSON',
@@ -132,9 +137,10 @@ const USAGE = [
   '  --compact-keep-steps <n>    强制保留最近 n 个 step（默认按预算自适应）',
   '  --summary-llm <claude|codex>  压缩导入时用已登录的 CLI 生成 LLM 多轮摘要',
   '  --summary-cmd <命令>        自定义摘要命令（prompt 走 stdin，stdout 读摘要）',
-  '  --handoff-only         antigravity 目标：只写本地交接文件（.md + .ir.json），不调 CreateConversation API',
-  '  --ls-address <h:p>     antigravity 目标：覆盖 ANTIGRAVITY_LS_ADDRESS',
-  '  --csrf-token <token>   antigravity 目标：覆盖 ANTIGRAVITY_CSRF_TOKEN',
+  '  --create-conversation  antigravity 目标：显式开启通过本机 CreateConversation API 创建实时对话（默认仅写本地交接文件）',
+  '  --handoff-only         antigravity 目标：强制只写本地交接文件（.md + .ir.json），不调 CreateConversation API',
+  '  --ls-address <h:p>     antigravity 目标：本机回环 Language Server 地址（覆盖 ANTIGRAVITY_LS_ADDRESS，需配合 --create-conversation）',
+  '  --csrf-token <token>   antigravity 目标：CSRF token（覆盖 ANTIGRAVITY_CSRF_TOKEN，需配合 --create-conversation）',
   '  --project-id <id>      antigravity 目标：覆盖 ANTIGRAVITY_PROJECT_ID',
   '  --max-chars <n>        antigravity 目标：交接上下文字符预算（默认 24000）',
   '  --into <app>           import 的目标 app：zcode | qoder | qoder-cn | codex | cursor（cursor 无官方导入）',
@@ -146,7 +152,7 @@ const USAGE = [
   '  --append-diverged      merge-back: 双方同步后都推进时仍写入（加 fork 边界）',
   '  --list                 undo: 列出可撤销的操作历史',
   '  --state <dir>          registry 与 history 目录（默认 $SESSIONPORT_HOME 或 ~/.sessionport）',
-  '  --limit <n>            list: 最多显示多少条（默认 200；0 表示不截断）',
+  '  --limit <n>            list/export/undo: 最多处理/显示多少条（list/export 0 表示不截断）',
   '  --no-version-check     push/sync: 跳过写入前目标端版本漂移检测',
   '  --report               doctor: 输出不含隐私路径的 GitHub Issue 诊断 Markdown 块',
   '',
@@ -154,9 +160,9 @@ const USAGE = [
   '  --config-dir <dir>     --home 的别名；--version <ver>；--keep-thinking（thinking 降级为 text）',
   '',
   'verify 选项:',
-  '  --agent <agent>        要校验的目标 agent',
-  '  --file <path>          command-code 的 transcript 路径',
-  '  --resume               额外跑一次无头 resume（claude-code / command-code，会真实调用模型）',
+  '  --agent <agent>        要校验的目标 agent（支持全部 14 个 agent）',
+  '  --file <path>          目标会话文件路径（如 transcript / rollout / sessions.db#id）',
+  '  --resume               额外跑一次无头/CLI 冒烟测试（支持 claude-code / command-code / codex / opencode / dsh / kimi-code / step-code / devin）',
 ].join('\n');
 
 function fail(message: string): never {
@@ -199,7 +205,7 @@ function detectSource(raw: string): SourceKind {
       return { kind: 'antigravity', target: raw };
     }
     try {
-      const sample = readFileSync(raw, 'utf8').slice(0, 16384);
+      const sample = readFileHead(raw, 16384);
       const first = sample.split('\n', 1)[0] ?? '';
       if (first.includes('"session_meta"')) return { kind: 'codex', target: raw };
       if (first.includes('"session-meta"')) return { kind: 'workbuddy', target: raw };
@@ -302,17 +308,69 @@ const SUMMARY_PRESETS: Record<string, string> = {
   codex: 'codex exec -',
 };
 
-function resolveSummaryCommand(values: CliValues): string | undefined {
-  if (typeof values['summary-cmd'] === 'string' && values['summary-cmd'].trim().length > 0) return values['summary-cmd'];
-  if (typeof values['summary-llm'] === 'string') {
-    const preset = SUMMARY_PRESETS[values['summary-llm'].trim().toLowerCase()];
-    if (preset === undefined) fail('未知 --summary-llm: ' + values['summary-llm'] + '（可选 claude / codex）');
-    return preset;
+function parseIntOption(
+  raw: CliValue,
+  flagName: string,
+  opts: { min: number; hint?: string },
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') fail(flagName + ' 需要整数参数');
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !/^-?\d+$/u.test(trimmed)) {
+    fail(
+      flagName +
+        ' 需要' +
+        (opts.min > 0 ? '正整数' : '非负整数') +
+        (opts.hint ? '（' + opts.hint + '）' : '') +
+        '，收到: ' +
+        JSON.stringify(raw),
+    );
   }
-  return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < opts.min) {
+    fail(
+      flagName +
+        ' 需要 >= ' +
+        opts.min +
+        ' 的整数' +
+        (opts.hint ? '（' + opts.hint + '）' : '') +
+        '，收到: ' +
+        JSON.stringify(raw),
+    );
+  }
+  return parsed;
+}
+
+function resolveSummaryOptions(values: CliValues): { summaryEngine?: 'claude' | 'codex'; summaryCommand?: string } {
+  if (typeof values['summary-cmd'] === 'string' && values['summary-cmd'].trim().length > 0) {
+    return { summaryCommand: values['summary-cmd'] };
+  }
+  if (typeof values['summary-llm'] === 'string') {
+    const engine = values['summary-llm'].trim().toLowerCase();
+    const preset = SUMMARY_PRESETS[engine];
+    if (preset === undefined) fail('未知 --summary-llm: ' + values['summary-llm'] + '（可选 claude / codex）');
+    return { summaryEngine: engine as 'claude' | 'codex', summaryCommand: preset };
+  }
+  return {};
+}
+
+function resolveLsAddress(raw: CliValue): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) fail('--ls-address 不能为空');
+  const normalized = /^https?:\/\//iu.test(trimmed) ? trimmed : 'http://' + trimmed;
+  if (!isLoopbackUrl(normalized)) {
+    fail('--ls-address 仅允许本机回环地址（localhost / 127.0.0.1 / ::1），收到: ' + JSON.stringify(raw));
+  }
+  return trimmed;
 }
 
 function commonTargetOptions(values: CliValues): Record<string, unknown> {
+  const summary = resolveSummaryOptions(values);
+  const lsAddress = resolveLsAddress(values['ls-address']);
+  const explicitHandoffOnly = values['handoff-only'] === true;
+  const createConversation = values['create-conversation'] === true && !explicitHandoffOnly;
+  const handoffOnly = explicitHandoffOnly || !createConversation;
   return {
     home: typeof values.home === 'string' ? values.home : typeof values['config-dir'] === 'string' ? values['config-dir'] : undefined,
     cwd: typeof values.cwd === 'string' ? values.cwd : undefined,
@@ -332,19 +390,16 @@ function commonTargetOptions(values: CliValues): Record<string, unknown> {
     confirmReal: Boolean(values['confirm-real']),
     slim: Boolean(values.slim),
     compact: Boolean(values.compact),
-    compactBudgetChars:
-      typeof values['compact-budget-chars'] === 'string' ? Number(values['compact-budget-chars']) : undefined,
-    compactKeepRecentSteps:
-      typeof values['compact-keep-steps'] === 'string' ? Number(values['compact-keep-steps']) : undefined,
-    summaryCommand: resolveSummaryCommand(values),
-    handoffOnly: values['handoff-only'] === true,
-    lsAddress: typeof values['ls-address'] === 'string' ? values['ls-address'] : undefined,
+    compactBudgetChars: parseIntOption(values['compact-budget-chars'], '--compact-budget-chars', { min: 1 }),
+    compactKeepRecentSteps: parseIntOption(values['compact-keep-steps'], '--compact-keep-steps', { min: 0 }),
+    ...(summary.summaryEngine !== undefined ? { summaryEngine: summary.summaryEngine } : {}),
+    summaryCommand: summary.summaryCommand,
+    handoffOnly,
+    createConversation,
+    lsAddress,
     csrfToken: typeof values['csrf-token'] === 'string' ? values['csrf-token'] : undefined,
     projectId: typeof values['project-id'] === 'string' ? values['project-id'] : undefined,
-    maxChars:
-      typeof values['max-chars'] === 'string' && Number.isFinite(Number(values['max-chars'])) && Number(values['max-chars']) > 0
-        ? Number(values['max-chars'])
-        : undefined,
+    maxChars: parseIntOption(values['max-chars'], '--max-chars', { min: 1 }),
     ...(values.force === true ? { overwrite: true, allowOverwrite: true } : {}),
   };
 }
@@ -596,10 +651,11 @@ async function cmdPush(source: string, values: CliValues): Promise<void> {
     await cmdBatchImport(source, values, 'push');
     return;
   }
-  const to = typeof values.to === 'string' ? values.to : '';
-  if (!to) fail('push 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const rawTo = typeof values.to === 'string' ? values.to : '';
+  if (!rawTo) fail('push 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const to = resolveAgentAlias(rawTo) ?? rawTo;
   const adapter = await getAdapter(to);
-  if (!adapter?.write) fail('不支持的目标 agent: ' + to);
+  if (!adapter?.write) fail('不支持的目标 agent: ' + rawTo);
   const versionDrift = checkTargetVersionDrift(to as AgentId, values);
   const rawBundle = await loadBundle(source);
   const remap = extractCwdRemap(values);
@@ -637,11 +693,20 @@ async function cmdPush(source: string, values: CliValues): Promise<void> {
     includeRegistry: false,
   });
 
+  let openedAntigravity: boolean | undefined;
+  if (to === 'antigravity' && values.open === true) {
+    openedAntigravity = openTargetApp('antigravity');
+    if (values.json) {
+      process.stderr.write((openedAntigravity ? 'open        ✅ 已打开 ' : 'open        ⚠️ 无法打开 ') + 'Antigravity\n');
+    }
+  }
+
   if (values.json) {
     process.stdout.write(
       JSON.stringify(
         {
           ...outcome.report,
+          ...(openedAntigravity !== undefined ? { opened: openedAntigravity } : {}),
           ...(backupRecord ? { backupId: backupRecord.id } : {}),
           ...(versionDrift ? { versionDrift } : {}),
         },
@@ -670,10 +735,17 @@ async function cmdPush(source: string, values: CliValues): Promise<void> {
             : 'handoff-file (本地交接文档 + IR 归档)') +
           '\n',
       );
+      if (
+        handoff.delivery === 'handoff-file' &&
+        values['handoff-only'] !== true &&
+        values['create-conversation'] !== true &&
+        (typeof values['ls-address'] === 'string' || typeof values['csrf-token'] === 'string')
+      ) {
+        process.stderr.write('提示：已提供 --ls-address/--csrf-token 但未传 --create-conversation，本次仅写本地交接文件；如需调用本机 API 请加 --create-conversation。\n');
+      }
     }
-    if (values.open === true) {
-      const opened = openTargetApp('antigravity');
-      process.stdout.write((opened ? 'open        ✅ 已打开 ' : 'open        ⚠️ 无法打开 ') + 'Antigravity\n');
+    if (openedAntigravity !== undefined) {
+      process.stdout.write((openedAntigravity ? 'open        ✅ 已打开 ' : 'open        ⚠️ 无法打开 ') + 'Antigravity\n');
     }
   }
   if (backupRecord) {
@@ -716,8 +788,9 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
     await cmdBatchImport(source, values, 'sync');
     return;
   }
-  const to = typeof values.to === 'string' ? values.to : '';
-  if (!to) fail('sync 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const rawTo = typeof values.to === 'string' ? values.to : '';
+  if (!rawTo) fail('sync 需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const to = resolveAgentAlias(rawTo) ?? rawTo;
   if (values['merge-back'] === true) {
     await cmdMergeBack(source, {
       ...values,
@@ -728,8 +801,8 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
     return;
   }
   const adapter = await getAdapter(to);
-  if (!adapter?.write) fail('不支持的目标 agent: ' + to);
-  checkTargetVersionDrift(to as AgentId, values);
+  if (!adapter?.write) fail('不支持的目标 agent: ' + rawTo);
+  const versionDrift = checkTargetVersionDrift(to as AgentId, values);
   const detected = detectSource(source);
   const rawBundle = await loadBundle(source);
   const remap = extractCwdRemap(values);
@@ -753,44 +826,95 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
   const targetIdInput = ref?.targetId ?? (typeof opts.id === 'string' ? opts.id : undefined);
   const preview = await writeTarget(to, bundle, opts, targetIdInput, true);
   const current = await countTarget(to, preview, opts);
+  const sourceHeadHash = eventFingerprint(bundle.root.events.at(-1));
 
   const decision: SyncDecision = planSync({
     ref,
-    source: { head: bundle.root.head, events: bundle.root.events.length },
+    source: { head: bundle.root.head, headHash: sourceHeadHash, events: bundle.root.events.length },
     target: { exists: current.exists, units: current.units },
   });
 
-  process.stdout.write('source      ' + sourceKey + '  events=' + bundle.root.events.length + '  head=' + (bundle.root.head ?? '-') + '\n');
-  process.stdout.write('target      ' + to + (ref ? '  id=' + ref.targetId : '') + '\n');
-  process.stdout.write('decision    ' + describeDecision(decision) + '\n');
+  if (values.json !== true) {
+    process.stdout.write('source      ' + sourceKey + '  events=' + bundle.root.events.length + '  head=' + (bundle.root.head ?? '-') + '\n');
+    process.stdout.write('target      ' + to + (ref ? '  id=' + ref.targetId : '') + '\n');
+    process.stdout.write('decision    ' + describeDecision(decision) + '\n');
+  }
 
   const diverged = decision.kind === 'diverged';
   const force = Boolean(values.force);
   const fork = Boolean(values.fork);
   if (diverged && !force && !fork) {
-    process.stderr.write(
-      '\n拒绝写入：目标端在上次同步后新增了 ' + decision.targetExtra + ' 单位。\n' +
-      '  --fork        另建目标会话，保留旧会话（推荐）\n' +
-      (canMergeBack ? '  --merge-back  把目标端新增对话增量合并回源会话\n' : '') +
-      '  --force       直接覆盖（目标端新增内容会丢）\n',
-    );
+    if (values.json === true) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            sourceKey,
+            target: to,
+            decision: decision.kind,
+            description: describeDecision(decision),
+            refused: true,
+            written: false,
+            ...(ref?.targetId !== undefined ? { targetId: ref.targetId } : {}),
+            sourceEvents: bundle.root.events.length,
+            sourceHead: bundle.root.head,
+            targetUnits: current.units,
+            targetExtra: decision.targetExtra,
+            canMergeBack,
+            ...(versionDrift ? { versionDrift } : {}),
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    } else {
+      process.stderr.write(
+        '\n拒绝写入：目标端在上次同步后新增了 ' + decision.targetExtra + ' 单位。\n' +
+        '  --fork        另建目标会话，保留旧会话（推荐）\n' +
+        (canMergeBack ? '  --merge-back  把目标端新增对话增量合并回源会话\n' : '') +
+        '  --force       直接覆盖（目标端新增内容会丢）\n',
+      );
+    }
     process.exit(2);
   }
   if (decision.kind === 'up-to-date') {
-    process.stdout.write('没有写入。\n');
+    if (values.json === true) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            sourceKey,
+            target: to,
+            decision: decision.kind,
+            description: describeDecision(decision),
+            written: false,
+            ...(ref?.targetId !== undefined ? { targetId: ref.targetId } : {}),
+            ...(ref?.targetPath !== undefined ? { targetPath: ref.targetPath } : {}),
+            sourceEvents: bundle.root.events.length,
+            sourceHead: bundle.root.head,
+            targetUnits: current.units,
+            ...(versionDrift ? { versionDrift } : {}),
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    } else {
+      process.stdout.write('没有写入。\n');
+    }
     return;
   }
 
   const useFork = diverged && fork;
   const targetId = useFork ? undefined : targetIdInput;
   if (useFork) {
-    process.stdout.write('fork      为当前源快照新建目标会话（旧会话保持不动）\n');
+    if (values.json !== true) {
+      process.stdout.write('fork      为当前源快照新建目标会话（旧会话保持不动）\n');
+    }
     delete opts.targetPath;
   }
 
-  // 只新增型目标（cursor/qoder/qoder-cn）在 refresh/force 覆盖时需要显式允许
+  // 只新增型目标（cursor/qoder/qoder-cn）在 refresh/force 覆盖时需要显式允许；
+  // cursor 真实库写保护仍由 --confirm-real 显式控制（严禁静默绕过）
   if (to === 'cursor') {
-    opts.confirmReal = true;
     opts.allowOverwrite = true;
   }
   if (to === 'qoder' || to === 'qoder-cn' || to === 'devin') opts.overwrite = true;
@@ -834,6 +958,7 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
         targetUnits: written.units,
         sourceEvents: bundle.root.events.length,
         sourceHead: bundle.root.head,
+        ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
         updatedAt: new Date().toISOString(),
         sourceAgent: bundle.root.source.agent,
         ...(sourcePath !== undefined ? { sourcePath } : {}),
@@ -846,6 +971,34 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
       savedRegistryFile = saveRegistry(registry, stateHome);
     },
   });
+
+  if (values.json === true) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          sourceKey,
+          target: to,
+          decision: decision.kind,
+          description: describeDecision(decision),
+          forked: useFork,
+          dryRun,
+          written: !dryRun,
+          targetId: outcome.targetId,
+          paths: outcome.paths,
+          unit: outcome.unit,
+          units: outcome.units,
+          report: outcome.report,
+          notices: bundle.root.notices,
+          ...(savedRegistryFile ? { registryFile: savedRegistryFile } : {}),
+          ...(backupRecord ? { backupId: backupRecord.id } : {}),
+          ...(versionDrift ? { versionDrift } : {}),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return;
+  }
 
   printReport(outcome.report as Parameters<typeof printReport>[0]);
   printNotices(bundle.root.notices);
@@ -863,9 +1016,9 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
 
 async function cmdUndo(values: CliValues, positionals: string[]): Promise<void> {
   const stateHome = typeof values.state === 'string' ? values.state : undefined;
-  const limit = typeof values.limit === 'string' ? Number(values.limit) : 20;
+  const limit = parseIntOption(values.limit, '--limit', { min: 1 }) ?? 20;
   if (values.list === true) {
-    const records = listHistory(stateHome, Number.isFinite(limit) && limit > 0 ? limit : 20);
+    const records = listHistory(stateHome, limit);
     if (values.json) {
       process.stdout.write(JSON.stringify(records, null, 2) + '\n');
       return;
@@ -920,8 +1073,9 @@ async function cmdUndo(values: CliValues, positionals: string[]): Promise<void> 
 }
 
 async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
-  const from = typeof values.from === 'string' ? values.from : typeof values.to === 'string' ? values.to : '';
-  if (!from) fail('merge-back 需要 --from <target>（也可用 --to <target>）');
+  const rawFrom = typeof values.from === 'string' ? values.from : typeof values.to === 'string' ? values.to : '';
+  if (!rawFrom) fail('merge-back 需要 --from <target>（也可用 --to <target>）');
+  const from = resolveAgentAlias(rawFrom) ?? rawFrom;
 
   const detected = detectSource(source);
   if (detected.kind === 'ir') {
@@ -1078,7 +1232,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
             includeChildren: sourceBundle.children.length > 0,
             allowOverwrite: true,
             overwrite: true,
-            confirmReal: true,
+            confirmReal: Boolean(values['confirm-real']),
             backupDir: handle.cursorBackupDir,
             normalizeTools: false,
             dryRun: false,
@@ -1086,6 +1240,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
 
     const writtenSourcePath = outcome.paths[0] ? resolve(outcome.paths[0]) : sourcePath;
     const updatedSource = await readTargetBundle(sourceAgent, outcome.targetId, writtenSourcePath, sourceHome);
+    const updatedSourceHeadHash = eventFingerprint(updatedSource.root.events.at(-1));
     const countedTarget = await countTarget(
       from,
       {
@@ -1108,6 +1263,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
       targetUnits: countedTarget.exists ? countedTarget.units : ref.targetUnits,
       sourceEvents: updatedSource.root.events.length,
       sourceHead: updatedSource.root.head,
+      ...(updatedSourceHeadHash !== undefined ? { sourceHeadHash: updatedSourceHeadHash } : {}),
       targetIrEvents: targetBundle.root.events.length,
       targetIrHead: targetBundle.root.head,
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
@@ -1267,7 +1423,11 @@ async function cmdStatus(values: CliValues): Promise<void> {
 
     const decision = planSync({
       ref,
-      source: { head: sourceBundle.root.head, events: sourceBundle.root.events.length },
+      source: {
+        head: sourceBundle.root.head,
+        headHash: eventFingerprint(sourceBundle.root.events.at(-1)),
+        events: sourceBundle.root.events.length,
+      },
       target: { exists: targetCount.exists, units: targetCount.units },
     });
     const sourceSpec = AGENT_SOURCE_PREFIX[sourceAgent!] + ':' + (ref.sourcePath || sourceId);
@@ -1327,7 +1487,7 @@ async function cmdStatus(values: CliValues): Promise<void> {
 }
 
 
-/** list --agent 的别名解析（大小写不敏感） */
+/** agent 参数别名解析（大小写不敏感） */
 const AGENT_ALIASES: Record<string, AgentId> = {
   'kimi-code': 'kimi-code',
   kimi: 'kimi-code',
@@ -1358,8 +1518,12 @@ const AGENT_ALIASES: Record<string, AgentId> = {
   agy: 'antigravity',
 };
 
+function resolveAgentAlias(raw: string): AgentId | undefined {
+  return AGENT_ALIASES[raw.trim().toLowerCase()];
+}
+
 function resolveListAgent(raw: string): AgentId {
-  const agent = AGENT_ALIASES[raw.trim().toLowerCase()];
+  const agent = resolveAgentAlias(raw);
   if (agent === undefined) fail('未知 agent: ' + raw + '（可选 ' + SESSION_AGENTS.join(' / ') + '）');
   return agent;
 }
@@ -1373,8 +1537,7 @@ function formatListTime(iso: string | undefined): string {
   return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
 }
 
-/** sessionport list：汇总 6 家的会话元数据（不改动任何文件） */
-/** sessionport import：复用目标 app 的官方导入（ZCode/Qoder 有，Cursor 没有） */
+/** sessionport import：复用目标 app 的官方导入（ZCode/Qoder/Codex 有，Cursor 没有） */
 async function cmdOfficialImport(
   values: CliValues,
   positionals: string[],
@@ -1392,19 +1555,57 @@ async function cmdOfficialImport(
   const support = officialSupport(target);
 
   if (!support.supported) {
-    process.stdout.write(support.target + ' 没有官方导入路径。官方建议：用 sessionport push --to cursor --confirm-real 直接写入 composer。\n');
-    for (const note of support.notes) process.stdout.write('  · ' + note + '\n');
+    if (values.json) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            target: support.target,
+            appName: support.appName,
+            supported: false,
+            notes: support.notes,
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    } else {
+      process.stdout.write(support.target + ' 没有官方导入路径。官方建议：用 sessionport push --to cursor --confirm-real 直接写入 composer。\n');
+      for (const note of support.notes) process.stdout.write('  · ' + note + '\n');
+    }
     if (values.verify) process.exitCode = 2;
     return;
   }
 
   const result = await planOfficialImport({ target, bundle, home });
+  let opened: boolean | undefined;
   if (values.open === true) {
-    const opened = openTargetApp(target);
-    process.stdout.write((opened ? 'open     ✅ 已打开 ' : 'open     ⚠️ 无法打开 ') + support.appName + '\n');
+    opened = openTargetApp(target);
+    const openMsg = (opened ? 'open     ✅ 已打开 ' : 'open     ⚠️ 无法打开 ') + support.appName + '\n';
+    if (values.json) {
+      process.stderr.write(openMsg);
+    } else {
+      process.stdout.write(openMsg);
+    }
   }
+
+  let verifyResult: Awaited<ReturnType<typeof verifyOfficialImport>> | undefined;
+  if (values.verify) {
+    verifyResult = await verifyOfficialImport({ target, cwd: result.sourceCwd, title: result.sourceTitle, home });
+    if (!verifyResult.ok) process.exitCode = 2;
+  }
+
   if (values.json) {
-    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ...result,
+          ...(opened !== undefined ? { opened } : {}),
+          ...(verifyResult !== undefined ? { verify: verifyResult } : {}),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
     return;
   }
   process.stdout.write('official import: ' + support.appName + '（' + support.mechanism + '）\n');
@@ -1415,12 +1616,10 @@ async function cmdOfficialImport(
   process.stdout.write('notes\n');
   for (const note of support.notes) process.stdout.write('  · ' + note + '\n');
 
-  if (values.verify) {
+  if (verifyResult !== undefined) {
     process.stdout.write('\n验证官方导入结果…\n');
-    const verify = await verifyOfficialImport({ target, cwd: result.sourceCwd, title: result.sourceTitle, home });
-    for (const line of verify.lines) process.stdout.write(line + '\n');
-    process.stdout.write(verify.ok ? 'VERIFY: PASS（目标 app 存储里已找到）\n' : 'VERIFY: 未找到（可能还没在 app 里点导入）\n');
-    if (!verify.ok) process.exitCode = 2;
+    for (const line of verifyResult.lines) process.stdout.write(line + '\n');
+    process.stdout.write(verifyResult.ok ? 'VERIFY: PASS（目标 app 存储里已找到）\n' : 'VERIFY: 未找到（可能还没在 app 里点导入）\n');
   }
 }
 async function cmdDoctor(values: CliValues): Promise<void> {
@@ -1479,12 +1678,7 @@ async function cmdDoctor(values: CliValues): Promise<void> {
 
 async function cmdList(values: CliValues): Promise<void> {
   const agentFilter = typeof values.agent === 'string' ? resolveListAgent(values.agent) : undefined;
-  let limit: number | undefined;
-  if (typeof values.limit === 'string') {
-    const parsed = Number(values.limit);
-    if (!Number.isInteger(parsed) || parsed < 0) fail('--limit 需要非负整数（0 表示不截断）');
-    limit = parsed;
-  }
+  const limit = parseIntOption(values.limit, '--limit', { min: 0, hint: '0 表示不截断' });
   const home = typeof values.home === 'string' ? values.home : undefined;
   if (home !== undefined && agentFilter === undefined) {
     fail('--home 需要配合 --agent 使用（各 agent 的数据根目录规则不同）');
@@ -1510,110 +1704,143 @@ async function cmdList(values: CliValues): Promise<void> {
 }
 
 async function cmdVerify(values: CliValues): Promise<void> {
-  const agent = typeof values.agent === 'string' ? values.agent : '';
-  if (!agent) fail('verify 需要 --agent（claude-code / command-code / dsh / step-code / ...）');
+  const rawAgent = typeof values.agent === 'string' ? values.agent.trim() : '';
+  if (!rawAgent) fail('verify 需要 --agent（可选 ' + SESSION_AGENTS.join(' / ') + '）');
+  const agent = resolveListAgent(rawAgent);
   const opts = commonTargetOptions(values);
 
   let result: { ok: boolean; checks: Array<{ name: string; ok: boolean; detail?: string }> };
-  if (agent === 'claude-code') {
-    const mod = await import('@sessionport/adapter-claude-code');
-    const cwd = opts.cwd;
-    const id = opts.id;
-    if (typeof cwd !== 'string' || typeof id !== 'string') fail('claude-code 校验需要 --cwd 和 --id');
-    const report = await mod.verifyClaudeSession({ configDir: opts.home as string | undefined, cwd, sessionId: id });
-    result = { ok: report.ok, checks: report.checks };
-    process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
-  } else if (agent === 'claude-desktop') {
-    const mod = await import('@sessionport/adapter-claude-code');
-    const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
-    if (!target) fail('claude-desktop 校验需要 --file 或 --id');
-    const report = await mod.verifyClaudeDesktopSession(target, {
-      home: opts.home as string | undefined,
-      cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
-    });
-    result = { ok: report.ok, checks: report.checks };
-    process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
-  } else if (agent === 'kimi-code') {
-    const mod = await import('@sessionport/adapter-kimi-code');
-    const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
-    if (!target) fail('kimi-code 校验需要 --file <目录|state.json> 或 --id <session_…>');
-    const report = await mod.verifyKimiSession(target, { home: opts.home as string | undefined });
-    result = { ok: report.ok, checks: report.checks };
-    process.stdout.write('dir: ' + report.sessionDir + '\nwireLines: ' + report.wireLines + '\n');
-  } else if (agent === 'command-code') {
-    const mod = await import('@sessionport/adapter-command-code');
-    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail('command-code 校验需要 --file 或 --id');
-    const report = await mod.verifyCommandCodeSession({ filePath: file });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'opencode') {
-    const mod = await import('@sessionport/adapter-opencode');
-    const file = typeof values.file === 'string' ? values.file : undefined;
-    const id = typeof opts.id === 'string' ? opts.id : undefined;
-    if (!file && !id) fail('opencode 校验需要 --file <导出 JSON> 或 --id <ses_…>');
-    const opencodeHome = typeof values.home === 'string' ? values.home : undefined;
-    const report = await mod.verifyOpencodeSession({
-      filePath: file,
-      sessionId: id,
-      ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
-    });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'codex') {
-    const mod = await import('@sessionport/adapter-codex');
-    const file = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : undefined;
-    if (!file) fail('codex 校验需要 --file <rollout> 或 --id');
-    const report = await mod.verifyCodexSession({ filePath: file, home: opts.home as string | undefined });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'cursor') {
-    const mod = await import('@sessionport/adapter-cursor');
-    const id = typeof opts.id === 'string' ? opts.id : '';
-    if (!id) fail('cursor 校验需要 --id <composerId>');
-    const report = await mod.verifyCursorSession({ home: opts.home as string | undefined, sessionId: id });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'qoder' || agent === 'qoder-cn') {
-    const mod = await import('@sessionport/adapter-qoder');
-    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail(agent + ' 校验需要 --file 或 --id');
-    const report = await mod.verifyQoderSession(file, {
-      variant: agent,
-      home: opts.home as string | undefined,
-      userDataDir: opts.userDataDir as string | undefined,
-    });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'workbuddy') {
-    const mod = await import('@sessionport/adapter-workbuddy');
-    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail('workbuddy 校验需要 --file 或 --id');
-    const report = await mod.verifyWorkBuddySession(file, { home: opts.home as string | undefined });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'antigravity') {
-    const mod = await import('@sessionport/adapter-antigravity');
-    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail('antigravity 校验需要 --file 或 --id');
-    const report = await mod.verifyAntigravitySession(file, { home: opts.home as string | undefined });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'step-code') {
-    const mod = await import('@sessionport/adapter-step-code');
-    const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!file) fail('step-code 校验需要 --file 或 --id');
-    const report = await mod.verifyStepCodeSession({ filePath: file, home: opts.home as string | undefined });
-    result = { ok: report.ok, checks: report.checks };
-  } else if (agent === 'devin') {
-    const mod = await import('@sessionport/adapter-devin');
-    const target = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
-    if (!target) fail('devin 校验需要 --file <sessions.db#id> 或 --id <sessionId>');
-    const report = await mod.verifyDevinSession(target, {
-      home: opts.home as string | undefined,
-      expectedCwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
-      expectedTitle: typeof opts.title === 'string' ? opts.title : undefined,
-    });
-    result = { ok: report.ok, checks: report.checks };
-  } else {
-    const mod = await import('@sessionport/adapter-dsh');
-    const id = opts.id;
-    if (typeof id !== 'string') fail('dsh 校验需要 --id');
-    const report = await mod.verifyDshSession({ home: opts.home as string | undefined, sessionId: id });
-    result = { ok: report.ok, checks: report.checks };
+  switch (agent) {
+    case 'claude-code': {
+      const mod = await import('@sessionport/adapter-claude-code');
+      const cwd = opts.cwd;
+      const id = opts.id;
+      if (typeof cwd !== 'string' || typeof id !== 'string') fail('claude-code 校验需要 --cwd 和 --id');
+      const report = await mod.verifyClaudeSession({ configDir: opts.home as string | undefined, cwd, sessionId: id });
+      result = { ok: report.ok, checks: report.checks };
+      process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
+      break;
+    }
+    case 'claude-desktop': {
+      const mod = await import('@sessionport/adapter-claude-code');
+      const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+      if (!target) fail('claude-desktop 校验需要 --file 或 --id');
+      const report = await mod.verifyClaudeDesktopSession(target, {
+        home: opts.home as string | undefined,
+        cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+      });
+      result = { ok: report.ok, checks: report.checks };
+      process.stdout.write('file: ' + report.filePath + '\nrows: ' + report.rows + '\n');
+      break;
+    }
+    case 'kimi-code': {
+      const mod = await import('@sessionport/adapter-kimi-code');
+      const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+      if (!target) fail('kimi-code 校验需要 --file <目录|state.json> 或 --id <session_…>');
+      const report = await mod.verifyKimiSession(target, { home: opts.home as string | undefined });
+      result = { ok: report.ok, checks: report.checks };
+      process.stdout.write('dir: ' + report.sessionDir + '\nwireLines: ' + report.wireLines + '\n');
+      break;
+    }
+    case 'command-code': {
+      const mod = await import('@sessionport/adapter-command-code');
+      const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!file) fail('command-code 校验需要 --file 或 --id');
+      const report = await mod.verifyCommandCodeSession({ filePath: file });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'opencode': {
+      const mod = await import('@sessionport/adapter-opencode');
+      const file = typeof values.file === 'string' ? values.file : undefined;
+      const id = typeof opts.id === 'string' ? opts.id : undefined;
+      if (!file && !id) fail('opencode 校验需要 --file <导出 JSON> 或 --id <ses_…>');
+      const opencodeHome = typeof values.home === 'string' ? values.home : undefined;
+      const report = await mod.verifyOpencodeSession({
+        filePath: file,
+        sessionId: id,
+        ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+      });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'codex': {
+      const mod = await import('@sessionport/adapter-codex');
+      const file = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : undefined;
+      if (!file) fail('codex 校验需要 --file <rollout> 或 --id');
+      const report = await mod.verifyCodexSession({ filePath: file, home: opts.home as string | undefined });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'cursor': {
+      const mod = await import('@sessionport/adapter-cursor');
+      const id = typeof opts.id === 'string' ? opts.id : '';
+      if (!id) fail('cursor 校验需要 --id <composerId>');
+      const report = await mod.verifyCursorSession({ home: opts.home as string | undefined, sessionId: id });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'qoder':
+    case 'qoder-cn': {
+      const mod = await import('@sessionport/adapter-qoder');
+      const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!file) fail(agent + ' 校验需要 --file 或 --id');
+      const report = await mod.verifyQoderSession(file, {
+        variant: agent,
+        home: opts.home as string | undefined,
+        userDataDir: opts.userDataDir as string | undefined,
+      });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'workbuddy': {
+      const mod = await import('@sessionport/adapter-workbuddy');
+      const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!file) fail('workbuddy 校验需要 --file 或 --id');
+      const report = await mod.verifyWorkBuddySession(file, { home: opts.home as string | undefined });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'antigravity': {
+      const mod = await import('@sessionport/adapter-antigravity');
+      const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!file) fail('antigravity 校验需要 --file 或 --id');
+      const report = await mod.verifyAntigravitySession(file, { home: opts.home as string | undefined });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'step-code': {
+      const mod = await import('@sessionport/adapter-step-code');
+      const file = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!file) fail('step-code 校验需要 --file 或 --id');
+      const report = await mod.verifyStepCodeSession({ filePath: file, home: opts.home as string | undefined });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'devin': {
+      const mod = await import('@sessionport/adapter-devin');
+      const target = typeof values.file === 'string' ? values.file : String(opts.id ?? '');
+      if (!target) fail('devin 校验需要 --file <sessions.db#id> 或 --id <sessionId>');
+      const report = await mod.verifyDevinSession(target, {
+        home: opts.home as string | undefined,
+        expectedCwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+        expectedTitle: typeof opts.title === 'string' ? opts.title : undefined,
+      });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    case 'dsh': {
+      const mod = await import('@sessionport/adapter-dsh');
+      const id = opts.id;
+      if (typeof id !== 'string') fail('dsh 校验需要 --id');
+      const report = await mod.verifyDshSession({ home: opts.home as string | undefined, sessionId: id });
+      result = { ok: report.ok, checks: report.checks };
+      break;
+    }
+    default: {
+      const _exhaustive: never = agent;
+      fail('未知 agent: ' + String(_exhaustive) + '（可选 ' + SESSION_AGENTS.join(' / ') + '）');
+    }
   }
 
   for (const check of result.checks) {
@@ -1622,155 +1849,170 @@ async function cmdVerify(values: CliValues): Promise<void> {
   process.stdout.write(result.ok ? '结构化校验通过\n' : '结构化校验失败\n');
 
   if (values.resume) {
-    if (agent === 'claude-code') {
-      const mod = await import('@sessionport/adapter-claude-code');
-      process.stdout.write('\n无头 resume 冒烟测试…\n');
-      const smoke = await mod.resumeSmoke({
-        configDir: opts.home as string | undefined,
-        cwd: String(opts.cwd),
-        sessionId: String(opts.id),
-      });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'opencode') {
-      const mod = await import('@sessionport/adapter-opencode');
-      const id = typeof opts.id === 'string' ? opts.id : undefined;
-      if (!id) fail('opencode resume 冒烟需要 --id <ses_…>');
-      const opencodeHome = typeof values.home === 'string' ? values.home : undefined;
-      process.stdout.write('\n无头 resume 冒烟测试…\n');
-      const smoke = await mod.resumeSmokeOpencode({
-        sessionId: id,
-        cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
-        model: typeof opts.model === 'string' ? opts.model : undefined,
-        ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
-      });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      process.stdout.write('exit=' + String(smoke.exitCode) + ' timedOut=' + String(smoke.timedOut) + '\n');
-      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
-      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
-      process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'codex') {
-      const mod = await import('@sessionport/adapter-codex');
-      const file = typeof values.file === 'string' ? values.file : undefined;
-      if (!file) fail('codex resume 冒烟需要 --file <rollout>');
-      const home = typeof opts.home === 'string' ? opts.home : (mod.inferCodexHome(file) ?? process.env.CODEX_HOME ?? '');
-      if (!home) fail('codex resume 冒烟需要 --home <CODEX_HOME>');
-      const sessionId = mod.sessionIdFromRolloutPath(file) ?? basename(file).replace(/\.jsonl$/, '');
-      // resume 用进程 cwd，不用 rollout 里的 cwd；默认跟着会话走
-      let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
-      if (smokeCwd === undefined) {
-        try {
-          const headerLine = readFileSync(file, 'utf8').split('\n', 1)[0] ?? '';
-          const header = JSON.parse(headerLine) as { payload?: { cwd?: string } };
-          smokeCwd = header.payload?.cwd;
-        } catch {
-          smokeCwd = undefined;
+    switch (agent) {
+      case 'claude-code': {
+        const mod = await import('@sessionport/adapter-claude-code');
+        process.stdout.write('\n无头 resume 冒烟测试…\n');
+        const smoke = await mod.resumeSmoke({
+          configDir: opts.home as string | undefined,
+          cwd: String(opts.cwd),
+          sessionId: String(opts.id),
+        });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
+      }
+      case 'opencode': {
+        const mod = await import('@sessionport/adapter-opencode');
+        const id = typeof opts.id === 'string' ? opts.id : undefined;
+        if (!id) fail('opencode resume 冒烟需要 --id <ses_…>');
+        const opencodeHome = typeof values.home === 'string' ? values.home : undefined;
+        process.stdout.write('\n无头 resume 冒烟测试…\n');
+        const smoke = await mod.resumeSmokeOpencode({
+          sessionId: id,
+          cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
+          model: typeof opts.model === 'string' ? opts.model : undefined,
+          ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+        });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        process.stdout.write('exit=' + String(smoke.exitCode) + ' timedOut=' + String(smoke.timedOut) + '\n');
+        if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
+        if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
+        process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
+      }
+      case 'codex': {
+        const mod = await import('@sessionport/adapter-codex');
+        const file = typeof values.file === 'string' ? values.file : undefined;
+        if (!file) fail('codex resume 冒烟需要 --file <rollout>');
+        const home = typeof opts.home === 'string' ? opts.home : (mod.inferCodexHome(file) ?? process.env.CODEX_HOME ?? '');
+        if (!home) fail('codex resume 冒烟需要 --home <CODEX_HOME>');
+        const sessionId = mod.sessionIdFromRolloutPath(file) ?? basename(file).replace(/\.jsonl$/, '');
+        // resume 用进程 cwd，不用 rollout 里的 cwd；默认跟着会话走
+        let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
+        if (smokeCwd === undefined) {
+          try {
+            const headerLine = readFileHead(file, 16384).split('\n', 1)[0] ?? '';
+            const header = JSON.parse(headerLine) as { payload?: { cwd?: string } };
+            smokeCwd = header.payload?.cwd;
+          } catch {
+            smokeCwd = undefined;
+          }
         }
+        process.stdout.write('\n无头 resume 冒烟测试…\n');
+        const smoke = await mod.resumeSmokeCodex({ home, sessionId, cwd: smokeCwd });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
+        if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
+        process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
       }
-      process.stdout.write('\n无头 resume 冒烟测试…\n');
-      const smoke = await mod.resumeSmokeCodex({ home, sessionId, cwd: smokeCwd });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
-      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
-      process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'command-code') {
-      const mod = await import('@sessionport/adapter-command-code');
-      if (typeof mod.resumeSmokeCommandCode !== 'function') fail('该 adapter 还没有提供 resumeSmokeCommandCode');
-      process.stdout.write('\n无头 resume 冒烟测试…\n');
-      const smoke = await mod.resumeSmokeCommandCode({ filePath: typeof values.file === 'string' ? values.file : undefined });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
-      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
-      process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'kimi-code') {
-      const mod = await import('@sessionport/adapter-kimi-code');
-      const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
-      if (!target) fail('kimi-code --resume 冒烟需要 --file 或 --id');
-      const homeOpt = typeof opts.home === 'string' ? opts.home : undefined;
-      const bundle = await mod.readKimiBundle(target, { home: homeOpt });
-      const sid = bundle.root.source.nativeSessionId ?? String(opts.id ?? '');
-      const cwd = (typeof opts.cwd === 'string' ? opts.cwd : bundle.root.meta.cwd) ?? process.cwd();
-      const inferredHome = homeOpt ?? mod.inferKimiHomeFromPath(bundle.root.source.nativePath ?? target);
-      process.stdout.write('\nKimi CLI 离线冒烟测试（session list / fork / export）…\n');
-      const smoke = await mod.kimiCliSmoke(sid, cwd, { home: inferredHome });
-      for (const c of smoke.checks) {
-        process.stdout.write('  ' + (c.ok ? 'PASS' : 'FAIL') + '  ' + c.name + (c.detail ? '  (' + c.detail + ')' : '') + '\n');
+      case 'command-code': {
+        const mod = await import('@sessionport/adapter-command-code');
+        if (typeof mod.resumeSmokeCommandCode !== 'function') fail('该 adapter 还没有提供 resumeSmokeCommandCode');
+        process.stdout.write('\n无头 resume 冒烟测试…\n');
+        const smoke = await mod.resumeSmokeCommandCode({ filePath: typeof values.file === 'string' ? values.file : undefined });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
+        if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
+        process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
       }
-      process.stdout.write(smoke.ok ? 'KIMI SMOKE: PASS\n' : 'KIMI SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'step-code') {
-      const mod = await import('@sessionport/adapter-step-code');
-      const file = typeof values.file === 'string' ? values.file : undefined;
-      if (!file) fail('step-code --resume 冒烟需要 --file <jsonl>');
-      process.stdout.write('\nStep Code 原生 --export 加载验收…\n');
-      const smoke = await mod.exportSmokeStepCode({ filePath: file });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
-      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
-      process.stdout.write(smoke.ok ? 'EXPORT SMOKE: PASS\n' : 'EXPORT SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else if (agent === 'devin') {
-      const mod = await import('@sessionport/adapter-devin');
-      const rawRef = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
-      if (!rawRef) fail('devin --resume 冒烟需要 --id <sessionId> 或 --file <sessions.db#id>');
-      const parsedRef = mod.parseDevinInput(rawRef, opts.home as string | undefined);
-      let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
-      if (smokeCwd === undefined) {
-        try {
-          const bundle = await mod.readDevinSession(rawRef, { home: opts.home as string | undefined });
-          smokeCwd = bundle.root.meta.cwd;
-        } catch {
-          smokeCwd = undefined;
+      case 'kimi-code': {
+        const mod = await import('@sessionport/adapter-kimi-code');
+        const target = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+        if (!target) fail('kimi-code --resume 冒烟需要 --file 或 --id');
+        const homeOpt = typeof opts.home === 'string' ? opts.home : undefined;
+        const bundle = await mod.readKimiBundle(target, { home: homeOpt });
+        const sid = bundle.root.source.nativeSessionId ?? String(opts.id ?? '');
+        const cwd = (typeof opts.cwd === 'string' ? opts.cwd : bundle.root.meta.cwd) ?? process.cwd();
+        const inferredHome = homeOpt ?? mod.inferKimiHomeFromPath(bundle.root.source.nativePath ?? target);
+        process.stdout.write('\nKimi CLI 离线冒烟测试（session list / fork / export）…\n');
+        const smoke = await mod.kimiCliSmoke(sid, cwd, { home: inferredHome });
+        for (const c of smoke.checks) {
+          process.stdout.write('  ' + (c.ok ? 'PASS' : 'FAIL') + '  ' + c.name + (c.detail ? '  (' + c.detail + ')' : '') + '\n');
         }
+        process.stdout.write(smoke.ok ? 'KIMI SMOKE: PASS\n' : 'KIMI SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
       }
-      process.stdout.write('\nDevin ACP session/load 冒烟验收…\n');
-      const smoke = await mod.verifyDevinAcpSmoke(parsedRef.sessionId, {
-        cwd: smokeCwd ?? process.cwd(),
-        home: parsedRef.dbPath,
-      });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      process.stdout.write('listed=' + String(smoke.listed) + ' loaded=' + String(smoke.loaded) + ' updates=' + smoke.updates.length + '\n');
-      if (smoke.error) process.stdout.write('error: ' + smoke.error + '\n');
-      process.stdout.write(smoke.ok ? 'ACP SMOKE: PASS\n' : 'ACP SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
-    } else {
-      const mod = await import('@sessionport/adapter-dsh');
-      process.stdout.write('\nDSH headless resume 冒烟测试…\n');
-      const home = mod.dshHome(typeof opts.home === 'string' ? opts.home : undefined);
-      // 会话记录在源 cwd 下；headless CLI 会校验 cwd，必须跟着会话走
-      let sessionCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
-      if (sessionCwd === undefined) {
-        try {
-          const bundle = await mod.readDshSession(String(opts.id), { home });
-          sessionCwd = bundle.root.meta.cwd;
-        } catch {
-          sessionCwd = undefined;
+      case 'step-code': {
+        const mod = await import('@sessionport/adapter-step-code');
+        const file = typeof values.file === 'string' ? values.file : undefined;
+        if (!file) fail('step-code --resume 冒烟需要 --file <jsonl>');
+        process.stdout.write('\nStep Code 原生 --export 加载验收…\n');
+        const smoke = await mod.exportSmokeStepCode({ filePath: file });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1200) + '\n');
+        if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1200) + '\n');
+        process.stdout.write(smoke.ok ? 'EXPORT SMOKE: PASS\n' : 'EXPORT SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
+      }
+      case 'devin': {
+        const mod = await import('@sessionport/adapter-devin');
+        const rawRef = typeof values.file === 'string' ? values.file : typeof opts.id === 'string' ? opts.id : '';
+        if (!rawRef) fail('devin --resume 冒烟需要 --id <sessionId> 或 --file <sessions.db#id>');
+        const parsedRef = mod.parseDevinInput(rawRef, opts.home as string | undefined);
+        let smokeCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
+        if (smokeCwd === undefined) {
+          try {
+            const bundle = await mod.readDevinSession(rawRef, { home: opts.home as string | undefined });
+            smokeCwd = bundle.root.meta.cwd;
+          } catch {
+            smokeCwd = undefined;
+          }
         }
+        process.stdout.write('\nDevin ACP session/load 冒烟验收…\n');
+        const smoke = await mod.verifyDevinAcpSmoke(parsedRef.sessionId, {
+          cwd: smokeCwd ?? process.cwd(),
+          home: parsedRef.dbPath,
+        });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        process.stdout.write('listed=' + String(smoke.listed) + ' loaded=' + String(smoke.loaded) + ' updates=' + smoke.updates.length + '\n');
+        if (smoke.error) process.stdout.write('error: ' + smoke.error + '\n');
+        process.stdout.write(smoke.ok ? 'ACP SMOKE: PASS\n' : 'ACP SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
       }
-      const smoke = await mod.resumeSmokeDsh({ home, sessionId: String(opts.id), cwd: sessionCwd });
-      process.stdout.write('command: ' + smoke.command + '\n');
-      process.stdout.write('loaded=' + String((smoke as { loaded?: boolean }).loaded) +
-        ' turnStarted=' + String((smoke as { turnStarted?: boolean }).turnStarted) +
-        ' missingCredential=' + String((smoke as { missingCredential?: boolean }).missingCredential) + '\n');
-      if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1500) + '\n');
-      if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1500) + '\n');
-      process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
-      if (!smoke.ok) process.exit(2);
+      case 'dsh': {
+        const mod = await import('@sessionport/adapter-dsh');
+        process.stdout.write('\nDSH headless resume 冒烟测试…\n');
+        const home = mod.dshHome(typeof opts.home === 'string' ? opts.home : undefined);
+        // 会话记录在源 cwd 下；headless CLI 会校验 cwd，必须跟着会话走
+        let sessionCwd = typeof opts.cwd === 'string' ? opts.cwd : undefined;
+        if (sessionCwd === undefined) {
+          try {
+            const bundle = await mod.readDshSession(String(opts.id), { home });
+            sessionCwd = bundle.root.meta.cwd;
+          } catch {
+            sessionCwd = undefined;
+          }
+        }
+        const smoke = await mod.resumeSmokeDsh({ home, sessionId: String(opts.id), cwd: sessionCwd });
+        process.stdout.write('command: ' + smoke.command + '\n');
+        process.stdout.write('loaded=' + String((smoke as { loaded?: boolean }).loaded) +
+          ' turnStarted=' + String((smoke as { turnStarted?: boolean }).turnStarted) +
+          ' missingCredential=' + String((smoke as { missingCredential?: boolean }).missingCredential) + '\n');
+        if (smoke.stdout) process.stdout.write('stdout: ' + String(smoke.stdout).slice(-1500) + '\n');
+        if (smoke.stderr) process.stdout.write('stderr: ' + String(smoke.stderr).slice(-1500) + '\n');
+        process.stdout.write(smoke.ok ? 'RESUME SMOKE: PASS\n' : 'RESUME SMOKE: FAIL\n');
+        if (!smoke.ok) process.exit(2);
+        break;
+      }
+      default: {
+        fail(
+          agent +
+            ' 不支持 --resume 冒烟测试（支持: claude-code / command-code / codex / opencode / dsh / kimi-code / step-code / devin）',
+        );
+      }
     }
   }
   if (!result.ok) process.exit(2);
-}
-
-function atomicWriteFile(filePath: string, data: Buffer | string): void {
-  const abs = resolve(filePath);
-  mkdirSync(dirname(abs), { recursive: true });
-  const tmpPath = abs + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-  writeFileSync(tmpPath, data);
-  renameSync(tmpPath, abs);
 }
 
 function normalizeFilterPath(raw: string): string {
@@ -1805,7 +2047,7 @@ function isBatchImportSource(raw: string): boolean {
   if (st.isFile()) {
     if (raw.toLowerCase().endsWith('.zip')) return true;
     try {
-      const head = readFileSync(raw).subarray(0, 32);
+      const head = Buffer.from(readFileHead(raw, 32), 'utf8');
       return isZipBuffer(head);
     } catch {
       return false;
@@ -1951,12 +2193,7 @@ async function cmdBatchExport(positionals: string[], values: CliValues): Promise
     if (home !== undefined && agentFilter === undefined) {
       fail('--home 需要配合 --agent 使用（各 agent 的数据根目录规则不同）');
     }
-    let limit = 0;
-    if (typeof values.limit === 'string') {
-      const parsedLimit = Number(values.limit);
-      if (!Number.isInteger(parsedLimit) || parsedLimit < 0) fail('--limit 需要非负整数（0 表示不截断）');
-      limit = parsedLimit;
-    }
+    const limit = parseIntOption(values.limit, '--limit', { min: 0, hint: '0 表示不截断' }) ?? 0;
     const homes = home !== undefined && agentFilter !== undefined ? ({ [agentFilter]: home } as Partial<Record<AgentId, string>>) : undefined;
     const listRes = await listAllSessions({
       agents: agentFilter === undefined ? undefined : [agentFilter],
@@ -2003,12 +2240,12 @@ async function cmdBatchExport(positionals: string[], values: CliValues): Promise
   const { buffer, manifest, files } = buildSessionArchive(bundles, { warnings });
   const isZipOut = outAbs.toLowerCase().endsWith('.zip');
   if (isZipOut) {
-    atomicWriteFile(outAbs, buffer);
+    writeFileAtomic(outAbs, buffer);
   } else {
     mkdirSync(outAbs, { recursive: true });
-    atomicWriteFile(join(outAbs, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    writeFileAtomic(join(outAbs, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
     for (const file of files) {
-      atomicWriteFile(join(outAbs, file.path), file.json);
+      writeFileAtomic(join(outAbs, file.path), file.json);
     }
   }
 
@@ -2040,10 +2277,11 @@ async function cmdBatchExport(positionals: string[], values: CliValues): Promise
 }
 
 async function cmdBatchImport(source: string, values: CliValues, _commandName: 'push' | 'sync'): Promise<void> {
-  const to = typeof values.to === 'string' ? values.to : '';
-  if (!to) fail('批量导入需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const rawTo = typeof values.to === 'string' ? values.to : '';
+  if (!rawTo) fail('批量导入需要 --to <agent>（' + WRITE_TARGETS.join(' / ') + '）');
+  const to = resolveAgentAlias(rawTo) ?? rawTo;
   const adapter = await getAdapter(to);
-  if (!adapter?.write) fail('不支持的目标 agent: ' + to);
+  if (!adapter?.write) fail('不支持的目标 agent: ' + rawTo);
   const target = to as AgentId;
 
   const rawDiverged = typeof values['on-diverged'] === 'string' ? values['on-diverged'].trim().toLowerCase() : undefined;
@@ -2119,9 +2357,10 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       const targetIdInput = extRef?.targetId ?? (typeof itemOpts.id === 'string' ? itemOpts.id : undefined);
       const preview = await writeTarget(target, effectiveBundle, itemOpts, targetIdInput, true);
       const current = await countTarget(target, preview, itemOpts);
+      const sourceHeadHash = eventFingerprint(effectiveBundle.root.events.at(-1));
       const decision: SyncDecision = planSync({
         ref: extRef,
-        source: { head: effectiveBundle.root.head, events: effectiveBundle.root.events.length },
+        source: { head: effectiveBundle.root.head, headHash: sourceHeadHash, events: effectiveBundle.root.events.length },
         target: { exists: current.exists, units: current.units },
       });
 
@@ -2229,6 +2468,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         targetUnits: outcome.units,
         sourceEvents: effectiveBundle.root.events.length,
         sourceHead: effectiveBundle.root.head,
+        ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
         updatedAt: new Date().toISOString(),
         sourceAgent: effectiveBundle.root.source.agent,
         ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
@@ -2350,18 +2590,49 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
   }
 }
 
-async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+const KNOWN_COMMANDS = new Set([
+  'inspect',
+  'export',
+  'pull',
+  'push',
+  'sync',
+  'merge-back',
+  'undo',
+  'status',
+  'verify',
+  'import',
+  'list',
+  'doctor',
+]);
+
+function hasHelpFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h') return true;
+  }
+  return false;
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const command = argv[0];
   if (!command || command === '--help' || command === '-h' || command === 'help') {
     process.stdout.write(USAGE + '\n');
     return;
   }
+  if (command === '--version' || command === '-v') {
+    process.stdout.write((readCliVersion() ?? '0.0.0') + '\n');
+    return;
+  }
   const rest = argv.slice(1);
+  if (KNOWN_COMMANDS.has(command) && hasHelpFlag(rest)) {
+    process.stdout.write(USAGE + '\n');
+    return;
+  }
   const parsed = parseArgs({
     args: rest,
     allowPositionals: true,
     options: {
+      help: { type: 'boolean', short: 'h' },
       all: { type: 'boolean' },
       'map-cwd': { type: 'string', multiple: true },
       'on-diverged': { type: 'string' },
@@ -2394,6 +2665,7 @@ async function main(): Promise<void> {
       'summary-llm': { type: 'string' },
       'summary-cmd': { type: 'string' },
       into: { type: 'string' },
+      'create-conversation': { type: 'boolean' },
       'handoff-only': { type: 'boolean' },
       'ls-address': { type: 'string' },
       'csrf-token': { type: 'string' },
@@ -2424,6 +2696,40 @@ async function main(): Promise<void> {
     const source = positionals[0];
     if (!source) fail('inspect 需要 <source>');
     const bundle = await loadBundle(source);
+    if (values.json === true) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            irVersion: bundle.irVersion,
+            sessions: 1 + bundle.children.length,
+            totalEvents: bundleEventCount(bundle),
+            root: {
+              id: bundle.root.id,
+              source: bundle.root.source,
+              meta: bundle.root.meta,
+              head: bundle.root.head,
+              events: bundle.root.events.length,
+              kinds: eventKindCounts(bundle.root),
+              notices: bundle.root.notices,
+            },
+            children: bundle.children.map((child) => ({
+              id: child.session.id,
+              ...(child.label !== undefined ? { label: child.label } : {}),
+              ...(child.viaToolCallId !== undefined ? { viaToolCallId: child.viaToolCallId } : {}),
+              source: child.session.source,
+              meta: child.session.meta,
+              head: child.session.head,
+              events: child.session.events.length,
+              kinds: eventKindCounts(child.session),
+              notices: child.session.notices,
+            })),
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+      return;
+    }
     process.stdout.write(summarize(bundle) + '\n');
     printNotices(bundle.root.notices);
     for (const child of bundle.children) printNotices(child.session.notices);
@@ -2441,11 +2747,53 @@ async function main(): Promise<void> {
     const source = positionals[0];
     if (!source) fail(command + ' 需要 <source>（或传 --all / --agent <agent> 进行批量导出）');
     const bundle = await loadBundle(source);
-    const body = JSON.stringify(bundle, null, 2);
     if (typeof values.out === 'string') {
-      atomicWriteFile(values.out, body + '\n');
-      process.stdout.write('IR 已写入 ' + resolve(values.out) + '（' + bundleEventCount(bundle) + ' 事件）\n');
+      const outRaw = values.out.trim();
+      if (!outRaw) fail('--out 不能为空');
+      const outAbs = resolve(outRaw);
+      if (outAbs.toLowerCase().endsWith('.zip')) {
+        const { buffer, manifest } = buildSessionArchive([bundle]);
+        writeFileAtomic(outAbs, buffer);
+        if (values.json === true) {
+          process.stdout.write(
+            JSON.stringify(
+              {
+                outPath: outAbs,
+                format: 'zip',
+                exportedCount: manifest.exportedCount,
+                events: bundleEventCount(bundle),
+                sessions: manifest.sessions,
+              },
+              null,
+              2,
+            ) + '\n',
+          );
+        } else {
+          process.stdout.write(
+            'IR 归档已写入 ' + outAbs + '（' + manifest.exportedCount + ' 个会话，' + bundleEventCount(bundle) + ' 事件，.zip 归档）\n',
+          );
+        }
+        return;
+      }
+      const body = JSON.stringify(bundle, null, 2);
+      writeFileAtomic(outAbs, body + '\n');
+      if (values.json === true) {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              outPath: outAbs,
+              format: 'ir-json',
+              events: bundleEventCount(bundle),
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+      } else {
+        process.stdout.write('IR 已写入 ' + outAbs + '（' + bundleEventCount(bundle) + ' 事件）\n');
+      }
     } else {
+      const body = JSON.stringify(bundle, null, 2);
       process.stdout.write(body + '\n');
     }
     return;
@@ -2496,6 +2844,24 @@ async function main(): Promise<void> {
   fail('未知命令: ' + command);
 }
 
-main().catch((error: unknown) => {
-  fail(error instanceof Error ? error.message : String(error));
-});
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(resolve(entry));
+    return selfPath === entryPath;
+  } catch {
+    try {
+      return resolve(fileURLToPath(import.meta.url)) === resolve(entry);
+    } catch {
+      return false;
+    }
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch((error: unknown) => {
+    fail(error instanceof Error ? error.message : String(error));
+  });
+}

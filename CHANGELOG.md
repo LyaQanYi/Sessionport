@@ -717,16 +717,6 @@ npm: `sesport@0.1.3` (bins `sesport` / `sesp` / `sessionport`). Desktop dmg/zip 
   `claude.subagent-separate-session` loss is gone; unverified UI/resume behavior is reported as an
   info loss instead.
 
-## [0.1.1] — 2026-10-22
-
-First public release.
-
-- npm package is **`sesport`** (`sesp` was rejected by npm as "too similar to existing packages"),
-  with bins `sesport` / `sesp` / `sessionport`. The registry treats the CI publish as a staged
-  release; the final `latest` tag points at `0.1.1`.
-- GitHub repo: <https://github.com/LyaQanYi/Sessionport>; desktop dmg/zip attached to the
-  `v0.1.1` GitHub release.
-
 ## [0.1.2] — 2026-10-22
 
 npm: `sesport@0.1.2` (bins `sesport` / `sesp` / `sessionport`). Desktop dmg/zip attached to the
@@ -765,6 +755,16 @@ npm: `sesport@0.1.2` (bins `sesport` / `sesp` / `sessionport`). Desktop dmg/zip 
   (`agentType`) and `viaToolCallId` (`toolUseId`); workflow labels become titles when there is no
   description. Verified on real data: a 101-subagent session reads in ~0.3 s.
   See `research/claude-code-subagents.md`.
+
+## [0.1.1] — 2026-10-22
+
+First public release.
+
+- npm package is **`sesport`** (`sesp` was rejected by npm as "too similar to existing packages"),
+  with bins `sesport` / `sesp` / `sessionport`. The registry treats the CI publish as a staged
+  release; the final `latest` tag points at `0.1.1`.
+- GitHub repo: <https://github.com/LyaQanYi/Sessionport>; desktop dmg/zip attached to the
+  `v0.1.1` GitHub release.
 
 ## [0.1.0] — 2026-10-20
 

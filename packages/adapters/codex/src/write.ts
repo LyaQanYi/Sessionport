@@ -1,13 +1,20 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { appendFile, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { isAbsolute, join, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
-import { LossCollector, normalizeToolCall } from '@sessionport/core';
+import {
+  hasSqliteTable,
+  LossCollector,
+  normalizeToolCall,
+  openSqliteSafe,
+  runSqliteTransaction,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrContent, IrEvent, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
-import { codexHome, codexRolloutPath, threadIndexPath } from './wire.ts';
+import { codexHome, codexRolloutPath, compressZstd, decompressZstd, isZstdBuffer, threadIndexPath } from './wire.ts';
 import type { CodexLine, CodexSessionMeta } from './wire.ts';
 
 export const CODEX_CAPS: ExportCaps = {
@@ -43,6 +50,10 @@ export interface WriteCodexOptions {
   /** 是否把跨源工具调用改写为 Codex 原生工具（默认 true；--raw-tools 可关闭） */
   normalizeTools?: boolean;
   dryRun?: boolean;
+  /** 内部使用：appendCodexDelta 预加载的历史 call_id 集合，确保跨批次 tool_result 保持配对 */
+  _knownCallIds?: Iterable<string>;
+  /** 内部使用：appendCodexDelta 预加载的历史 custom_tool_call call_id 集合 */
+  _customCallIds?: Iterable<string>;
 }
 
 export interface WriteCodexResult extends WriteReport {
@@ -61,7 +72,7 @@ interface Chunk {
   blocks: string[];
 }
 
-function textOf(content: IrContent[]): string {
+function textOf(content: IrContent[], losses?: LossCollector): string {
   return content
     .map((block) => {
       switch (block.type) {
@@ -70,6 +81,10 @@ function textOf(content: IrContent[]): string {
         case 'terminal':
           return block.text;
         case 'image':
+          losses?.add('codex.tool-result-image-dropped', '工具结果中的图片无法直接写入 Codex rollout，已降级为文本占位', {
+            count: 1,
+            severity: 'warning',
+          });
           return '[image: ' + block.ref + ']';
         case 'json':
           return JSON.stringify(block.value);
@@ -109,15 +124,17 @@ export function detectCodexModelProvider(home: string): string {
   const dbPath = join(home, 'state_5.sqlite');
   if (existsSync(dbPath)) {
     try {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
+      const db = openSqliteSafe(dbPath, { readonly: true });
       try {
-        const row = db
-          .prepare(
-            "SELECT model_provider FROM threads WHERE model_provider IS NOT NULL AND trim(model_provider) != '' ORDER BY updated_at DESC LIMIT 1",
-          )
-          .get() as { model_provider?: unknown } | undefined;
-        if (typeof row?.model_provider === 'string' && row.model_provider.trim().length > 0) {
-          return row.model_provider.trim();
+        if (hasSqliteTable(db, 'threads')) {
+          const row = db
+            .prepare(
+              "SELECT model_provider FROM threads WHERE model_provider IS NOT NULL AND trim(model_provider) != '' ORDER BY updated_at DESC LIMIT 1",
+            )
+            .get() as { model_provider?: unknown } | undefined;
+          if (typeof row?.model_provider === 'string' && row.model_provider.trim().length > 0) {
+            return row.model_provider.trim();
+          }
         }
       } finally {
         db.close();
@@ -242,7 +259,8 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
   };
 
   let pendingCallIds: string[] = [];
-  const customCallIds = new Set<string>();
+  const knownCallIds = new Set<string>(options._knownCallIds ?? []);
+  const customCallIds = new Set<string>(options._customCallIds ?? []);
   const toolOutputPayload = (callId: string, output: string): Record<string, unknown> =>
     customCallIds.has(callId)
       ? { type: 'custom_tool_call_output', id: 'ctco_' + randomUUID(), call_id: callId, output }
@@ -280,6 +298,13 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       if (event.role === 'user' && event.synthetic && !options.keepInjected) {
         losses.add('codex.injected-message-dropped', '目标端注入的消息（运行时上下文、技能目录等）已丢弃；Codex 会注入自己的', { severity: 'info' });
         continue;
+      }
+      const droppedImages = event.parts.filter((part) => part.type === 'image').length;
+      if (droppedImages > 0) {
+        losses.add('codex.image-part-dropped', 'Codex rollout 写入暂不支持内联图片，消息中的图片已丢弃', {
+          count: droppedImages,
+          severity: 'warning',
+        });
       }
       const text = event.parts.filter((part) => part.type === 'text').map((part) => (part as { text: string }).text).join('\n');
       if (text.length === 0) continue;
@@ -322,7 +347,6 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       continue;
     }
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('codex.opaque-reasoning-dropped', '源端 reasoning 是密文（无可用明文），已丢弃', { severity: 'warning' });
         continue;
@@ -351,6 +375,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
         },
         at,
       );
+      counts.reasoning += 1;
       continue;
     }
     if (event.kind === 'tool_call') {
@@ -367,6 +392,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
         losses.add('codex.tool-unmapped', '工具调用无法映射到目标端原生工具，保留源端工具名', { severity: 'info' });
       }
       pendingCallIds.push(event.callId);
+      knownCallIds.add(event.callId);
       const useCustom = normalized.custom === true || typeof normalized.input === 'string';
       if (useCustom) {
         customCallIds.add(event.callId);
@@ -403,11 +429,38 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       continue;
     }
     if (event.kind === 'tool_result') {
+      if (event.isError === true) {
+        losses.add('codex.tool-error-flag-dropped', 'Codex function_call_output 无独立 isError 标志位，错误状态已丢失', {
+          count: 1,
+          severity: 'warning',
+        });
+      }
+      const outputText = textOf(event.content, losses);
+      if (event.callId.length === 0 || !knownCallIds.has(event.callId)) {
+        losses.add('codex.orphan-tool-result', '孤立 tool_result（找不到对应 tool_call）已降级为文本消息', {
+          count: 1,
+          severity: 'warning',
+        });
+        const fallbackText = '[tool_result ' + (event.callId || 'orphan') + '] ' + outputText;
+        push(
+          {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              id: 'msg_' + randomUUID(),
+              role: 'user',
+              content: [{ type: 'input_text', text: fallbackText }],
+            },
+          },
+          at,
+        );
+        continue;
+      }
       pendingCallIds = pendingCallIds.filter((id) => id !== event.callId);
       push(
         {
           type: 'response_item',
-          payload: toolOutputPayload(event.callId, textOf(event.content)),
+          payload: toolOutputPayload(event.callId, outputText),
         },
         at,
       );
@@ -462,8 +515,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
   let threadsRowWritten = false;
 
   if (!options.dryRun) {
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, body, 'utf8');
+    await writeFileAtomicAsync(filePath, body);
     if (options.register === true) {
       try {
         await appendFile(threadIndexPath(home), JSON.stringify({ id: sessionId, thread_name: title, updated_at: new Date().toISOString() }) + '\n', 'utf8');
@@ -474,20 +526,24 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
       try {
         const dbPath = join(home, 'state_5.sqlite');
         if (existsSync(dbPath)) {
-          const db = new DatabaseSync(dbPath);
+          const db = openSqliteSafe(dbPath);
           try {
-            threadsRowWritten = upsertCodexThreadRow(db, {
-              id: sessionId,
-              rolloutPath: filePath,
-              createdAtMs: at.getTime(),
-              updatedAtMs: Date.now(),
-              provider,
-              cwd,
-              title,
-              cliVersion,
-              firstUser: firstUserMessage(session) ?? '',
-              historyMode: header.history_mode ?? 'legacy',
-            });
+            if (hasSqliteTable(db, 'threads')) {
+              threadsRowWritten = runSqliteTransaction(db, () =>
+                upsertCodexThreadRow(db, {
+                  id: sessionId,
+                  rolloutPath: filePath,
+                  createdAtMs: at.getTime(),
+                  updatedAtMs: Date.now(),
+                  provider,
+                  cwd,
+                  title,
+                  cliVersion,
+                  firstUser: firstUserMessage(session) ?? '',
+                  historyMode: header.history_mode ?? 'legacy',
+                }),
+              );
+            }
           } finally {
             db.close();
           }
@@ -525,14 +581,16 @@ export interface AppendCodexDeltaResult extends WriteCodexResult {
   totalLines: number;
 }
 
-/** 仅向已有 Codex rollout 尾部追加增量行，保留 session_meta / encrypted_content 前缀不变并接续 paginated ordinal */
+/** 仅向已有 Codex rollout 尾部追加增量行，保留 session_meta / encrypted_content 前缀不变并接续 paginated ordinal（兼容 .jsonl 与 .jsonl.zst） */
 export async function appendCodexDelta(
   filePath: string,
   deltaBundle: IrBundle,
   options: WriteCodexOptions = {},
 ): Promise<AppendCodexDeltaResult> {
   const existingBuf = await readFile(filePath);
-  const existingText = existingBuf.toString('utf8');
+  const isZstd = filePath.endsWith('.zst') || isZstdBuffer(existingBuf);
+  const existingPlainBuf = isZstd ? decompressZstd(existingBuf) : existingBuf;
+  const existingText = existingPlainBuf.toString('utf8');
   const existingLines = existingText.split('\n').filter((line) => line.trim().length > 0);
   if (existingLines.length === 0) {
     throw new Error('Codex rollout 为空，无法尾部追加: ' + filePath);
@@ -542,6 +600,8 @@ export async function appendCodexDelta(
   let cwd = options.cwd;
   let historyMode: 'legacy' | 'paginated' = options.historyMode ?? 'legacy';
   let maxOrdinal = -1;
+  const historicalCallIds = new Set<string>();
+  const historicalCustomCallIds = new Set<string>();
 
   for (const rawLine of existingLines) {
     try {
@@ -549,8 +609,10 @@ export async function appendCodexDelta(
         type?: unknown;
         ordinal?: unknown;
         payload?: {
+          type?: unknown;
           id?: unknown;
           session_id?: unknown;
+          call_id?: unknown;
           cwd?: unknown;
           history_mode?: unknown;
         };
@@ -566,6 +628,22 @@ export async function appendCodexDelta(
         }
         if (parsed.payload.history_mode === 'paginated') historyMode = 'paginated';
       }
+      if (parsed.type === 'response_item' && parsed.payload) {
+        const itemType = parsed.payload.type;
+        const callId = typeof parsed.payload.call_id === 'string' && parsed.payload.call_id.length > 0
+          ? parsed.payload.call_id
+          : typeof parsed.payload.id === 'string' && parsed.payload.id.length > 0
+            ? parsed.payload.id
+            : undefined;
+        if (callId !== undefined) {
+          if (itemType === 'function_call') {
+            historicalCallIds.add(callId);
+          } else if (itemType === 'custom_tool_call') {
+            historicalCallIds.add(callId);
+            historicalCustomCallIds.add(callId);
+          }
+        }
+      }
     } catch {
       // 跳过坏行
     }
@@ -579,6 +657,8 @@ export async function appendCodexDelta(
     filePath,
     register: false,
     dryRun: true,
+    _knownCallIds: historicalCallIds,
+    _customCallIds: historicalCustomCallIds,
   });
 
   const nextOrdinalStart = maxOrdinal >= 0 ? maxOrdinal + 1 : existingLines.length;
@@ -588,11 +668,11 @@ export async function appendCodexDelta(
       : dryReport.rows;
 
   if (rowsToAppend.length > 0 && options.dryRun !== true) {
-    const needsNewline = existingBuf.length > 0 && existingBuf[existingBuf.length - 1] !== 0x0a;
+    const needsNewline = existingPlainBuf.length > 0 && existingPlainBuf[existingPlainBuf.length - 1] !== 0x0a;
     const body = (needsNewline ? '\n' : '') + rowsToAppend.map((line) => JSON.stringify(line)).join('\n') + '\n';
-    const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-    await writeFile(tmpPath, Buffer.concat([existingBuf, Buffer.from(body, 'utf8')]));
-    await rename(tmpPath, filePath);
+    const mergedPlain = Buffer.concat([existingPlainBuf, Buffer.from(body, 'utf8')]);
+    const outBuf = isZstd ? compressZstd(mergedPlain) : mergedPlain;
+    await writeFileAtomicAsync(filePath, outBuf);
   }
 
   return {

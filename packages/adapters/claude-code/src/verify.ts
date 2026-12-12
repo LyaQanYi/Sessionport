@@ -121,8 +121,17 @@ function missingToolResults(rows: AnyRow[]): number {
     if (row.type !== 'assistant') continue;
     const toolUses = blocksOf(row).filter((b) => b.type === 'tool_use').map((b) => b.id);
     if (toolUses.length === 0) continue;
-    const next = rows.slice(i + 1).find((r) => r.type === 'user');
-    const resultIds = new Set(blocksOf(next ?? {}).filter((b) => b.type === 'tool_result').map((b) => b.tool_use_id));
+    const resultIds = new Set<string>();
+    for (let j = i + 1; j < rows.length; j += 1) {
+      const candidate = rows[j]!;
+      if (candidate.type === 'assistant') break;
+      if (candidate.type !== 'user') continue;
+      for (const block of blocksOf(candidate)) {
+        if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+          resultIds.add(block.tool_use_id);
+        }
+      }
+    }
     for (const id of toolUses) if (id && !resultIds.has(id)) missing += 1;
   }
   return missing;
@@ -441,6 +450,13 @@ export function resumeSmoke(options: {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let settled = false;
+    const finish = (result: ResumeSmokeResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveResult(result);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
@@ -451,9 +467,19 @@ export function resumeSmoke(options: {
     child.stderr.on('data', (d: Buffer) => {
       stderr += d.toString();
     });
+    child.on('error', (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      finish({
+        ok: false,
+        command,
+        exitCode: null,
+        stdout: stdout.slice(-4000),
+        stderr: (stderr ? stderr + '\n' + msg : msg).slice(-4000),
+        timedOut,
+      });
+    });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolveResult({
+      finish({
         ok: code === 0 && !timedOut && stdout.includes('RESUME_OK'),
         command,
         exitCode: code,

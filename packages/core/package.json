@@ -12,7 +12,9 @@
     "./adapter": "./src/adapter.ts",
     "./history": "./src/history.ts",
     "./merge": "./src/merge.ts",
-    "./archive": "./src/archive.ts"
+    "./archive": "./src/archive.ts",
+    "./io": "./src/io.ts",
+    "./sqlite": "./src/sqlite.ts"
   },
   "license": "Apache-2.0",
   "engines": {

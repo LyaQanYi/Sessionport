@@ -105,12 +105,8 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateInstallRequest {
-  version: string;
-  tag: string;
-  releaseUrl: string;
-  primaryAsset?: UpdateAssetInfo;
-  fallbackAsset?: UpdateAssetInfo;
-  checksumAsset?: UpdateAssetInfo;
+  tag?: string;
+  version?: string;
 }
 
 export interface UpdateInstallResult {
@@ -220,7 +216,7 @@ export function isTrustedReleasePageUrl(rawUrl: string): boolean {
   }
 }
 
-/** 验证更新资产下载与重定向 URL，仅放行本仓库 Release 下载路径和 GitHub 官方资产 CDN */
+/** 验证更新资产初始下载 URL，仅放行本仓库官方 GitHub Release 资产地址（不直接信任任意第三方 CDN URL） */
 export function isTrustedDownloadUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -232,6 +228,19 @@ export function isTrustedDownloadUrl(rawUrl: string): boolean {
     if (host === 'api.github.com') {
       return /^\/repos\/LyaQanYi\/Sessionport\/releases\/assets\/\d+$/i.test(parsed.pathname);
     }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** 验证官方 Release 下载触发的 30x 重定向目标，允许跳转至 GitHub 官方资产 CDN 域名 */
+export function isTrustedRedirectUrl(rawUrl: string): boolean {
+  if (isTrustedDownloadUrl(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
     if (TRUSTED_CDN_HOSTS.has(host)) {
       return parsed.pathname.length > 1;
     }
@@ -434,6 +443,52 @@ function stripLeadingV(tag: string): string {
   return tag.trim().replace(/^[vV]/, '');
 }
 
+interface CachedVerifiedRelease {
+  tag: string;
+  version: string;
+  releaseUrl: string;
+  assets: GitHubReleaseAsset[];
+  checkedAt: string;
+}
+
+const verifiedReleaseCache = new Map<string, CachedVerifiedRelease>();
+let latestVerifiedTag: string | undefined;
+
+/** 清空主进程已验证 Release 缓存（测试隔离用） */
+export function clearVerifiedReleaseCache(): void {
+  verifiedReleaseCache.clear();
+  latestVerifiedTag = undefined;
+}
+
+function resolveCachedRelease(request: UpdateInstallRequest): CachedVerifiedRelease {
+  const candidates: string[] = [];
+  if (request.tag) {
+    candidates.push(request.tag.trim());
+    const stripped = stripLeadingV(request.tag);
+    candidates.push(`v${stripped}`);
+  }
+  if (request.version) {
+    const stripped = stripLeadingV(request.version);
+    candidates.push(`v${stripped}`);
+    candidates.push(stripped);
+  }
+  if (candidates.length === 0 && latestVerifiedTag) {
+    candidates.push(latestVerifiedTag);
+  }
+
+  for (const key of candidates) {
+    const found = verifiedReleaseCache.get(key);
+    if (found) return found;
+  }
+  if (request.version) {
+    const wanted = stripLeadingV(request.version);
+    for (const entry of verifiedReleaseCache.values()) {
+      if (entry.version === wanted) return entry;
+    }
+  }
+  throw new AppError('updater.releaseNotChecked', '未找到已校验的更新版本，请先重新检查更新');
+}
+
 async function fetchWithTrustedRedirects(
   url: string,
   options: { fetchImpl?: typeof fetch; headers?: Record<string, string>; timeoutMs?: number; assetName?: string } = {},
@@ -443,7 +498,8 @@ async function fetchWithTrustedRedirects(
   let currentUrl = url;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    if (!isTrustedDownloadUrl(currentUrl)) {
+    const trusted = hop === 0 ? isTrustedDownloadUrl(currentUrl) : isTrustedRedirectUrl(currentUrl);
+    if (!trusted) {
       throw new AppError('updater.untrustedUrl', '拒绝访问非受信下载域名: ' + currentUrl, { url: currentUrl });
     }
     let response: Response;
@@ -545,15 +601,28 @@ export async function checkForUpdates(
 
   const latestVersion = stripLeadingV(release.tag_name);
   const updateAvailable = compareSemver(latestVersion, deps.currentVersion) > 0;
-  const assetSelection = selectUpdateAssets(release.assets ?? [], platform, arch);
+  const trustedAssets = (release.assets ?? []).filter(
+    (asset) => Boolean(asset?.name) && isTrustedDownloadUrl(asset.browser_download_url),
+  );
+  const assetSelection = selectUpdateAssets(trustedAssets, platform, arch);
   const notes = extractBilingualReleaseNotes(release.body);
   const hasChecksum = Boolean(assetSelection.checksumAsset);
   const canSelfInstall = cap.supported && assetSelection.strategy === 'mac-zip-replace' && hasChecksum;
   const selfInstallReason = !cap.supported
     ? cap.reason
-    : assetSelection.strategy === 'mac-zip-replace' && !hasChecksum
+    : assetSelection.strategy !== 'manual' && !hasChecksum
       ? 'missing-checksum'
       : undefined;
+
+  const releaseUrl = safeReleaseUrl(release.html_url);
+  verifiedReleaseCache.set(release.tag_name, {
+    tag: release.tag_name,
+    version: latestVersion,
+    releaseUrl,
+    assets: trustedAssets,
+    checkedAt,
+  });
+  latestVerifiedTag = release.tag_name;
 
   return {
     currentVersion: deps.currentVersion,
@@ -563,7 +632,7 @@ export async function checkForUpdates(
     latestTag: release.tag_name,
     prerelease: Boolean(release.prerelease),
     publishedAt: release.published_at ?? undefined,
-    releaseUrl: safeReleaseUrl(release.html_url),
+    releaseUrl,
     releaseNotes: extractReleaseNotesForLocale(release.body, locale),
     releaseNotesZh: notes.zh ?? notes.raw,
     releaseNotesEn: notes.en ?? notes.raw,
@@ -577,17 +646,25 @@ export async function checkForUpdates(
   };
 }
 
-/** 流式下载单个资产到 destPath；提供 expectedSha256 时在落盘后强制校验，失败即删 */
+const SHA256_HEX_RE = /^[a-fA-F0-9]{64}$/;
+
+/** 流式下载单个资产到 destPath；强制要求合法 SHA-256 期望值并在落盘前校验，失败即删 */
 export async function downloadVerifiedAsset(
   asset: UpdateAssetInfo,
   destPath: string,
   options: {
-    expectedSha256?: string;
+    expectedSha256: string;
     fetchImpl?: typeof fetch;
     onProgress?: (event: UpdateProgressEvent) => void;
     userAgent?: string;
-  } = {},
-): Promise<{ path: string; sha256: string; verified: boolean }> {
+  },
+): Promise<{ path: string; sha256: string; verified: true }> {
+  if (!options.expectedSha256 || !SHA256_HEX_RE.test(options.expectedSha256)) {
+    throw new AppError('updater.missingChecksum', `缺少 ${asset.name} 的 SHA-256 校验值，已拒绝下载安装`, {
+      assetName: asset.name,
+    });
+  }
+
   const response = await fetchWithTrustedRedirects(asset.url, {
     fetchImpl: options.fetchImpl,
     assetName: asset.name,
@@ -661,21 +738,19 @@ export async function downloadVerifiedAsset(
     });
 
     const digest = hash.digest('hex').toLowerCase();
-    if (options.expectedSha256) {
-      options.onProgress?.({ phase: 'verifying', assetName: asset.name });
-      if (digest !== options.expectedSha256.toLowerCase()) {
-        await rm(tempPath, { force: true }).catch(() => {});
-        throw new AppError('updater.checksumMismatch', `${asset.name} SHA-256 校验未通过，已终止安装`, {
-          assetName: asset.name,
-        });
-      }
+    options.onProgress?.({ phase: 'verifying', assetName: asset.name });
+    if (digest !== options.expectedSha256.toLowerCase()) {
+      await rm(tempPath, { force: true }).catch(() => {});
+      throw new AppError('updater.checksumMismatch', `${asset.name} SHA-256 校验未通过，已终止安装`, {
+        assetName: asset.name,
+      });
     }
 
     await rename(tempPath, destPath);
     return {
       path: destPath,
       sha256: digest,
-      verified: Boolean(options.expectedSha256),
+      verified: true,
     };
   } catch (err) {
     writer.destroy();
@@ -772,8 +847,13 @@ async function downloadAndOpenDmg(
   deps: InstallUpdateDeps,
   fallbackReason?: string,
 ): Promise<UpdateInstallResult> {
-  const destPath = join(deps.downloadsDir, basename(dmgAsset.name));
   const expectedSha = checksumMap?.get(dmgAsset.name);
+  if (!expectedSha) {
+    throw new AppError('updater.missingChecksum', `缺少 ${dmgAsset.name} 的 SHA-256 校验值，已拒绝下载安装`, {
+      assetName: dmgAsset.name,
+    });
+  }
+  const destPath = join(deps.downloadsDir, basename(dmgAsset.name));
   const downloaded = await downloadVerifiedAsset(dmgAsset, destPath, {
     expectedSha256: expectedSha,
     fetchImpl: deps.fetchImpl,
@@ -796,14 +876,17 @@ async function downloadAndOpenDmg(
 }
 
 async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpdateDeps): Promise<UpdateInstallResult> {
+  const cached = resolveCachedRelease(request);
+  const selected = selectUpdateAssets(cached.assets, deps.platform, deps.arch);
+
   const execFn =
     deps.execFileImpl ??
     (async (file, args) => execFileAsync(file, [...args], { encoding: 'utf8' }));
   const spawnFn = deps.spawnImpl ?? spawn;
   const checkWritable = deps.checkWritableDir ?? defaultCheckWritableBundle;
 
-  deps.onProgress?.({ phase: 'fetching', assetName: request.checksumAsset?.name });
-  const checksumMap = await fetchChecksumsMap(request.checksumAsset, {
+  deps.onProgress?.({ phase: 'fetching', assetName: selected.checksumAsset?.name });
+  const checksumMap = await fetchChecksumsMap(selected.checksumAsset, {
     fetchImpl: deps.fetchImpl,
     currentVersion: deps.currentVersion,
   });
@@ -815,18 +898,18 @@ async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpda
       execPath: deps.execPath,
     });
 
-    const zipAsset = request.primaryAsset?.name.toLowerCase().endsWith('.zip') ? request.primaryAsset : undefined;
-    const dmgAsset = request.fallbackAsset?.name.toLowerCase().endsWith('.dmg')
-      ? request.fallbackAsset
-      : request.primaryAsset?.name.toLowerCase().endsWith('.dmg')
-        ? request.primaryAsset
+    const zipAsset = selected.primaryAsset?.name.toLowerCase().endsWith('.zip') ? selected.primaryAsset : undefined;
+    const dmgAsset = selected.fallbackAsset?.name.toLowerCase().endsWith('.dmg')
+      ? selected.fallbackAsset
+      : selected.primaryAsset?.name.toLowerCase().endsWith('.dmg')
+        ? selected.primaryAsset
         : undefined;
 
     if (!cap.supported || !cap.appBundlePath) {
       if (dmgAsset) {
         return downloadAndOpenDmg(dmgAsset, checksumMap, deps, cap.reason);
       }
-      return openFallbackReleasePage(request.releaseUrl, deps, cap.reason ?? 'unsupported-platform');
+      return openFallbackReleasePage(cached.releaseUrl, deps, cap.reason ?? 'unsupported-platform');
     }
 
     const zipExpectedSha = zipAsset ? checksumMap?.get(zipAsset.name) : undefined;
@@ -835,7 +918,12 @@ async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpda
       if (dmgAsset) {
         return downloadAndOpenDmg(dmgAsset, checksumMap, deps, reason);
       }
-      return openFallbackReleasePage(request.releaseUrl, deps, reason);
+      if (!zipExpectedSha && zipAsset) {
+        throw new AppError('updater.missingChecksum', `缺少 ${zipAsset.name} 的 SHA-256 校验值，已拒绝下载安装`, {
+          assetName: zipAsset.name,
+        });
+      }
+      return openFallbackReleasePage(cached.releaseUrl, deps, reason);
     }
 
     const writable = await checkWritable(dirname(cap.appBundlePath), cap.appBundlePath);
@@ -843,7 +931,7 @@ async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpda
       if (dmgAsset) {
         return downloadAndOpenDmg(dmgAsset, checksumMap, deps, 'unwritable-destination');
       }
-      return openFallbackReleasePage(request.releaseUrl, deps, 'unwritable-destination');
+      return openFallbackReleasePage(cached.releaseUrl, deps, 'unwritable-destination');
     }
 
     const stageDir = await mkdtemp(join(tmpdir(), 'sessionport-update-'));
@@ -927,13 +1015,18 @@ async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpda
   }
 
   if (deps.platform === 'win32') {
-    const exeAsset = request.primaryAsset?.name.toLowerCase().endsWith('.exe') ? request.primaryAsset : undefined;
+    const exeAsset = selected.primaryAsset?.name.toLowerCase().endsWith('.exe') ? selected.primaryAsset : undefined;
     if (!exeAsset) {
-      return openFallbackReleasePage(request.releaseUrl, deps, 'missing-installer');
+      return openFallbackReleasePage(cached.releaseUrl, deps, 'missing-installer');
     }
 
-    const destPath = join(deps.downloadsDir, basename(exeAsset.name));
     const expectedSha = checksumMap?.get(exeAsset.name);
+    if (!expectedSha) {
+      throw new AppError('updater.missingChecksum', `缺少 ${exeAsset.name} 的 SHA-256 校验值，已拒绝下载安装`, {
+        assetName: exeAsset.name,
+      });
+    }
+    const destPath = join(deps.downloadsDir, basename(exeAsset.name));
     const downloaded = await downloadVerifiedAsset(exeAsset, destPath, {
       expectedSha256: expectedSha,
       fetchImpl: deps.fetchImpl,
@@ -957,7 +1050,7 @@ async function runInstallUpdate(request: UpdateInstallRequest, deps: InstallUpda
     };
   }
 
-  return openFallbackReleasePage(request.releaseUrl, deps, 'unsupported-platform');
+  return openFallbackReleasePage(cached.releaseUrl, deps, 'unsupported-platform');
 }
 
 /**

@@ -207,3 +207,122 @@ test('runDoctor 与 formatDoctorMarkdownReport：覆盖全部已登记 harness �
   assert.ok(!md.includes('/Users/alice'), '诊断报告不得包含用户家目录路径');
   assert.ok(formatDriftWarning(report.entries.find((e) => e.agent === 'codex')!) !== undefined);
 });
+
+test('H-17 doctor: mock win32 不泄露宿主家目录、Devin Desktop 双轨基线、以及 Windows .cmd EINVAL 安全回退', async () => {
+  const { defaultDataDirForAgent, execVersionProbe, parseWindowsCmdJsTarget } = await import('../src/doctor.ts');
+
+  // 1. mock win32 + ~/x 环境变量必须按注入的 win32 homeDir 解析，绝不泄露 Linux 宿主路径
+  const winDeps = {
+    platform: 'win32' as const,
+    homeDir: 'C:\\Users\\alice',
+    env: {
+      KIMI_HOME: '~/x',
+      CLAUDE_CONFIG_DIR: '~\\claude-cfg',
+      CHISEL_SESSION_DB: '~/devin-data/sessions.db',
+    },
+    exists: () => false,
+  };
+  assert.equal(defaultDataDirForAgent('kimi-code', winDeps), 'C:\\Users\\alice\\x');
+  assert.equal(defaultDataDirForAgent('claude-code', winDeps), 'C:\\Users\\alice\\claude-cfg');
+  assert.equal(defaultDataDirForAgent('devin', winDeps), 'C:\\Users\\alice\\devin-data');
+
+  // 2. Devin Desktop 3.15.14 双轨基线应判定 match 而非 older；3.16.0 -> newer；3.14.0 -> older
+  const devinPlist = '/Applications/Devin.app/Contents/Info.plist';
+  const devinDesktopMatch = probeHarnessVersion(
+    'devin',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.local/share/devin/cli' || p === devinPlist,
+      readText: (p) =>
+        p === devinPlist
+          ? '<plist><dict><key>CFBundleShortVersionString</key><string>3.15.14</string></dict></plist>'
+          : undefined,
+    }),
+  );
+  assert.equal(devinDesktopMatch.installedVersion, '3.15.14');
+  assert.equal(devinDesktopMatch.verifiedVersion, '3.15.14');
+  assert.equal(devinDesktopMatch.status, 'match');
+  assert.equal(devinDesktopMatch.warning, undefined);
+
+  const devinDesktopNewer = probeHarnessVersion(
+    'devin',
+    mockDeps({
+      exists: (p) => p === '/Users/alice/.local/share/devin/cli' || p === devinPlist,
+      readText: (p) =>
+        p === devinPlist
+          ? '<plist><dict><key>CFBundleShortVersionString</key><string>3.16.0</string></dict></plist>'
+          : undefined,
+    }),
+  );
+  assert.equal(devinDesktopNewer.status, 'newer');
+
+  const devinWinPkg = 'C:\\Users\\alice\\AppData\\Local\\Programs\\Devin\\resources\\app\\package.json';
+  const devinWinOlder = probeHarnessVersion(
+    'devin',
+    mockDeps({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+      exists: (p) => p === 'C:\\Users\\alice\\AppData\\Roaming\\devin\\cli' || p === devinWinPkg,
+      readText: (p) => (p === devinWinPkg ? JSON.stringify({ version: '3.14.0' }) : undefined),
+    }),
+  );
+  assert.equal(devinWinOlder.status, 'older');
+
+  // 3. parseWindowsCmdJsTarget 解析 npm .cmd 包装目标 JS 入口
+  const npmShim = `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`;
+  assert.equal(
+    parseWindowsCmdJsTarget(npmShim, 'C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd'),
+    'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js',
+  );
+
+  // 4. execVersionProbe 遇 Node 24 Windows .cmd EINVAL 时优先以 process.execPath (shell: false) 执行解析出的 JS 入口
+  const calls: Array<{ cmd: string; args: readonly string[]; shell?: unknown }> = [];
+  const fakeEinval = Object.assign(new Error('spawnSync EINVAL'), { code: 'EINVAL' });
+  const jsProbe = execVersionProbe('C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd', ['--version'], {
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    readText: () => npmShim,
+    exists: (p) => p === 'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js',
+    spawn: ((cmd: string, args: readonly string[], opts: { shell?: unknown }) => {
+      calls.push({ cmd, args, shell: opts?.shell });
+      if (calls.length === 1) {
+        return { status: null, stdout: '', stderr: '', error: fakeEinval };
+      }
+      return { status: 0, stdout: 'codex-cli 0.174.0\n', stderr: '' };
+    }) as never,
+  });
+  assert.equal(jsProbe.code, 0);
+  assert.match(jsProbe.stdout, /0\.174\.0/);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.cmd, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(calls[1]!.shell, false);
+
+  // 5. 非 Node .cmd 批处理且参数为固定 '--version' 时，无元字符路径回退 cmd.exe /d /s /c，含元字符路径拒绝
+  const fallbackCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+  const nonNodeProbe = execVersionProbe('C:\\Users\\alice\\.qoder\\entry\\qoder.cmd', ['--version'], {
+    readText: () => '@echo off\r\n"%~dp0qoder.exe" %*\r\n',
+    exists: () => false,
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    spawn: ((cmd: string, args: readonly string[]) => {
+      fallbackCalls.push({ cmd, args });
+      if (fallbackCalls.length === 1) {
+        return { status: null, stdout: '', stderr: '', error: fakeEinval };
+      }
+      return { status: 0, stdout: '1.1.103\n', stderr: '' };
+    }) as never,
+  });
+  assert.equal(nonNodeProbe.code, 0);
+  assert.equal(nonNodeProbe.stdout.trim(), '1.1.103');
+  assert.equal(fallbackCalls[1]!.cmd, 'C:\\Windows\\System32\\cmd.exe');
+
+  const injectedCalls: number[] = [];
+  const rejected = execVersionProbe('C:\\evil&calc.cmd', ['--version'], {
+    readText: () => undefined,
+    exists: () => false,
+    spawn: (() => {
+      injectedCalls.push(1);
+      return { status: null, stdout: '', stderr: '', error: fakeEinval };
+    }) as never,
+  });
+  assert.equal(rejected.code, -1);
+  assert.equal(injectedCalls.length, 1, '含 shell 元字符的 .cmd 路径不得触发 cmd.exe 回退');
+});

@@ -204,6 +204,7 @@ function runSmokeAttempt(
     const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
       env: { ...process.env, ...options.env },
+      shell: false,
       stdio: ['ignore', fdOut, fdErr],
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });

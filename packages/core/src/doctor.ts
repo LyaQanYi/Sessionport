@@ -6,10 +6,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { posix, resolve, win32 } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import type { AgentId } from './ir.ts';
-import { expandHome } from './paths.ts';
 import { SESSION_AGENTS } from './sessions.ts';
 
 function joinFor(platform: NodeJS.Platform, ...parts: string[]): string {
@@ -18,6 +17,22 @@ function joinFor(platform: NodeJS.Platform, ...parts: string[]): string {
 
 function dirnameFor(platform: NodeJS.Platform, filePath: string): string {
   return platform === 'win32' ? win32.dirname(filePath) : posix.dirname(filePath);
+}
+
+function resolvePathFor(platform: NodeJS.Platform, homeDir: string, rawPath: string): string {
+  const pathMod = platform === 'win32' ? win32 : posix;
+  let expanded = rawPath;
+  if (rawPath === '~') {
+    expanded = homeDir;
+  } else if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    const sub = rawPath.slice(2);
+    expanded = pathMod.join(homeDir, platform === 'win32' ? sub.replace(/\//gu, '\\') : sub.replace(/\\/gu, '/'));
+  }
+  if (platform === 'win32') {
+    const winNormalized = expanded.replace(/\//gu, '\\');
+    return win32.isAbsolute(winNormalized) ? win32.normalize(winNormalized) : win32.resolve(homeDir, winNormalized);
+  }
+  return posix.isAbsolute(expanded) ? posix.normalize(expanded) : posix.resolve(homeDir, expanded);
 }
 
 export type VerificationScope = 'resume' | 'structural' | 'handoff' | 'read-only';
@@ -29,6 +44,8 @@ export interface HarnessBaseline {
   displayName: string;
   /** 可参与 semver 比较的基准版本号；桌面只读或无单一版本号时可省略 */
   verifiedVersion?: string;
+  /** 双轨版本号（如 Devin Desktop 3.x vs CLI 3000.x）时的桌面端基线版本 */
+  desktopVerifiedVersion?: string;
   /** 面向用户展示的已验证基线标签（与 README 对齐） */
   verifiedLabel: string;
   verifiedAt: string;
@@ -178,48 +195,156 @@ export const HARNESS_BASELINES: Record<AgentId, HarnessBaseline> = {
     agent: 'devin',
     displayName: 'Devin',
     verifiedVersion: '3000.15.14',
+    desktopVerifiedVersion: '3.15.14',
     verifiedLabel: 'CLI 3000.15.14 / Desktop 3.15.14',
     verifiedAt: '2026-12-07',
     verificationScope: 'structural',
   },
 };
 
-function createDefaultDeps(overrides: Partial<DoctorProbeDeps> = {}): DoctorProbeDeps {
-  return {
-    exec: (command, args) => {
+const WINDOWS_CMD_WRAPPER_RE = /\.(?:cmd|bat)$/iu;
+const SHELL_META_RE = /[&|<>^%!;"\r\n]/u;
+
+/**
+ * 从 npm/Node 风格的 Windows `.cmd` 包装脚本中解析目标 JS 入口路径（如 `%dp0%\node_modules\...\cli.js`）。
+ */
+export function parseWindowsCmdJsTarget(cmdContent: string, cmdPath: string): string | undefined {
+  const dir = win32.dirname(cmdPath);
+  const patterns = [
+    /"%(?:~)?dp0%\\([^"\r\n]+\.(?:[cm]?js))"/iu,
+    /"%(?:~)?dp0\\([^"\r\n]+\.(?:[cm]?js))"/iu,
+    /%(?:~)?dp0%?\\([^\s"\r\n]+\.(?:[cm]?js))/iu,
+  ];
+  for (const pattern of patterns) {
+    const match = cmdContent.match(pattern);
+    if (match?.[1] !== undefined) {
+      return win32.resolve(dir, match[1]);
+    }
+  }
+  return undefined;
+}
+
+export interface SafeExecProbeContext {
+  spawn?: typeof spawnSync;
+  readText?: (filePath: string) => string | undefined;
+  exists?: (filePath: string) => boolean;
+  execPath?: string;
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * 执行只读版本探测命令：兼容 Windows Node 20.12.2+ / Node 24 对 `.cmd` / `.bat` 返回 `EINVAL` 的安全限制。
+ * 优先解析 `.cmd` 背后的 JS 入口并以 `process.execPath` (`shell: false`) 直接执行；
+ * 若为非 Node 批处理包装且参数严格为固定字面量 `['--version']`，则在校验命令路径不含 shell 元字符后经 `cmd.exe /d /s /c` 回退执行。
+ */
+export function execVersionProbe(
+  command: string,
+  args: string[],
+  ctx: SafeExecProbeContext = {},
+): { code: number; stdout: string; stderr: string } {
+  const runSpawn = ctx.spawn ?? spawnSync;
+  const readText =
+    ctx.readText ??
+    ((p: string) => {
       try {
-        const res = spawnSync(command, args, {
-          encoding: 'utf8',
-          timeout: 2500,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+        return readFileSync(p, 'utf8');
+      } catch {
+        return undefined;
+      }
+    });
+  const exists =
+    ctx.exists ??
+    ((p: string) => {
+      try {
+        return existsSync(p);
+      } catch {
+        return false;
+      }
+    });
+  const execPath = ctx.execPath ?? process.execPath;
+  const env = ctx.env ?? process.env;
+
+  const baseOpts = {
+    encoding: 'utf8' as const,
+    timeout: 2500,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
+    shell: false as const,
+  };
+
+  try {
+    const res = runSpawn(command, args, baseOpts);
+    const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+    if (errCode === 'EINVAL' && WINDOWS_CMD_WRAPPER_RE.test(command)) {
+      const cmdBody = readText(command);
+      if (cmdBody !== undefined) {
+        const jsTarget = parseWindowsCmdJsTarget(cmdBody, command);
+        if (jsTarget !== undefined && exists(jsTarget)) {
+          const nodeRes = runSpawn(execPath, [jsTarget, ...args], baseOpts);
+          return {
+            code: nodeRes.error ? -1 : (nodeRes.status ?? -1),
+            stdout: typeof nodeRes.stdout === 'string' ? nodeRes.stdout : '',
+            stderr: typeof nodeRes.stderr === 'string' ? nodeRes.stderr : '',
+          };
+        }
+      }
+      if (args.length === 1 && args[0] === '--version' && !SHELL_META_RE.test(command)) {
+        const comspec = env.ComSpec && env.ComSpec.trim().length > 0 ? env.ComSpec : 'cmd.exe';
+        const cmdRes = runSpawn(comspec, ['/d', '/s', '/c', `""${command}" --version"`], {
+          ...baseOpts,
+          windowsVerbatimArguments: true,
         });
         return {
-          code: res.status ?? -1,
-          stdout: res.stdout ?? '',
-          stderr: res.stderr ?? '',
+          code: cmdRes.error ? -1 : (cmdRes.status ?? -1),
+          stdout: typeof cmdRes.stdout === 'string' ? cmdRes.stdout : '',
+          stderr: typeof cmdRes.stderr === 'string' ? cmdRes.stderr : '',
         };
-      } catch {
-        return { code: -1, stdout: '', stderr: '' };
       }
-    },
-    readText: (filePath) => {
+    }
+    if (res.error) {
+      return {
+        code: -1,
+        stdout: typeof res.stdout === 'string' ? res.stdout : '',
+        stderr: typeof res.stderr === 'string' ? res.stderr : '',
+      };
+    }
+    return {
+      code: res.status ?? -1,
+      stdout: typeof res.stdout === 'string' ? res.stdout : '',
+      stderr: typeof res.stderr === 'string' ? res.stderr : '',
+    };
+  } catch {
+    return { code: -1, stdout: '', stderr: '' };
+  }
+}
+
+function createDefaultDeps(overrides: Partial<DoctorProbeDeps> = {}): DoctorProbeDeps {
+  const readText =
+    overrides.readText ??
+    ((filePath: string) => {
       try {
         return readFileSync(filePath, 'utf8');
       } catch {
         return undefined;
       }
-    },
-    exists: (filePath) => {
+    });
+  const exists =
+    overrides.exists ??
+    ((filePath: string) => {
       try {
         return existsSync(filePath);
       } catch {
         return false;
       }
-    },
+    });
+  const env = overrides.env ?? process.env;
+  return {
+    exec: (command, args) => execVersionProbe(command, args, { readText, exists, env }),
+    readText,
+    exists,
     platform: process.platform,
     homeDir: homedir(),
-    env: process.env,
+    env,
     ...overrides,
   };
 }
@@ -318,19 +443,20 @@ export function defaultDataDirForAgent(
   const { platform, homeDir: home, env, exists } = deps;
   const pickExisting = (candidates: string[]): string =>
     candidates.find((dir) => exists(dir)) ?? candidates[0]!;
+  const resolveEnv = (raw: string): string => resolvePathFor(platform, home, raw);
 
   switch (agent) {
     case 'kimi-code': {
       const explicit = firstNonEmpty(env.KIMI_HOME);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.kimi-code');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.kimi-code');
     }
     case 'claude-code': {
       const explicit = firstNonEmpty(env.CLAUDE_CONFIG_DIR);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.claude');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.claude');
     }
     case 'claude-desktop': {
       const explicit = firstNonEmpty(env.SESSIONPORT_CLAUDE_DESKTOP_HOME);
-      if (explicit) return resolve(expandHome(explicit));
+      if (explicit) return resolveEnv(explicit);
       const base =
         platform === 'darwin'
           ? joinFor(platform, home, 'Library', 'Application Support')
@@ -348,21 +474,21 @@ export function defaultDataDirForAgent(
     }
     case 'command-code': {
       const explicit = firstNonEmpty(env.SESSIONPORT_COMMAND_CODE_HOME);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.commandcode');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.commandcode');
     }
     case 'dsh': {
       const explicit = firstNonEmpty(env.DSH_HOME);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.dsh');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.dsh');
     }
     case 'codex': {
       const explicit = firstNonEmpty(env.CODEX_HOME);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.codex');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.codex');
     }
     case 'opencode': {
       const explicit = firstNonEmpty(env.OPENCODE_DATA_DIR);
-      if (explicit) return resolve(expandHome(explicit));
+      if (explicit) return resolveEnv(explicit);
       const xdg = firstNonEmpty(env.XDG_DATA_HOME);
-      if (xdg) return joinFor(platform, xdg, 'opencode');
+      if (xdg) return joinFor(platform, resolveEnv(xdg), 'opencode');
       if (platform === 'win32') {
         return pickExisting([
           joinFor(platform, home, '.local', 'share', 'opencode'),
@@ -374,7 +500,7 @@ export function defaultDataDirForAgent(
     }
     case 'cursor': {
       const explicit = firstNonEmpty(env.SESSIONPORT_CURSOR_HOME);
-      if (explicit) return resolve(expandHome(explicit));
+      if (explicit) return resolveEnv(explicit);
       const base =
         platform === 'darwin'
           ? joinFor(platform, home, 'Library', 'Application Support')
@@ -385,38 +511,38 @@ export function defaultDataDirForAgent(
     }
     case 'qoder': {
       const explicit = firstNonEmpty(env.SESSIONPORT_QODER_HOME, env.QODER_CONFIG_DIR);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.qoder');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.qoder');
     }
     case 'qoder-cn': {
       const explicit = firstNonEmpty(env.SESSIONPORT_QODER_CN_HOME, env.QODERCN_CONFIG_DIR);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.qoder-cn');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.qoder-cn');
     }
     case 'workbuddy': {
       const explicit = firstNonEmpty(env.SESSIONPORT_WORKBUDDY_HOME);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.workbuddy');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.workbuddy');
     }
     case 'antigravity': {
       const explicit = firstNonEmpty(env.SESSIONPORT_ANTIGRAVITY_HOME, env.ANTIGRAVITY_HOME);
-      if (explicit) return resolve(expandHome(explicit));
+      if (explicit) return resolveEnv(explicit);
       const appDir = joinFor(platform, home, '.gemini', 'antigravity');
       const cliDir = joinFor(platform, home, '.gemini', 'antigravity-cli');
       return !exists(appDir) && exists(cliDir) ? cliDir : appDir;
     }
     case 'step-code': {
       const explicit = firstNonEmpty(env.SESSIONPORT_STEP_CODE_HOME, env.STEP_CODING_AGENT_DIR, env.STEPCODE_CONFIG_DIR);
-      return explicit ? resolve(expandHome(explicit)) : joinFor(platform, home, '.stepcode');
+      return explicit ? resolveEnv(explicit) : joinFor(platform, home, '.stepcode');
     }
     case 'devin': {
       const explicit = firstNonEmpty(env.SESSIONPORT_DEVIN_HOME);
       if (explicit) {
-        const resolved = resolve(expandHome(explicit));
+        const resolved = resolveEnv(explicit);
         const lower = resolved.toLowerCase();
         return lower.endsWith('.db') || lower.endsWith('.sqlite') ? dirnameFor(platform, resolved) : resolved;
       }
       const dbEnv = firstNonEmpty(env.CHISEL_SESSION_DB);
-      if (dbEnv) return dirnameFor(platform, resolve(expandHome(dbEnv)));
+      if (dbEnv) return dirnameFor(platform, resolveEnv(dbEnv));
       const dirEnv = firstNonEmpty(env.DEVIN_SESSIONS_DIR);
-      if (dirEnv) return resolve(expandHome(dirEnv));
+      if (dirEnv) return resolveEnv(dirEnv);
       if (platform === 'win32') {
         const appData = firstNonEmpty(env.APPDATA) ?? joinFor(platform, home, 'AppData', 'Roaming');
         const localAppData = firstNonEmpty(env.LOCALAPPDATA) ?? joinFor(platform, home, 'AppData', 'Local');
@@ -428,7 +554,7 @@ export function defaultDataDirForAgent(
         return candidates.find((dir) => exists(joinFor(platform, dir, 'sessions.db'))) ?? pickExisting(candidates);
       }
       const xdg = firstNonEmpty(env.XDG_DATA_HOME) ?? joinFor(platform, home, '.local', 'share');
-      return joinFor(platform, xdg, 'devin', 'cli');
+      return joinFor(platform, resolveEnv(xdg), 'devin', 'cli');
     }
   }
 }
@@ -695,6 +821,31 @@ export function formatDriftWarning(entry: Pick<HarnessDoctorEntry, 'displayName'
   return undefined;
 }
 
+function selectEffectiveBaselineVersion(
+  baseline: HarnessBaseline,
+  probed: ProbeResult | undefined,
+): string | undefined {
+  if (baseline.desktopVerifiedVersion !== undefined && probed !== undefined) {
+    if (probed.source.startsWith('app:')) {
+      return baseline.desktopVerifiedVersion;
+    }
+    const parsedInstalled = parseSemver(probed.version);
+    const parsedPrimary = baseline.verifiedVersion !== undefined ? parseSemver(baseline.verifiedVersion) : undefined;
+    const parsedDesktop = parseSemver(baseline.desktopVerifiedVersion);
+    if (
+      parsedInstalled !== undefined &&
+      parsedPrimary !== undefined &&
+      parsedDesktop !== undefined &&
+      parsedPrimary.core[0] >= 1000 &&
+      parsedDesktop.core[0] < 1000 &&
+      parsedInstalled.core[0] < 1000
+    ) {
+      return baseline.desktopVerifiedVersion;
+    }
+  }
+  return baseline.verifiedVersion;
+}
+
 export function probeHarnessVersion(
   agent: AgentId,
   depsOverrides: Partial<DoctorProbeDeps> = {},
@@ -704,7 +855,8 @@ export function probeHarnessVersion(
   const dataDir = defaultDataDirForAgent(agent, deps);
   const dataDirExists = deps.exists(dataDir);
   const probed = probeRawHarness(agent, deps);
-  const status = classifyVersionDrift(probed?.version, baseline.verifiedVersion, dataDirExists);
+  const effectiveVerifiedVersion = selectEffectiveBaselineVersion(baseline, probed);
+  const status = classifyVersionDrift(probed?.version, effectiveVerifiedVersion, dataDirExists);
 
   const entry: HarnessDoctorEntry = {
     agent,
@@ -712,7 +864,7 @@ export function probeHarnessVersion(
     dataDir,
     dataDirExists,
     ...(probed !== undefined ? { installedVersion: probed.version, probeSource: probed.source } : {}),
-    ...(baseline.verifiedVersion !== undefined ? { verifiedVersion: baseline.verifiedVersion } : {}),
+    ...(effectiveVerifiedVersion !== undefined ? { verifiedVersion: effectiveVerifiedVersion } : {}),
     verifiedLabel: baseline.verifiedLabel,
     verifiedAt: baseline.verifiedAt,
     verificationScope: baseline.verificationScope,

@@ -6,12 +6,18 @@
  * - agents/main/wire.jsonl 首行 `{"type":"metadata","protocol_version":"1.5","created_at":<ms>}`
  * - 只有显式传 register=true 时才更新共享的 session_index.jsonl 与 projects.json
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
-import { LossCollector, contentToText, normalizeToolCall } from '@sessionport/core';
+import {
+  LossCollector,
+  assertSafePathSegment,
+  contentToText,
+  normalizeToolCall,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrMessageEvent, IrSession, LossEntry } from '@sessionport/core';
 
 import {
@@ -89,20 +95,20 @@ function parseMs(iso: unknown, fallbackMs: number): number {
   return Number.isFinite(parsed) ? parsed : fallbackMs;
 }
 
-function extractMessageText(parts: IrMessageEvent['parts']): string {
+function extractMessageText(parts: IrMessageEvent['parts'], losses: LossCollector): string {
   const chunks: string[] = [];
   for (const part of parts) {
     if (part.type === 'text') chunks.push(part.text);
-    else if (part.type === 'image') chunks.push('[image: ' + part.ref + ']');
+    else if (part.type === 'image') {
+      losses.add(
+        'kimi.image-dropped',
+        '源端图片引用无法直写为 Kimi 本地二进制，已降级为文本占位',
+        { severity: 'warning' },
+      );
+      chunks.push('[image: ' + part.ref + ']');
+    }
   }
   return chunks.join('\n');
-}
-
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-  await writeFile(tmpPath, content, 'utf8');
-  await rename(tmpPath, filePath);
 }
 
 interface AssistantAction {
@@ -304,6 +310,8 @@ function buildAgentWire(
     startTurnId: number;
     skipHeader: boolean;
     subagentByCallId: Map<string, string[]>;
+    knownCallIds?: ReadonlySet<string>;
+    knownCallUuids?: ReadonlyMap<string, string>;
     losses: LossCollector;
   },
 ): BuiltWire {
@@ -333,8 +341,8 @@ function buildAgentWire(
   let lastPrompt: string | undefined;
   let firstMs: number | undefined;
   let lastMs: number | undefined;
-  const callUuidByCallId = new Map<string, string>();
-  const knownCallIds = new Set<string>();
+  const callUuidByCallId = new Map<string, string>(opts.knownCallUuids);
+  const knownCallIds = new Set<string>(opts.knownCallIds);
   const written: WriteKimiResult['written'] = {
     events: 0,
     messages: 0,
@@ -372,7 +380,7 @@ function buildAgentWire(
 
     switch (ev.kind) {
       case 'message': {
-        const text = extractMessageText(ev.parts);
+        const text = extractMessageText(ev.parts, losses);
         if (text.length === 0) break;
 
         if (ev.role === 'user' && ev.synthetic !== true) {
@@ -431,7 +439,6 @@ function buildAgentWire(
             '密文 reasoning（encrypted signature）无法转为 Kimi 明文 think，已跳过',
             { count: 1, severity: 'info' },
           );
-          written.reasoning += 1;
         }
         break;
       }
@@ -554,7 +561,7 @@ async function upsertKimiIndex(homeDir: string, entry: Required<KimiIndexEntry>)
     }
   }
   retained.push(JSON.stringify(entry));
-  await writeFileAtomic(indexPath, retained.join('\n') + '\n');
+  await writeFileAtomicAsync(indexPath, retained.join('\n') + '\n');
 }
 
 interface KimiProjectsFile {
@@ -603,7 +610,7 @@ async function upsertKimiProject(homeDir: string, cwd: string): Promise<void> {
     last_opened_at: nowIso,
     kind: existing?.kind ?? 'implicit',
   };
-  await writeFileAtomic(projectsPath, JSON.stringify(data, null, 2) + '\n');
+  await writeFileAtomicAsync(projectsPath, JSON.stringify(data, null, 2) + '\n');
 }
 
 export async function writeKimiSession(bundle: IrBundle, options: WriteKimiOptions = {}): Promise<WriteKimiResult> {
@@ -768,10 +775,10 @@ export async function writeKimiSession(bundle: IrBundle, options: WriteKimiOptio
   const paths = [statePath, mainWirePath, ...childPlans.map((c) => c.wirePath)];
 
   if (options.dryRun !== true) {
-    await writeFileAtomic(statePath, JSON.stringify(state, null, 2) + '\n');
-    await writeFileAtomic(mainWirePath, mainWireText);
+    await writeFileAtomicAsync(statePath, JSON.stringify(state, null, 2) + '\n');
+    await writeFileAtomicAsync(mainWirePath, mainWireText);
     for (const child of childPlans) {
-      await writeFileAtomic(child.wirePath, child.wireText);
+      await writeFileAtomicAsync(child.wirePath, child.wireText);
     }
     if (options.register === true) {
       await upsertKimiIndex(homeDir, { sessionId, sessionDir, workDir: cwd });
@@ -797,7 +804,7 @@ export async function writeKimiSession(bundle: IrBundle, options: WriteKimiOptio
       ...(c.viaToolCallId !== undefined ? { viaToolCallId: c.viaToolCallId } : {}),
       lines: c.linesCount,
     })),
-    losses: losses.entries_(),
+    losses: losses.sorted(),
     caps: KIMI_CAPS,
   };
 }
@@ -828,12 +835,26 @@ export async function appendKimiDelta(
   const rootAgentId =
     Object.keys(agents).find((id) => agents[id]?.type === 'main') ??
     (agents.main ? 'main' : Object.keys(agents)[0] ?? 'main');
+  assertSafePathSegment(rootAgentId, 'agentId');
   const mainWirePath = join(sessionDir, 'agents', rootAgentId, 'wire.jsonl');
 
   const existingRaw = existsSync(mainWirePath) ? await readFile(mainWirePath, 'utf8') : '';
   const parsed = parseWireJsonl(existingRaw);
   const existingLinesCount = parsed.lines.length;
   const maxTurnId = findMaxTurnId(parsed.lines);
+
+  const knownCallIds = new Set<string>();
+  const knownCallUuids = new Map<string, string>();
+  for (const line of parsed.lines) {
+    if (line.type !== 'context.append_loop_event') continue;
+    const ev = line.event as KimiLoopEvent | undefined;
+    if (ev?.type === 'tool.call' && typeof ev.toolCallId === 'string' && ev.toolCallId.length > 0) {
+      knownCallIds.add(ev.toolCallId);
+      if (typeof ev.uuid === 'string' && ev.uuid.length > 0) {
+        knownCallUuids.set(ev.toolCallId, ev.uuid);
+      }
+    }
+  }
 
   const deltaSession = deltaBundle.root;
   const model = nonEmptyText(options.model) ?? nonEmptyText(deltaSession.meta.model);
@@ -848,6 +869,8 @@ export async function appendKimiDelta(
     startTurnId: maxTurnId + 1,
     skipHeader: true,
     subagentByCallId: new Map(),
+    knownCallIds,
+    knownCallUuids,
     losses,
   });
 
@@ -855,12 +878,12 @@ export async function appendKimiDelta(
   if (options.dryRun !== true && built.lines.length > 0) {
     const needsNewline = existingRaw.length > 0 && !existingRaw.endsWith('\n');
     const nextWire = existingRaw + (needsNewline ? '\n' : '') + appendText;
-    await writeFileAtomic(mainWirePath, nextWire);
+    await writeFileAtomicAsync(mainWirePath, nextWire);
 
     const updatedMs = parseMs(deltaSession.meta.updatedAt, built.lastMs ?? Date.now());
     state.updatedAt = Math.max(typeof state.updatedAt === 'number' ? state.updatedAt : 0, updatedMs);
     if (built.lastPrompt !== undefined) state.lastPrompt = built.lastPrompt;
-    await writeFileAtomic(statePath, JSON.stringify(state, null, 2) + '\n');
+    await writeFileAtomicAsync(statePath, JSON.stringify(state, null, 2) + '\n');
 
     if (options.register === true) {
       const homeDir = kimiHome(options.home);
@@ -884,7 +907,7 @@ export async function appendKimiDelta(
     totalWireLines: existingLinesCount + built.lines.length,
     written: built.written,
     children: [],
-    losses: losses.entries_(),
+    losses: losses.sorted(),
     caps: KIMI_CAPS,
   };
 }

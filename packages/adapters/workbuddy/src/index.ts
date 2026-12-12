@@ -68,12 +68,23 @@ export {
 } from './write.ts';
 export type { WorkBuddyWrittenChild, WriteWorkBuddyOptions, WriteWorkBuddyResult } from './write.ts';
 
+const HEAD_CACHE_MAX_ENTRIES = 500;
 const headCache = new Map<string, { mtimeMs: number; metadata: WorkBuddyHeadMetadata }>();
 
 function headMetadata(path: string, mtimeMs: number): WorkBuddyHeadMetadata {
   const cached = headCache.get(path);
-  if (cached !== undefined && cached.mtimeMs === mtimeMs) return cached.metadata;
+  if (cached !== undefined && cached.mtimeMs === mtimeMs) {
+    headCache.delete(path);
+    headCache.set(path, cached);
+    return cached.metadata;
+  }
   const metadata = readWorkBuddyHeadMetadata(path);
+  if (headCache.has(path)) {
+    headCache.delete(path);
+  } else if (headCache.size >= HEAD_CACHE_MAX_ENTRIES) {
+    const oldestKey = headCache.keys().next().value;
+    if (oldestKey !== undefined) headCache.delete(oldestKey);
+  }
   headCache.set(path, { mtimeMs, metadata });
   return metadata;
 }

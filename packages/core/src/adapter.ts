@@ -1,7 +1,13 @@
 import type { AgentId, IrBundle } from './ir.ts';
 import type { LossEntry } from './loss.ts';
 
-export type AdapterWriteOptions = Record<string, unknown>;
+export interface AdapterWriteOptions {
+  /** 受控的摘要引擎枚举（由桌面端 IPC 或适配器安全透传，不接受任意 shell 字符串） */
+  summaryEngine?: 'claude' | 'codex';
+  /** 显式 opt-in 开关（例如 Antigravity 创建实时对话） */
+  createConversation?: boolean;
+  [key: string]: unknown;
+}
 
 export interface AdapterWriteOutcome {
   target: AgentId;

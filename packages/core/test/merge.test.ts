@@ -144,3 +144,95 @@ test('merge: buildDeltaAndMergedBundles 归一工具、不撞 id、可选 fork �
   const rawTool = raw.deltaBundle.root.events.find((e) => e.kind === 'tool_call');
   assert.equal(rawTool?.kind === 'tool_call' ? rawTool.name : undefined, 'exec_command');
 });
+
+test('H-8 merge: 位置 ID 同号但内容哈希不同时绝不误锚定，且重复短消息 "ok" 不丢中间轮次', () => {
+  const msg = (id: string, parentId: string | null, role: 'user' | 'assistant', text: string): IrEvent => ({
+    kind: 'message',
+    id,
+    parentId,
+    at: '2026-01-01T00:00:00.000Z',
+    role,
+    parts: [{ type: 'text', text }],
+  });
+
+  // 1. 位置 ID 同号（:e000002）但内容被压缩改写 -> 必须报 unanchored 而非静默误锚定
+  const src1 = msg('src:e000001', null, 'user', 'start');
+  const src2 = msg('src:e000002', 'src:e000001', 'assistant', 'original answer');
+  const source = makeSession('claude-code', 'src-pos', [src1, src2]);
+  const rewrittenTarget = makeSession('claude-code', 'tgt-pos', [
+    msg('tgt:e000001', null, 'user', 'compacted summary'),
+    msg('tgt:e000002', 'tgt:e000001', 'assistant', 'completely different text'),
+    msg('tgt:e000003', 'tgt:e000002', 'user', 'follow-up'),
+  ]);
+  const posRef = baseRef({
+    sourceEvents: 2,
+    sourceHead: 'src:e000002',
+    sourceHeadHash: eventFingerprint(src2),
+    targetIrEvents: 2,
+    targetIrHead: 'tgt:e000002',
+    targetIrHeadHash: eventFingerprint(src2),
+  });
+  const posDecision = planMergeBack({ ref: posRef, source, target: rewrittenTarget, sourceWritable: true });
+  assert.equal(posDecision.kind, 'unanchored');
+
+  // 2. 重复短消息 "ok"：即使索引偏移落入 ref-head-scan，自适应 3 事件窗口必须锚定到前一个 "ok"，绝不丢中间 3 条事件
+  const u1 = msg('s1', null, 'user', 'init project');
+  const a1 = msg('s2', 's1', 'assistant', 'plan ready');
+  const u2 = msg('s3', 's2', 'user', 'ok');
+  const srcShort = makeSession('claude-code', 'src-ok', [u1, a1, u2]);
+  const targetWithRepeatOk = makeSession('codex', 'tgt-ok', [
+    { kind: 'message', id: 'm0', parentId: null, at: '2026-01-01T00:00:00.000Z', role: 'user', synthetic: true, parts: [{ type: 'text', text: 'system' }] },
+    msg('x1', 'm0', 'user', 'init project'),
+    msg('x2', 'x1', 'assistant', 'plan ready'),
+    msg('x3', 'x2', 'user', 'ok'),
+    msg('x4', 'x3', 'assistant', 'step 1 done'),
+    msg('x5', 'x4', 'user', 'please run tests'),
+    msg('x6', 'x5', 'assistant', 'tests passed'),
+    msg('x7', 'x6', 'user', 'ok'),
+    msg('x8', 'x7', 'assistant', 'all set'),
+  ]);
+  const okRef = baseRef({
+    sourceEvents: 3,
+    sourceHead: 's3',
+    sourceHeadHash: eventFingerprint(u2),
+    targetIrEvents: 3,
+    targetIrHead: 'old_t3',
+    targetIrHeadHash: eventFingerprint(u2),
+  });
+  const extracted = extractTargetDelta({ source: srcShort, target: targetWithRepeatOk, ref: okRef });
+  assert.equal(extracted.ok, true);
+  if (extracted.ok) {
+    assert.equal(extracted.anchorMode, 'ref-head-scan');
+    assert.equal(extracted.deltaEvents.length, 5);
+    assert.deepEqual(
+      extracted.deltaEvents.map((e) => e.id),
+      ['x4', 'x5', 'x6', 'x7', 'x8'],
+    );
+  }
+
+  // 3. 旧版 registry（无 targetIrEvents）走 fingerprint-fallback 同样用自适应窗口避免被后续 "ok" 欺骗
+  const legacyOkRef = baseRef({
+    sourceEvents: 3,
+    sourceHead: 's3',
+    targetIrEvents: undefined,
+    targetIrHead: undefined,
+    targetIrHeadHash: undefined,
+  });
+  const legacyExtracted = extractTargetDelta({ source: srcShort, target: targetWithRepeatOk, ref: legacyOkRef });
+  assert.equal(legacyExtracted.ok, true);
+  if (legacyExtracted.ok) {
+    assert.equal(legacyExtracted.anchorMode, 'fingerprint-fallback');
+    assert.equal(legacyExtracted.deltaEvents.length, 5);
+  }
+
+  // 4. 源端位置 ID 未变但 sourceHeadHash 已变 -> planMergeBack 必须判 both-changed 而非 fast-forward
+  const srcModified = makeSession('claude-code', 'src-ok', [u1, a1, msg('s3', 's2', 'user', 'changed content')]);
+  const validTarget = makeSession('codex', 'tgt-ok', [
+    msg('old_t1', null, 'user', 'init project'),
+    msg('old_t2', 'old_t1', 'assistant', 'plan ready'),
+    msg('old_t3', 'old_t2', 'user', 'ok'),
+    msg('old_t4', 'old_t3', 'assistant', 'new turn'),
+  ]);
+  const bothChanged = planMergeBack({ ref: okRef, source: srcModified, target: validTarget, sourceWritable: true });
+  assert.equal(bothChanged.kind, 'both-changed');
+});

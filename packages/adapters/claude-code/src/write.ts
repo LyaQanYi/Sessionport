@@ -1,8 +1,14 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 
-import { LossCollector, assistantMessageId, contentToText, normalizeToolCall, randomUuid } from '@sessionport/core';
+import {
+  LossCollector,
+  assistantMessageId,
+  contentToText,
+  normalizeToolCall,
+  randomUuid,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type {
   ExportCaps,
   IrBundle,
@@ -14,7 +20,7 @@ import type {
   WriteReport,
 } from '@sessionport/core';
 
-import { claudeConfigDir, sessionFilePath, subagentFilePath, subagentMetaPath, subagentsDirPath } from './paths.ts';
+import { claudeConfigDir, sessionFilePath, subagentFilePath, subagentMetaPath } from './paths.ts';
 import { buildAssistantRow, buildUserRow, textBlock, toolResultBlock, toolUseBlock } from './rows.ts';
 import type { ClaudeRow, RowContext } from './rows.ts';
 
@@ -221,6 +227,37 @@ const SUBAGENT_USAGE_SKELETON = {
   fallback_credit: null,
 } as const;
 
+function buildSubagentToolUseResult(
+  link: {
+    toolUseId: string;
+    agentId: string;
+    agentType: string;
+    description?: string;
+    prompt: string;
+    toolCalls: number;
+    durationMs: number;
+    estimatedTokens: number;
+  },
+  contentBlock: Record<string, unknown>,
+  model: string,
+): Record<string, unknown> {
+  const text = typeof contentBlock.content === 'string' ? contentBlock.content : textFromParts(contentBlock.content);
+  return {
+    status: 'completed',
+    prompt: link.prompt,
+    agentId: link.agentId,
+    agentType: link.agentType,
+    ...(link.description !== undefined ? { description: link.description } : {}),
+    ...(text.length > 0 ? { content: [{ type: 'text', text }] } : {}),
+    resolvedModel: model,
+    totalDurationMs: link.durationMs,
+    totalTokens: link.estimatedTokens,
+    totalToolUseCount: link.toolCalls,
+    usage: { ...SUBAGENT_USAGE_SKELETON, output_tokens: link.estimatedTokens },
+    canContinueAgent: true,
+  };
+}
+
 function attachSubagentToolUseResults(
   rows: ClaudeRow[],
   links: Array<{
@@ -238,34 +275,80 @@ function attachSubagentToolUseResults(
   if (links.length === 0) return 0;
   const byToolUseId = new Map(links.map((link) => [link.toolUseId, link]));
   let applied = 0;
-  for (const row of rows) {
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
     if (row.type !== 'user') continue;
+
+    const matched: Array<{ block: unknown; record: Record<string, unknown>; link: (typeof links)[number] }> = [];
+    const unmatched: unknown[] = [];
+
     for (const block of row.message.content) {
-      if (block === null || typeof block !== 'object') continue;
-      const record = block as Record<string, unknown>;
-      if (record.type !== 'tool_result') continue;
-      const toolUseId = typeof record.tool_use_id === 'string' ? record.tool_use_id : undefined;
-      if (toolUseId === undefined) continue;
-      const link = byToolUseId.get(toolUseId);
-      if (link === undefined) continue;
-      const text = typeof record.content === 'string' ? record.content : textFromParts(record.content);
-      row.toolUseResult = {
-        status: 'completed',
-        prompt: link.prompt,
-        agentId: link.agentId,
-        agentType: link.agentType,
-        ...(link.description !== undefined ? { description: link.description } : {}),
-        ...(text.length > 0 ? { content: [{ type: 'text', text }] } : {}),
-        resolvedModel: model,
-        totalDurationMs: link.durationMs,
-        totalTokens: link.estimatedTokens,
-        totalToolUseCount: link.toolCalls,
-        usage: { ...SUBAGENT_USAGE_SKELETON, output_tokens: link.estimatedTokens },
-        canContinueAgent: true,
+      if (block !== null && typeof block === 'object') {
+        const record = block as Record<string, unknown>;
+        const toolUseId =
+          record.type === 'tool_result' && typeof record.tool_use_id === 'string' ? record.tool_use_id : undefined;
+        const link = toolUseId !== undefined ? byToolUseId.get(toolUseId) : undefined;
+        if (link !== undefined) {
+          matched.push({ block, record, link });
+          continue;
+        }
+      }
+      unmatched.push(block);
+    }
+
+    if (matched.length === 0) continue;
+
+    if (matched.length === 1) {
+      const only = matched[0]!;
+      row.toolUseResult = buildSubagentToolUseResult(only.link, only.record, model);
+      applied += 1;
+      continue;
+    }
+
+    // 同一轮有多个子代理 tool_result 时，拆分为独立 user 行，避免后者静默覆盖前者 row.toolUseResult
+    const replacement: ClaudeRow[] = [];
+    let prevUuid = row.parentUuid;
+    let firstUsedOriginalUuid = false;
+
+    const pushSplitRow = (content: unknown[], toolUseResult?: Record<string, unknown>): void => {
+      const uuid = !firstUsedOriginalUuid ? row.uuid : randomUuid();
+      firstUsedOriginalUuid = true;
+      const cloned: ClaudeRow = {
+        ...row,
+        uuid,
+        parentUuid: prevUuid,
+        message: {
+          ...row.message,
+          content,
+        },
+        ...(toolUseResult !== undefined ? { toolUseResult } : {}),
       };
+      if (toolUseResult === undefined) {
+        delete cloned.toolUseResult;
+      }
+      replacement.push(cloned);
+      prevUuid = uuid;
+    };
+
+    if (unmatched.length > 0) {
+      pushSplitRow(unmatched);
+    }
+    for (const item of matched) {
+      pushSplitRow([item.block], buildSubagentToolUseResult(item.link, item.record, model));
       applied += 1;
     }
+
+    const tailUuid = replacement[replacement.length - 1]!.uuid;
+    rows.splice(i, 1, ...replacement);
+    for (let j = i + replacement.length; j < rows.length; j += 1) {
+      if (rows[j]!.parentUuid === row.uuid) {
+        rows[j]!.parentUuid = tailUuid;
+      }
+    }
+    i += replacement.length - 1;
   }
+
   return applied;
 }
 
@@ -401,6 +484,14 @@ function buildChunks(session: IrSession, opts: WriteClaudeOptions, losses: LossC
   for (const ev of session.events) {
     switch (ev.kind) {
       case 'message': {
+        const droppedImages = ev.parts.filter((p) => p.type === 'image').length;
+        if (droppedImages > 0) {
+          losses.add(
+            'claude.image-dropped',
+            '图片内容块未导出（Claude JSONL 写入器当前仅导出文本内容块）',
+            { count: droppedImages, severity: 'warning' },
+          );
+        }
         if (ev.role === 'user') {
           flushAll();
           const texts = ev.parts.filter((p) => p.type === 'text').map((p) => (p as { text: string }).text);
@@ -417,10 +508,14 @@ function buildChunks(session: IrSession, opts: WriteClaudeOptions, losses: LossC
           counts.messages += 1;
         } else {
           const chunk = ensureAssistant(ev.at);
+          let addedText = 0;
           for (const p of ev.parts) {
-            if (p.type === 'text') chunk.blocks.push(textBlock(p.text));
+            if (p.type === 'text') {
+              chunk.blocks.push(textBlock(p.text));
+              addedText += 1;
+            }
           }
-          counts.messages += 1;
+          if (addedText > 0) counts.messages += 1;
         }
         break;
       }
@@ -433,7 +528,6 @@ function buildChunks(session: IrSession, opts: WriteClaudeOptions, losses: LossC
           losses.add('claude.reasoning-dropped', 'thinking / reasoning 块未导出（Claude 要求带 Anthropic 签名的 thinking 块，跨源无法伪造）', {
             count: 1,
           });
-          counts.reasoning += 1;
         }
         break;
       }
@@ -480,7 +574,11 @@ function buildChunks(session: IrSession, opts: WriteClaudeOptions, losses: LossC
 }
 
 /** 修补 tool_use ↔ tool_result 配对，保证 Claude 加载时不报「缺 tool_result」 */
-function repairToolPairs(chunks: Chunk[], losses: LossCollector): Chunk[] {
+function repairToolPairs(
+  chunks: Chunk[],
+  losses: LossCollector,
+  knownToolUseIds?: ReadonlySet<string>,
+): Chunk[] {
   const out: Chunk[] = [...chunks];
   for (let i = 0; i < out.length; i += 1) {
     const chunk = out[i]!;
@@ -510,7 +608,7 @@ function repairToolPairs(chunks: Chunk[], losses: LossCollector): Chunk[] {
   }
 
   // 孤立的 tool_result（前面没有对应 tool_use）：降级为文本，避免 Claude 拒绝
-  const allToolUse = new Set<string>();
+  const allToolUse = new Set<string>(knownToolUseIds);
   for (const chunk of out) for (const id of chunk.toolUseIds) allToolUse.add(id);
   for (const chunk of out) {
     if (chunk.role !== 'user' || chunk.toolResultIds.length === 0) continue;
@@ -530,6 +628,12 @@ function repairToolPairs(chunks: Chunk[], losses: LossCollector): Chunk[] {
     chunk.toolResultIds = keptIds;
   }
   return out;
+}
+
+const CLAUDE_MODEL_NAME_RE = /^(?:anthropic\/)?claude(?:[-_.]|$)/i;
+
+function isClaudeModelName(model: string): boolean {
+  return CLAUDE_MODEL_NAME_RE.test(model.trim());
 }
 
 function materialize(chunks: Chunk[], ctx: RowContext, model: string): ClaudeRow[] {
@@ -553,7 +657,11 @@ function materialize(chunks: Chunk[], ctx: RowContext, model: string): ClaudeRow
   return rows;
 }
 
-export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeOptions = {}): Promise<WriteClaudeResult> {
+async function writeClaudeSessionInternal(
+  bundle: IrBundle,
+  options: WriteClaudeOptions = {},
+  knownToolUseIds?: ReadonlySet<string>,
+): Promise<WriteClaudeResult> {
   const session = bundle.root;
   const cwd = options.cwd ?? session.meta.cwd ?? process.cwd();
   const configDir = claudeConfigDir(options.configDir);
@@ -577,16 +685,18 @@ export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeO
     ...(options.entrypoint !== undefined ? { entrypoint: options.entrypoint } : {}),
   };
   const built = buildChunks(effectiveSession, options, losses);
-  const chunks = repairToolPairs(built.chunks, losses);
+  const chunks = repairToolPairs(built.chunks, losses, knownToolUseIds);
   const rows = materialize(chunks, ctx, model);
 
   if (session.source.agent !== 'claude-code') {
     losses.add('claude.cross-agent-import', '会话来自 ' + session.source.agent + '，模型/工具语义按 Claude 结构近似还原', {
       severity: 'info',
     });
-    losses.add('claude.model-not-mapped', '源模型 ' + model + ' 不是 Claude 模型名，目标端会回落到自身默认模型', {
-      severity: 'info',
-    });
+    if (!isClaudeModelName(model)) {
+      losses.add('claude.model-not-mapped', '源模型 ' + model + ' 不是 Claude 模型名，目标端会回落到自身默认模型', {
+        severity: 'info',
+      });
+    }
   }
   if (children.length > 0 && !options.includeChildren) {
     const childEvents = children.reduce((n, c) => n + c.session.events.length, 0);
@@ -693,12 +803,10 @@ export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeO
 
   const filePath = sessionFilePath(configDir, cwd, sessionId);
   if (!options.dryRun) {
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, serializeRows(rows), 'utf8');
+    await writeFileAtomicAsync(filePath, serializeRows(rows));
     for (const plan of childPlans) {
-      await mkdir(subagentsDirPath(configDir, cwd, sessionId), { recursive: true });
-      await writeFile(plan.filePath, serializeRows(plan.rows), 'utf8');
-      await writeFile(plan.metaPath, JSON.stringify(plan.meta) + '\n', 'utf8');
+      await writeFileAtomicAsync(plan.filePath, serializeRows(plan.rows));
+      await writeFileAtomicAsync(plan.metaPath, JSON.stringify(plan.meta) + '\n');
     }
   }
 
@@ -729,6 +837,10 @@ export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeO
   };
 }
 
+export async function writeClaudeSession(bundle: IrBundle, options: WriteClaudeOptions = {}): Promise<WriteClaudeResult> {
+  return writeClaudeSessionInternal(bundle, options);
+}
+
 export interface AppendClaudeDeltaResult extends WriteClaudeResult {
   /** 追加写入后目标文件里的总非空行数 */
   totalRows: number;
@@ -753,16 +865,19 @@ export async function appendClaudeDelta(
   let version = options.version;
   let gitBranch = options.gitBranch;
   let entrypoint = options.entrypoint;
+  const knownToolUseIds = new Set<string>();
   for (const rawLine of existingLines) {
     try {
       const parsed = JSON.parse(rawLine) as {
         type?: unknown;
         uuid?: unknown;
+        isSidechain?: unknown;
         sessionId?: unknown;
         cwd?: unknown;
         version?: unknown;
         gitBranch?: unknown;
         entrypoint?: unknown;
+        message?: { content?: unknown };
       };
       if (sessionId === undefined && typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0) {
         sessionId = parsed.sessionId;
@@ -779,33 +894,53 @@ export async function appendClaudeDelta(
       if (entrypoint === undefined && typeof parsed.entrypoint === 'string' && parsed.entrypoint.length > 0) {
         entrypoint = parsed.entrypoint;
       }
-      if ((parsed.type === 'user' || parsed.type === 'assistant') && typeof parsed.uuid === 'string' && parsed.uuid.length > 0) {
+      if (
+        (parsed.type === 'user' || parsed.type === 'assistant') &&
+        parsed.isSidechain !== true &&
+        typeof parsed.uuid === 'string' &&
+        parsed.uuid.length > 0
+      ) {
         lastUuid = parsed.uuid;
+      }
+      if (parsed.type === 'assistant' && parsed.isSidechain !== true && Array.isArray(parsed.message?.content)) {
+        for (const block of parsed.message.content) {
+          if (
+            block !== null &&
+            typeof block === 'object' &&
+            (block as { type?: unknown }).type === 'tool_use' &&
+            typeof (block as { id?: unknown }).id === 'string' &&
+            (block as { id: string }).id.length > 0
+          ) {
+            knownToolUseIds.add((block as { id: string }).id);
+          }
+        }
       }
     } catch {
       // 容忍旧文件里存在损坏元数据行
     }
   }
 
-  const dryReport = await writeClaudeSession(deltaBundle, {
-    ...options,
-    sessionId,
-    cwd,
-    version,
-    gitBranch,
-    ...(entrypoint !== undefined ? { entrypoint } : {}),
-    includeChildren: false,
-    dryRun: true,
-  });
+  const dryReport = await writeClaudeSessionInternal(
+    deltaBundle,
+    {
+      ...options,
+      sessionId,
+      cwd,
+      version,
+      gitBranch,
+      ...(entrypoint !== undefined ? { entrypoint } : {}),
+      includeChildren: false,
+      dryRun: true,
+    },
+    knownToolUseIds,
+  );
 
   if (dryReport.rows.length > 0) {
     dryReport.rows[0]!.parentUuid = lastUuid;
     if (options.dryRun !== true) {
       const needsNewline = existingBuf.length > 0 && existingBuf[existingBuf.length - 1] !== 0x0a;
       const appendBuf = Buffer.from((needsNewline ? '\n' : '') + serializeRows(dryReport.rows), 'utf8');
-      const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-      await writeFile(tmpPath, Buffer.concat([existingBuf, appendBuf]));
-      await rename(tmpPath, filePath);
+      await writeFileAtomicAsync(filePath, Buffer.concat([existingBuf, appendBuf]));
     }
   }
 

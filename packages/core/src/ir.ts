@@ -199,28 +199,82 @@ export function contentToText(content: IrContent[]): string {
     .join('\n');
 }
 
+const VALID_EVENT_KINDS = new Set<string>(['message', 'reasoning', 'tool_call', 'tool_result', 'boundary']);
+
 /** 轻量结构校验：不引依赖，先保证 CLI 不会吃到明显坏数据 */
 export function validateIrBundle(value: unknown): string[] {
   const errors: string[] = [];
-  const b = value as Partial<IrBundle> | null;
-  if (!b || typeof b !== 'object') return ['bundle 不是对象'];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return ['bundle 不是对象'];
+  const b = value as Partial<IrBundle>;
   if (b.irVersion !== IR_VERSION) errors.push(`irVersion 不是 ${IR_VERSION}: ${String(b.irVersion)}`);
-  if (!b.root || typeof b.root !== 'object') errors.push('缺少 root session');
-  const check = (s: IrSession | undefined, label: string): void => {
-    if (!s) return;
+  if (!b.root || typeof b.root !== 'object' || Array.isArray(b.root)) {
+    errors.push('缺少 root session');
+  }
+  if (!Array.isArray(b.children)) {
+    errors.push('children 不是数组');
+  }
+  const check = (rawSession: unknown, label: string): void => {
+    if (!rawSession || typeof rawSession !== 'object' || Array.isArray(rawSession)) {
+      errors.push(`${label} 不是对象`);
+      return;
+    }
+    const s = rawSession as Partial<IrSession>;
     if (typeof s.id !== 'string' || !s.id) errors.push(`${label}.id 缺失`);
-    if (!Array.isArray(s.events)) errors.push(`${label}.events 不是数组`);
-    else {
+    if (
+      !s.source ||
+      typeof s.source !== 'object' ||
+      Array.isArray(s.source) ||
+      typeof (s.source as { agent?: unknown }).agent !== 'string' ||
+      !(s.source as { agent: string }).agent
+    ) {
+      errors.push(`${label}.source.agent 缺失`);
+    }
+    if (!s.meta || typeof s.meta !== 'object' || Array.isArray(s.meta)) {
+      errors.push(`${label}.meta 不是对象`);
+    }
+    if (!Array.isArray(s.events)) {
+      errors.push(`${label}.events 不是数组`);
+    } else {
       let prev: string | null = null;
-      for (const e of s.events) {
-        if (typeof e.id !== 'string' || !e.id) errors.push(`${label} 有事件缺 id`);
-        if (e.parentId !== prev) errors.push(`${label} 事件链断裂: ${e.id} parentId=${String(e.parentId)} 期望 ${String(prev)}`);
-        prev = e.id;
+      for (let i = 0; i < s.events.length; i += 1) {
+        const rawEvent: unknown = s.events[i];
+        if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) {
+          errors.push(`${label}.events[${i}] 不是对象`);
+          continue;
+        }
+        const e = rawEvent as Partial<IrEvent>;
+        if (typeof e.kind !== 'string' || !VALID_EVENT_KINDS.has(e.kind)) {
+          errors.push(`${label}.events[${i}].kind 非法: ${String(e.kind)}`);
+        }
+        if (typeof e.id !== 'string' || !e.id) {
+          errors.push(`${label} 有事件缺 id`);
+        }
+        if (e.parentId !== prev) {
+          errors.push(`${label} 事件链断裂: ${String(e.id)} parentId=${String(e.parentId)} 期望 ${String(prev)}`);
+        }
+        if (typeof e.id === 'string' && e.id) {
+          prev = e.id;
+        }
       }
       if (s.head !== prev) errors.push(`${label}.head=${String(s.head)} 与链尾 ${String(prev)} 不一致`);
     }
   };
-  if (b.root) check(b.root, 'root');
-  if (Array.isArray(b.children)) b.children.forEach((c, i) => check(c?.session, `children[${i}]`));
+  if (b.root && typeof b.root === 'object' && !Array.isArray(b.root)) {
+    check(b.root, 'root');
+  }
+  if (Array.isArray(b.children)) {
+    b.children.forEach((c: unknown, i: number) => {
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        errors.push(`children[${i}] 不是对象`);
+        return;
+      }
+      const child = c as Partial<IrChildSession>;
+      if (!child.session || typeof child.session !== 'object' || Array.isArray(child.session)) {
+        errors.push(`children[${i}].session 缺失`);
+        return;
+      }
+      check(child.session, `children[${i}]`);
+    });
+  }
   return errors;
 }

@@ -22,6 +22,7 @@ const HEAD_BYTES = 128 * 1024;
 export async function listCommandCodeSessions(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
   const home = commandCodeHome(options.home);
   const projectsRoot = commandCodeProjectsDir(home);
+  const includeChildren = options.includeChildren === true;
   const summaries: SessionSummary[] = [];
 
   for (const project of await readdirSafe(projectsRoot)) {
@@ -30,7 +31,9 @@ export async function listCommandCodeSessions(options: ListSessionsOptions = {})
     for (const file of await readdirSafe(projectDir)) {
       if (!file.isFile() || !isCcTranscriptFileName(file.name)) continue;
       const summary = await readCcSummary(join(projectDir, file.name));
-      if (summary !== undefined) summaries.push(summary);
+      if (summary !== undefined && (includeChildren || summary.parentSessionId === undefined)) {
+        summaries.push(summary);
+      }
     }
   }
   return finalizeSessionList(summaries, options.limit);

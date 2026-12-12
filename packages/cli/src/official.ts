@@ -31,9 +31,14 @@ export function openTargetApp(target: LaunchableAppTarget): boolean {
   }
   if (process.platform === 'win32') {
     if (launch.windowsExePath) {
-      const child = spawn(launch.windowsExePath, [], { detached: true, stdio: 'ignore' });
-      child.unref();
-      return true;
+      try {
+        const child = spawn(launch.windowsExePath, [], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+        return typeof child.pid === 'number' && child.pid > 0;
+      } catch {
+        return false;
+      }
     }
     const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'start', '', launch.windowsCommand], {
       stdio: 'ignore',
@@ -41,6 +46,12 @@ export function openTargetApp(target: LaunchableAppTarget): boolean {
     });
     return result.status === 0;
   }
-  const result = spawnSync(launch.linuxCommand, [], { stdio: 'ignore' });
-  return result.status === 0;
+  try {
+    const child = spawn(launch.linuxCommand, [], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+    return typeof child.pid === 'number' && child.pid > 0;
+  } catch {
+    return false;
+  }
 }

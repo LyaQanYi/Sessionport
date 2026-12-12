@@ -17,6 +17,16 @@ import {
 
 import type { SessionEventRow } from '../api.ts';
 import { Badge, cn } from '../ui.tsx';
+import {
+  isSafeHttpsUrl,
+  parseHeadingLine,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  type InlineToken,
+  type MarkdownBlock,
+} from './readerMarkdown.ts';
+
+export { isSafeHttpsUrl, parseHeadingLine, parseInlineTokens, parseMarkdownBlocks };
 
 export interface BulkToggleSignal {
   open: boolean;
@@ -113,445 +123,62 @@ export function highlightMatches(text: string, query?: string): ReactNode {
   return parts.length === 1 ? parts[0] : parts;
 }
 
-function isSafeHttpsUrl(raw: string): boolean {
-  if (!/^https:\/\/[^\s<>]+$/i.test(raw)) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' && parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-const ESCAPABLE_INLINE = new Set(['\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '~']);
-
-function findInlineCodeClose(text: string, start: number, tickLen: number): number {
-  let i = start;
-  while (i < text.length) {
-    if (text[i] === '`') {
-      let run = 1;
-      while (i + run < text.length && text[i + run] === '`') run += 1;
-      if (run === tickLen) return i;
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function parseMarkdownLinkAt(text: string, start: number): { label: string; url: string; nextIndex: number } | null {
-  if (text[start] !== '[') return null;
-  let depth = 1;
-  let i = start + 1;
-  while (i < text.length && depth > 0) {
-    const ch = text[i]!;
-    if (ch === '\\') {
-      i += 2;
-      continue;
-    }
-    if (ch === '\n') return null;
-    if (ch === '[') depth += 1;
-    else if (ch === ']') depth -= 1;
-    i += 1;
-  }
-  if (depth !== 0 || text[i] !== '(') return null;
-
-  const label = text.slice(start + 1, i - 1);
-  let urlEnd = i + 1;
-  let parenDepth = 1;
-  while (urlEnd < text.length && parenDepth > 0) {
-    const ch = text[urlEnd]!;
-    if (ch === '\\') {
-      urlEnd += 2;
-      continue;
-    }
-    if (ch === '\n') return null;
-    if (ch === '(') parenDepth += 1;
-    else if (ch === ')') parenDepth -= 1;
-    urlEnd += 1;
-  }
-  if (parenDepth !== 0) return null;
-
-  const rawTarget = text.slice(i + 1, urlEnd - 1).trim();
-  const spaceIdx = rawTarget.search(/\s/);
-  const candidate = (spaceIdx === -1 ? rawTarget : rawTarget.slice(0, spaceIdx)).replace(/^<(.+)>$/, '$1');
-  if (!isSafeHttpsUrl(candidate)) return null;
-  return { label, url: candidate, nextIndex: urlEnd };
-}
-
-function consumeBareHttpsUrl(text: string, start: number): string | null {
-  if (!text.startsWith('https://', start)) return null;
-  if (start > 0 && /[a-zA-Z0-9]/.test(text[start - 1]!)) return null;
-  let end = start;
-  while (end < text.length && !/[\s<>'"`]/.test(text[end]!)) {
-    end += 1;
-  }
-  let url = text.slice(start, end);
-  while (url.length > 8) {
-    const last = url[url.length - 1]!;
-    if (last === '.' || last === ',' || last === ';' || last === ':' || last === '!' || last === '?') {
-      url = url.slice(0, -1);
-      continue;
-    }
-    if (last === ')' || last === ']' || last === '}') {
-      const openChar = last === ')' ? '(' : last === ']' ? '[' : '{';
-      let opens = 0;
-      let closes = 0;
-      for (const c of url) {
-        if (c === openChar) opens += 1;
-        else if (c === last) closes += 1;
-      }
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return isSafeHttpsUrl(url) ? url : null;
-}
-
-function isWordChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[a-zA-Z0-9_]/.test(ch);
-}
-
-function findClosingDelimiter(text: string, start: number, delim: string, requireWordBoundary: boolean): number {
-  let i = start;
-  while (i <= text.length - delim.length) {
-    if (text[i] === '\\') {
-      i += 2;
-      continue;
-    }
-    if (text[i] === '`') {
-      let tickLen = 1;
-      while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen += 1;
-      const closeTick = findInlineCodeClose(text, i + tickLen, tickLen);
-      if (closeTick !== -1) {
-        i = closeTick + tickLen;
-        continue;
-      }
-    }
-    if (text.startsWith(delim, i)) {
-      const prev = i > 0 ? text[i - 1] : undefined;
-      const next = i + delim.length < text.length ? text[i + delim.length] : undefined;
-      if (prev !== undefined && !/\s/.test(prev)) {
-        if (!requireWordBoundary || !isWordChar(next)) {
-          return i;
-        }
-      }
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function renderInline(text: string, searchQuery?: string, depth = 0): ReactNode[] {
-  if (depth > 6) return [highlightMatches(text, searchQuery)];
-
-  const nodes: ReactNode[] = [];
-  let buffer = '';
-  let key = 0;
-
-  const flush = (): void => {
-    if (!buffer) return;
-    nodes.push(<Fragment key={key++}>{highlightMatches(buffer, searchQuery)}</Fragment>);
-    buffer = '';
-  };
-
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-
-    if (ch === '\\' && i + 1 < text.length && ESCAPABLE_INLINE.has(text[i + 1]!)) {
-      buffer += text[i + 1]!;
-      i += 2;
-      continue;
-    }
-
-    if (ch === '`') {
-      let tickLen = 1;
-      while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen += 1;
-      const closeIdx = findInlineCodeClose(text, i + tickLen, tickLen);
-      if (closeIdx !== -1) {
-        flush();
-        let code = text.slice(i + tickLen, closeIdx);
-        if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && code.trim().length > 0) {
-          code = code.slice(1, -1);
-        }
-        nodes.push(
-          <code key={key++} className="rounded border border-border/60 bg-muted/80 px-1 py-px font-mono text-[12px] text-fg-1">
-            {highlightMatches(code, searchQuery)}
-          </code>,
+function renderInlineTokens(tokens: readonly InlineToken[], searchQuery?: string): ReactNode[] {
+  return tokens.map((token, idx) => {
+    switch (token.type) {
+      case 'text':
+        return <Fragment key={idx}>{highlightMatches(token.text, searchQuery)}</Fragment>;
+      case 'code':
+        return (
+          <code key={idx} className="rounded border border-border/60 bg-muted/80 px-1 py-px font-mono text-[12px] text-fg-1">
+            {highlightMatches(token.code, searchQuery)}
+          </code>
         );
-        i = closeIdx + tickLen;
-        continue;
-      }
-      buffer += text.slice(i, i + tickLen);
-      i += tickLen;
-      continue;
-    }
-
-    if (ch === '[') {
-      const link = parseMarkdownLinkAt(text, i);
-      if (link) {
-        flush();
-        nodes.push(
+      case 'link':
+        return (
           <a
-            key={key++}
-            href={link.url}
+            key={idx}
+            href={token.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="break-words text-blue-600 underline decoration-blue-600/40 underline-offset-2 hover:decoration-blue-600 dark:text-sky-400 dark:decoration-sky-400/40 dark:hover:decoration-sky-400"
+            className={cn(
+              token.bare ? 'break-all' : 'break-words',
+              'text-blue-600 underline decoration-blue-600/40 underline-offset-2 hover:decoration-blue-600 dark:text-sky-400 dark:decoration-sky-400/40 dark:hover:decoration-sky-400',
+            )}
           >
-            {renderInline(link.label, searchQuery, depth + 1)}
-          </a>,
+            {renderInlineTokens(token.children, searchQuery)}
+          </a>
         );
-        i = link.nextIndex;
-        continue;
-      }
-    }
-
-    if (ch === 'h' && text.startsWith('https://', i)) {
-      const url = consumeBareHttpsUrl(text, i);
-      if (url) {
-        flush();
-        nodes.push(
-          <a
-            key={key++}
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="break-all text-blue-600 underline decoration-blue-600/40 underline-offset-2 hover:decoration-blue-600 dark:text-sky-400 dark:decoration-sky-400/40 dark:hover:decoration-sky-400"
-          >
-            {highlightMatches(url, searchQuery)}
-          </a>,
+      case 'strong_em':
+        return (
+          <strong key={idx} className="font-semibold text-fg-1">
+            <em className="italic">{renderInlineTokens(token.children, searchQuery)}</em>
+          </strong>
         );
-        i += url.length;
-        continue;
-      }
+      case 'strong':
+        return (
+          <strong key={idx} className="font-semibold text-fg-1">
+            {renderInlineTokens(token.children, searchQuery)}
+          </strong>
+        );
+      case 'del':
+        return (
+          <del key={idx} className="line-through opacity-75">
+            {renderInlineTokens(token.children, searchQuery)}
+          </del>
+        );
+      case 'em':
+        return (
+          <em key={idx} className="italic">
+            {renderInlineTokens(token.children, searchQuery)}
+          </em>
+        );
     }
-
-    if (ch === '*' || ch === '_' || ch === '~') {
-      const requireWordBoundary = ch === '_';
-      const prev = i > 0 ? text[i - 1] : undefined;
-      const canOpen = !requireWordBoundary || !isWordChar(prev);
-      if (canOpen) {
-        const candidates = ch === '~' ? ['~~'] : [ch + ch + ch, ch + ch, ch];
-        let matched = false;
-        for (const delim of candidates) {
-          if (!text.startsWith(delim, i)) continue;
-          const afterOpen = text[i + delim.length];
-          if (afterOpen === undefined || /\s/.test(afterOpen)) continue;
-          if (delim.length === 1 && afterOpen === ch) continue;
-          const closeIdx = findClosingDelimiter(text, i + delim.length, delim, requireWordBoundary);
-          if (closeIdx !== -1 && closeIdx > i + delim.length) {
-            flush();
-            const inner = text.slice(i + delim.length, closeIdx);
-            const children = renderInline(inner, searchQuery, depth + 1);
-            if (delim.length === 3) {
-              nodes.push(
-                <strong key={key++} className="font-semibold text-fg-1">
-                  <em className="italic">{children}</em>
-                </strong>,
-              );
-            } else if (delim === '**' || delim === '__') {
-              nodes.push(
-                <strong key={key++} className="font-semibold text-fg-1">
-                  {children}
-                </strong>,
-              );
-            } else if (delim === '~~') {
-              nodes.push(
-                <del key={key++} className="line-through opacity-75">
-                  {children}
-                </del>,
-              );
-            } else {
-              nodes.push(
-                <em key={key++} className="italic">
-                  {children}
-                </em>,
-              );
-            }
-            i = closeIdx + delim.length;
-            matched = true;
-            break;
-          }
-        }
-        if (matched) continue;
-      }
-    }
-
-    buffer += ch;
-    i += 1;
-  }
-
-  flush();
-  return nodes;
+  });
 }
 
-type MarkdownListItem = { text: string; children: MarkdownBlock[] };
-type MarkdownBlock =
-  | { type: 'code'; lang: string; code: string }
-  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
-  | { type: 'hr' }
-  | { type: 'blockquote'; blocks: MarkdownBlock[] }
-  | { type: 'list'; ordered: boolean; start: number; items: MarkdownListItem[] }
-  | { type: 'paragraph'; lines: string[] };
-
-const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
-const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
-const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
-const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
-const LIST_ITEM_RE = /^(\s*)([-*+]|(\d{1,9})[.)])\s+(.*)$/;
-
-function stripCommonIndent(lines: string[]): string[] {
-  let minIndent = Infinity;
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    const match = /^(\s*)/.exec(line);
-    const len = match ? match[1]!.length : 0;
-    if (len < minIndent) minIndent = len;
-  }
-  if (!Number.isFinite(minIndent) || minIndent === 0) return lines;
-  return lines.map((line) => (line.length >= minIndent ? line.slice(minIndent) : line.trimStart()));
-}
-
-function isBlockStart(line: string): boolean {
-  return FENCE_OPEN_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line) || QUOTE_RE.test(line) || LIST_ITEM_RE.test(line);
-}
-
-function parseMarkdownBlocks(source: string, depth = 0): MarkdownBlock[] {
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
-  const blocks: MarkdownBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    if (!line.trim()) {
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = FENCE_OPEN_RE.exec(line);
-    if (fenceMatch) {
-      const fence = fenceMatch[1]!;
-      const fenceChar = fence[0]!;
-      const fenceLen = fence.length;
-      const lang = fenceMatch[2]!.trim().split(/\s+/)[0] ?? '';
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length) {
-        const candidate = lines[i]!;
-        const closeMatch = new RegExp(`^\\s{0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}\\s*$`).exec(candidate);
-        if (closeMatch) {
-          i += 1;
-          break;
-        }
-        codeLines.push(candidate);
-        i += 1;
-      }
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
-      continue;
-    }
-
-    if (HR_RE.test(line)) {
-      blocks.push({ type: 'hr' });
-      i += 1;
-      continue;
-    }
-
-    const headingMatch = HEADING_RE.exec(line);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length as 1 | 2 | 3 | 4 | 5 | 6;
-      blocks.push({ type: 'heading', level, text: headingMatch[2]! });
-      i += 1;
-      continue;
-    }
-
-    if (depth < 8 && QUOTE_RE.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const qMatch = QUOTE_RE.exec(lines[i]!);
-        if (!qMatch) break;
-        quoteLines.push(qMatch[1]!);
-        i += 1;
-      }
-      blocks.push({ type: 'blockquote', blocks: parseMarkdownBlocks(quoteLines.join('\n'), depth + 1) });
-      continue;
-    }
-
-    const listMatch = LIST_ITEM_RE.exec(line);
-    if (depth < 8 && listMatch && listMatch[1]!.length <= 3) {
-      const baseIndent = listMatch[1]!.length;
-      const ordered = listMatch[3] !== undefined;
-      const start = ordered ? Math.max(1, Number(listMatch[3])) : 1;
-      const items: MarkdownListItem[] = [];
-
-      while (i < lines.length) {
-        const itemLine = lines[i]!;
-        const itemMatch = LIST_ITEM_RE.exec(itemLine);
-        if (!itemMatch) break;
-        const itemIndent = itemMatch[1]!.length;
-        const itemOrdered = itemMatch[3] !== undefined;
-        if (itemIndent > baseIndent + 1 || itemOrdered !== ordered) break;
-
-        const itemText = itemMatch[4]!;
-        const childLines: string[] = [];
-        i += 1;
-
-        while (i < lines.length) {
-          const next = lines[i]!;
-          if (!next.trim()) {
-            // Keep blank line inside item only if followed by indented content
-            const lookAhead = lines[i + 1];
-            if (lookAhead !== undefined && /^\s{2,}\S/.test(lookAhead)) {
-              childLines.push('');
-              i += 1;
-              continue;
-            }
-            break;
-          }
-          const nextListMatch = LIST_ITEM_RE.exec(next);
-          if (nextListMatch) {
-            const nextIndent = nextListMatch[1]!.length;
-            if (nextIndent <= baseIndent + 1) break;
-            childLines.push(next);
-            i += 1;
-            continue;
-          }
-          if (/^\s{2,}/.test(next)) {
-            childLines.push(next);
-            i += 1;
-            continue;
-          }
-          if (isBlockStart(next)) break;
-          // Lazy continuation line inside list item
-          childLines.push(next);
-          i += 1;
-        }
-
-        const children = childLines.length > 0 ? parseMarkdownBlocks(stripCommonIndent(childLines).join('\n'), depth + 1) : [];
-        items.push({ text: itemText, children });
-      }
-
-      blocks.push({ type: 'list', ordered, start, items });
-      continue;
-    }
-
-    const paraLines: string[] = [line];
-    i += 1;
-    while (i < lines.length) {
-      const next = lines[i]!;
-      if (!next.trim() || isBlockStart(next)) break;
-      paraLines.push(next);
-      i += 1;
-    }
-    blocks.push({ type: 'paragraph', lines: paraLines });
-  }
-
-  return blocks;
+export function renderInline(text: string, searchQuery?: string, depth = 0, allowLinks = true): ReactNode[] {
+  return renderInlineTokens(parseInlineTokens(text, depth, allowLinks), searchQuery);
 }
 
 function CodeBlockView(props: {
@@ -1028,14 +655,18 @@ function toolIconFor(category: ToolCategory, hasCall: boolean): ReactNode {
   }
 }
 
-export function eventMatchesSearch(item: ReaderItem, query: string): boolean {
+export function eventMatchesSearch(
+  item: ReaderItem,
+  query: string,
+  cachedSummary?: ToolSummaryInfo,
+): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   if (item.kind === 'event') {
     return (item.event.text ?? '').toLowerCase().includes(needle);
   }
   const { call, result } = item;
-  const info = call ? summarizeToolCall(call.toolName, call.text) : undefined;
+  const info = cachedSummary ?? (call ? summarizeToolCall(call.toolName, call.text) : undefined);
   const haystack = [call?.toolName, call?.toolCallId, info?.summary, call?.text, result?.toolCallId, result?.text]
     .filter(Boolean)
     .join('\n')
@@ -1219,6 +850,7 @@ export function ToolPairCard(props: {
   };
   searchQuery?: string;
   bulkSignal?: BulkToggleSignal;
+  toolInfo?: ToolSummaryInfo;
 }): ReactNode {
   const [open, setOpen] = useState(() => (props.bulkSignal && props.bulkSignal.seq > 0 ? props.bulkSignal.open : false));
   const [inputOpen, setInputOpen] = useState(true);
@@ -1231,8 +863,8 @@ export function ToolPairCard(props: {
   }, [props.bulkSignal?.seq, props.bulkSignal?.open]);
 
   const toolInfo = useMemo(
-    () => (props.call ? summarizeToolCall(props.call.toolName, props.call.text, props.cwd) : undefined),
-    [props.call, props.cwd],
+    () => props.toolInfo ?? (props.call ? summarizeToolCall(props.call.toolName, props.call.text, props.cwd) : undefined),
+    [props.toolInfo, props.call, props.cwd],
   );
 
   const isError = props.result?.isError === true;

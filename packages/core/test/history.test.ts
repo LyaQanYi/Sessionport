@@ -305,3 +305,109 @@ test('history batch: beginBatchBackup 多条写入快照 -> registry 还原 -> �
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('H-9 history: 非 LIFO 撤销 Op A 不抹除较新的 Op B registry 记录，并保护被 Op B 覆写的同键记录', async () => {
+  const dir = makeTempDir('sessionport-hist-nonlifo-');
+  const stateHome = join(dir, 'state');
+  const fileA = join(dir, 'a.jsonl');
+  const fileB = join(dir, 'b.jsonl');
+  try {
+    // 场景 1：空 stateHome -> Op A 写 refA -> Op B 写 refB -> 撤销 Op A -> refB 必须完好保留，refA 被移除
+    const hA = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:a',
+      target: 'claude-code',
+      targetId: 'ta',
+      plannedPaths: [fileA],
+      includeRegistry: true,
+    });
+    writeFileSync(fileA, '{"a":1}\n', 'utf8');
+    const regAfterA = emptyRegistry();
+    upsertRef(regAfterA, {
+      sourceKey: 'codex:a',
+      target: 'claude-code',
+      targetId: 'ta',
+      targetPath: fileA,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 1,
+      sourceHead: 'ea1',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    const regPath = saveRegistry(regAfterA, stateHome);
+    const recA = hA.finalize({ actualPaths: [fileA] });
+    assert.equal(recA.registry?.deltas?.length, 1);
+
+    const hB = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb',
+      plannedPaths: [fileB],
+      includeRegistry: true,
+    });
+    writeFileSync(fileB, '{"b":1}\n', 'utf8');
+    const regAfterB = structuredClone(regAfterA);
+    upsertRef(regAfterB, {
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb',
+      targetPath: fileB,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 1,
+      sourceHead: 'eb1',
+      updatedAt: '2026-12-04T00:01:00.000Z',
+    });
+    saveRegistry(regAfterB, stateHome);
+    const recB = hB.finalize({ actualPaths: [fileB] });
+
+    // 非 LIFO：先撤销更早的 Op A
+    const undoA = await applyUndo(recA, { stateHome });
+    assert.equal(undoA.registryDeleted, false);
+    assert.equal(undoA.registryRestored, true);
+    assert.equal(existsSync(fileA), false);
+    assert.equal(existsSync(fileB), true);
+    assert.equal(existsSync(regPath), true);
+
+    const afterUndoA = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(afterUndoA.refs.length, 1);
+    assert.equal(afterUndoA.refs[0]!.sourceKey, 'codex:b');
+    assert.equal(afterUndoA.refs[0]!.targetId, 'tb');
+
+    // 场景 2：Op C 再次更新 codex:b (tb -> tb-v2)，随后撤销较旧的 Op B -> 保留 tb-v2 并记 caveat
+    const hC = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb-v2',
+      plannedPaths: [fileB],
+      includeRegistry: true,
+    });
+    const regAfterC = emptyRegistry();
+    upsertRef(regAfterC, {
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb-v2',
+      targetPath: fileB,
+      unit: 'rows',
+      targetUnits: 5,
+      sourceEvents: 5,
+      sourceHead: 'eb5',
+      updatedAt: '2026-12-04T00:02:00.000Z',
+    });
+    saveRegistry(regAfterC, stateHome);
+    hC.finalize({ actualPaths: [fileB] });
+
+    const undoB = await applyUndo(recB, { stateHome });
+    assert.ok(undoB.caveats.some((c) => c.includes('已被较新操作修改')));
+    const afterUndoB = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(afterUndoB.refs.length, 1);
+    assert.equal(afterUndoB.refs[0]!.targetId, 'tb-v2');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

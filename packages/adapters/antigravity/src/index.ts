@@ -77,12 +77,24 @@ export { verifyAntigravitySession, verifyAntigravityBundle } from './verify.ts';
 export type { VerifyCheck, VerifyAntigravityReport } from './verify.ts';
 export { antigravityAdapter } from './adapter.ts';
 
+const HEAD_CACHE_MAX = 500;
 const headCache = new Map<string, { mtimeMs: number; metadata: AntigravityHeadMetadata }>();
 
 function headMetadata(path: string, mtimeMs: number): AntigravityHeadMetadata {
   const cached = headCache.get(path);
-  if (cached !== undefined && cached.mtimeMs === mtimeMs) return cached.metadata;
+  if (cached !== undefined && cached.mtimeMs === mtimeMs) {
+    // 刷新 LRU 顺序
+    headCache.delete(path);
+    headCache.set(path, cached);
+    return cached.metadata;
+  }
   const metadata = readAntigravityHeadMetadata(path);
+  if (headCache.has(path)) {
+    headCache.delete(path);
+  } else if (headCache.size >= HEAD_CACHE_MAX) {
+    const oldestKey = headCache.keys().next().value;
+    if (oldestKey !== undefined) headCache.delete(oldestKey);
+  }
   headCache.set(path, { mtimeMs, metadata });
   return metadata;
 }

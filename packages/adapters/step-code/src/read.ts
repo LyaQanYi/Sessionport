@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 
-import { IR_VERSION, bundleEventCount } from '@sessionport/core';
+import { IR_VERSION, bundleEventCount, readFileHead } from '@sessionport/core';
 import type {
   IrBundle,
   IrChildSession,
@@ -75,8 +75,8 @@ async function collectJsonlFiles(dir: string, maxDepth: number = 3): Promise<str
 
 async function readHeaderOnly(filePath: string): Promise<StepSessionHeader | undefined> {
   try {
-    const text = await readFile(filePath, 'utf8');
-    const firstLine = text.split(/\r?\n/u).find((line) => line.trim().length > 0);
+    const head = readFileHead(filePath, 64 * 1024);
+    const firstLine = head.split(/\r?\n/u).find((line) => line.trim().length > 0);
     if (firstLine === undefined) return undefined;
     const parsed = JSON.parse(firstLine) as unknown;
     return isStepHeader(parsed) ? parsed : undefined;

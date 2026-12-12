@@ -18,10 +18,11 @@
  * - projcache 是投影缓存，缺省时应用会回放事件重建，所以不写（也不伪造 v7 记录）。
  */
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
-import { LossCollector, randomUuid } from '@sessionport/core';
+import { LossCollector, randomUuid, writeFileAtomicAsync } from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrEvent, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
 import { DSH_AGENT } from './read.ts';
@@ -87,7 +88,9 @@ export interface WriteDshOptions {
   compactKeepRecentSteps?: number;
   /** compact 时可见上下文（最近 step）的字符预算，默认 200000 */
   compactBudgetChars?: number;
-  /** compact 时用外部 CLI 生成 LLM 摘要（prompt 走 stdin，stdout 读摘要），例如 "claude -p" */
+  /** compact 时用受控引擎生成 LLM 摘要（shell: false，不走任意 shell 字符串） */
+  summaryEngine?: 'claude' | 'codex';
+  /** compact 时用外部 CLI 生成 LLM 摘要（仅限 CLI --summary-cmd 向后兼容） */
   summaryCommand?: string;
   /** 写进 compaction 摘要元数据的模型 id */
   model?: string;
@@ -372,10 +375,7 @@ async function writeWorkspaceRegistration(home: string, cwd: string, sessionId: 
         },
       },
     };
-    await mkdir(join(home, 'storages'), { recursive: true });
-    const temp = path + '.' + randomUuid() + '.tmp';
-    await writeFile(temp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-    await rename(temp, path);
+    await writeFileAtomicAsync(path, JSON.stringify(next, null, 2) + '\n');
     return path;
   }
   const root = state as Record<string, unknown>;
@@ -405,10 +405,7 @@ async function writeWorkspaceRegistration(home: string, cwd: string, sessionId: 
   if (!ids.includes(sessionId)) ids.unshift(sessionId);
   record.sessionIds = ids;
   record.updatedAt = now;
-  await mkdir(join(home, 'storages'), { recursive: true });
-  const temp = path + '.' + randomUuid() + '.tmp';
-  await writeFile(temp, JSON.stringify(root, null, 2) + '\n', 'utf8');
-  await rename(temp, path);
+  await writeFileAtomicAsync(path, JSON.stringify(root, null, 2) + '\n');
   void workspaceId;
   return path;
 }
@@ -417,22 +414,64 @@ const SYNTH_PREFIX = 'sessionport';
 
 const LLM_CHUNK_CHARS = 30000;
 
-function runSummaryCommand(command: string, input: string, timeoutMs = 180000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child =
-      process.platform === 'win32'
-        ? spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-        : spawn('/bin/sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
+const SUMMARY_ENGINE_SPECS: Record<'claude' | 'codex', readonly [string, readonly string[]]> = {
+  claude: ['claude', ['-p']],
+  codex: ['codex', ['exec', '-']],
+};
+
+/**
+ * Windows 下解析 npm `.cmd` shim 指向的 JS 入口脚本，避免 `shell: true` / `cmd.exe` 注入风险。
+ */
+function resolveWindowsCmdJsEntry(cmdPath: string): string | undefined {
+  try {
+    const raw = readFileSync(cmdPath, 'utf8');
+    const dir = dirname(cmdPath);
+    const match = /"%?(?:~dp0|dp0)%?\\([^"\r\n]+\.(?:m?c?js))"/i.exec(raw);
+    if (match !== null && match[1] !== undefined) {
+      const candidate = resolve(dir, match[1].replace(/\\/g, '/'));
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // fallback
+  }
+  return undefined;
+}
+
+function resolveWindowsBinary(bin: string, args: readonly string[]): { command: string; args: string[] } {
+  const pathEnv = process.env.PATH ?? process.env.Path ?? '';
+  const dirs = pathEnv.split(delimiter).filter((dir) => dir.length > 0);
+  for (const dir of dirs) {
+    for (const ext of ['.exe', '.com']) {
+      const candidate = join(dir, bin + ext);
+      if (existsSync(candidate)) return { command: candidate, args: [...args] };
+    }
+    for (const ext of ['.cmd', '.bat']) {
+      const candidate = join(dir, bin + ext);
+      if (existsSync(candidate)) {
+        const jsEntry = resolveWindowsCmdJsEntry(candidate);
+        if (jsEntry !== undefined) return { command: process.execPath, args: [jsEntry, ...args] };
+      }
+    }
+  }
+  return { command: bin, args: [...args] };
+}
+
+function collectSpawnedSummary(
+  child: ReturnType<typeof spawn>,
+  input: string,
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error('summarizer timed out after ' + timeoutMs + 'ms'));
     }, timeoutMs);
-    child.stdout.on('data', (chunk) => {
+    child.stdout?.on('data', (chunk) => {
       stdout += String(chunk);
     });
-    child.stderr.on('data', (chunk) => {
+    child.stderr?.on('data', (chunk) => {
       stderr += String(chunk);
     });
     child.on('error', (error) => {
@@ -441,17 +480,43 @@ function runSummaryCommand(command: string, input: string, timeoutMs = 180000): 
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve(stdout);
+      if (code === 0) resolvePromise(stdout);
       else reject(new Error('summarizer exited ' + String(code) + ': ' + stderr.slice(-400)));
     });
     // 摘要命令可能不读 stdin 就退出（如 printf / true）；此时写入会触发 EPIPE，
     // 未捕获会让整个进程崩掉（CI 上表现为 test 文件级失败），这里显式忽略。
-    child.stdin.on('error', () => {
+    child.stdin?.on('error', () => {
       // ignored: 命令不消费 stdin 是合法情况，结果以退出码 / stdout 为准
     });
-    child.stdin.write(input);
-    child.stdin.end();
+    child.stdin?.write(input);
+    child.stdin?.end();
   });
+}
+
+function runSummaryEngine(engine: 'claude' | 'codex', input: string, timeoutMs = 180000): Promise<string> {
+  const spec = SUMMARY_ENGINE_SPECS[engine];
+  if (spec === undefined) {
+    return Promise.reject(new Error('不支持的 summaryEngine: ' + String(engine)));
+  }
+  const [bin, baseArgs] = spec;
+  const target =
+    process.platform === 'win32'
+      ? resolveWindowsBinary(bin, baseArgs)
+      : { command: bin, args: [...baseArgs] };
+  const child = spawn(target.command, target.args, {
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  return collectSpawnedSummary(child, input, timeoutMs);
+}
+
+function runSummaryCommand(command: string, input: string, timeoutMs = 180000): Promise<string> {
+  const child =
+    process.platform === 'win32'
+      ? spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      : spawn('/bin/sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
+  return collectSpawnedSummary(child, input, timeoutMs);
 }
 
 function cleanSummaryOutput(raw: string): string {
@@ -485,7 +550,7 @@ function summarizerSegments(steps: Array<{ users: Array<{ parts: Array<{ type: s
  */
 async function buildLlmCompactionSummary(
   steps: Array<{ users: Array<{ parts: Array<{ type: string; text?: string }> }>; assistant?: { parts: Array<{ type: string; text?: string }> }; toolCalls: Array<{ name: string }> }>,
-  command: string,
+  runPrompt: (input: string) => Promise<string>,
   budgetChars: number,
   losses: LossCollector,
 ): Promise<string> {
@@ -501,7 +566,7 @@ async function buildLlmCompactionSummary(
     'Use the language of the conversation. Output only the bullets, no preamble.\n\n--- SEGMENT ---\n';
   const partials: string[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
-    const raw = await runSummaryCommand(command, segmentInstruction + chunks[index]);
+    const raw = await runPrompt(segmentInstruction + chunks[index]);
     const clean = cleanSummaryOutput(raw);
     if (clean.length > 0) partials.push(clean);
     void index;
@@ -516,7 +581,7 @@ async function buildLlmCompactionSummary(
       'that lets another model resume with no loss of essential context. Keep these sections in order, terse bullets: ' +
       '## Primary Request and Intent / ## Key Technical Concepts / ## Files and Code / ## Errors and Fixes / ## Pending Jobs. ' +
       'Use the language of the conversation. Output only the summary, no preamble.\n\n--- SUMMARIES ---\n';
-    merged = cleanSummaryOutput(await runSummaryCommand(command, mergeInstruction + merged));
+    merged = cleanSummaryOutput(await runPrompt(mergeInstruction + merged));
   }
   if (merged.length > budgetChars) merged = merged.slice(0, budgetChars) + '\n…（摘要超出预算，已截断）';
   losses.add(
@@ -558,13 +623,19 @@ function buildCompactionSummary(steps: Array<{ users: Array<{ parts: Array<{ typ
   const label = (line: SummaryLine): string => '- ' + (line.kind === 'user' ? '用户：' : line.kind === 'assistant' ? '助手：' : '') + line.text;
   let current = lines;
   const rendered = (items: SummaryLine[]): string => ['## 会话压缩摘要（sessionport 导入时生成）', ...items.map(label)].join('\n');
-  // 多轮压缩：先压工具行，再交替删减，直到进入预算
+  // 多轮压缩：先压工具行（确定性隔行丢弃，保留偏后的工具行），再交替删减，直到进入预算
   let round = 0;
   while (rendered(current).length > budgetChars && current.length > 1 && round < 12) {
     round += 1;
     const tools = current.filter((line) => line.kind === 'tool');
     if (tools.length > 0 && round % 2 === 1) {
-      current = current.filter((line) => line.kind !== 'tool' || Math.random() < 0.5);
+      let toolIndex = 0;
+      current = current.filter((line) => {
+        if (line.kind !== 'tool') return true;
+        const keep = toolIndex % 2 === 1;
+        toolIndex += 1;
+        return keep;
+      });
     } else {
       current = current.filter((_, index) => index % 2 === 0 || index === current.length - 1);
     }
@@ -591,6 +662,7 @@ async function writeOneSession(session: IrSession, options: {
   compact?: boolean;
   compactKeepRecentSteps?: number;
   compactBudgetChars?: number;
+  summaryEngine?: 'claude' | 'codex';
   summaryCommand?: string;
   slim?: boolean;
   keepRecentReasoning?: number;
@@ -615,9 +687,6 @@ async function writeOneSession(session: IrSession, options: {
   const maxResultChars = options.maxToolResultChars ?? 200;
   const maxCallChars = options.maxToolCallChars ?? 100;
   const slimStats = { reasoning: 0, results: 0, calls: 0, omittedSteps: 0, oldToolEvents: 0 };
-  const markOldStep = (step: number): void => {
-    if (slim && step <= slimOldBefore) slimStats.omittedSteps = Math.max(slimStats.omittedSteps, step);
-  };
   let stepNumberForSlim = 0;
   const argsOf = (call: Extract<IrEvent, { kind: 'tool_call' }>): string => {
     if (slim && stepNumberForSlim <= slimOldBefore) {
@@ -644,18 +713,35 @@ async function writeOneSession(session: IrSession, options: {
   emit(ctx, 'turn/start', startTime, { turn: ctx.turn });
 
   const allCallIds = new Set<string>();
-  for (const step of steps) for (const call of step.toolCalls) allCallIds.add(call.callId);
-  const allResultIds = new Set<string>();
-  for (const step of steps) for (const result of step.results) allResultIds.add(result.callId);
+  const activeCallIds = new Set<string>();
+  const activeResultIds = new Set<string>();
+  steps.forEach((step, idx) => {
+    const isOldSlim = slim && idx + 1 <= slimOldBefore;
+    for (const call of step.toolCalls) {
+      allCallIds.add(call.callId);
+      if (!isOldSlim) activeCallIds.add(call.callId);
+    }
+  });
+  steps.forEach((step, idx) => {
+    const isOldSlim = slim && idx + 1 <= slimOldBefore;
+    if (isOldSlim) return;
+    for (const result of step.results) {
+      if (result.callId.length > 0 && activeCallIds.has(result.callId)) {
+        activeResultIds.add(result.callId);
+      }
+    }
+  });
 
   let systemWritten = false;
   const title = options.title;
   let titleMessageSeq: number | undefined;
   let stepNumber = 0;
+  let emittedReasoning = 0;
 
   for (const step of steps) {
     stepNumber += 1;
     stepNumberForSlim = stepNumber;
+    const isOldSlimStep = slim && stepNumber <= slimOldBefore;
     const at = msOf(step.at, ctx.lastTime);
     emit(ctx, 'step/start', at, { turn: ctx.turn, step: stepNumber });
 
@@ -709,6 +795,7 @@ async function writeOneSession(session: IrSession, options: {
         continue;
       }
       content.push({ type: 'reasoning', text: slim && text.length > 2000 ? text.slice(0, 2000) + '…[sessionport slim: truncated]' : text });
+      emittedReasoning += 1;
     }
     if (step.assistant !== undefined) {
       let images = 0;
@@ -722,19 +809,22 @@ async function writeOneSession(session: IrSession, options: {
       }
       imagePartLoss(options.losses, images);
     }
+    const emittedCalls: Array<{ call: Extract<IrEvent, { kind: 'tool_call' }>; args: string }> = [];
     for (const call of step.toolCalls) {
-      if (slim && stepNumber <= slimOldBefore) {
+      if (isOldSlimStep) {
         slimStats.oldToolEvents += 1;
         continue;
       }
+      const args = argsOf(call);
+      emittedCalls.push({ call, args });
       content.push({
         type: 'tool-call',
         id: call.callId,
         name: call.name,
-        arguments: argsOf(call),
+        arguments: args,
       });
     }
-    const hasToolCalls = step.toolCalls.length > 0;
+    const hasToolCalls = emittedCalls.length > 0;
     if (content.length === 0) {
       options.losses.add('dsh.empty-assistant-step-dropped', 'step 里没有可导出的 assistant 内容（纯空消息），已跳过 assistant/message', { count: 1, severity: 'info' });
     } else {
@@ -760,18 +850,17 @@ async function writeOneSession(session: IrSession, options: {
     }
 
     const toolTime = msOf(step.toolCalls[0]?.at ?? step.results[0]?.at, at);
-    for (const call of step.toolCalls) {
-      if (slim && stepNumber <= slimOldBefore) continue;
+    for (const { call, args } of emittedCalls) {
       emit(ctx, 'tool/call', msOf(call.at, toolTime), {
         turn: ctx.turn,
         step: stepNumber,
         callId: call.callId,
         name: call.name,
-        arguments: argsOf(call),
+        arguments: args,
       });
     }
     for (const result of step.results) {
-      if (slim && stepNumber <= slimOldBefore) {
+      if (isOldSlimStep) {
         slimStats.oldToolEvents += 1;
         continue;
       }
@@ -779,13 +868,15 @@ async function writeOneSession(session: IrSession, options: {
         options.losses.add('dsh.tool-result-without-call-id', 'tool/result 缺少 callId，已跳过', { count: 1, severity: 'warning' });
         continue;
       }
-      if (!allCallIds.has(result.callId)) {
-        options.losses.add('dsh.orphan-tool-result-dropped', '孤立 tool/result（找不到对应 tool_call）已丢弃', { count: 1, severity: 'warning' });
+      if (!activeCallIds.has(result.callId)) {
+        if (allCallIds.has(result.callId)) {
+          slimStats.oldToolEvents += 1;
+        } else {
+          options.losses.add('dsh.orphan-tool-result-dropped', '孤立 tool/result（找不到对应 tool_call）已丢弃', { count: 1, severity: 'warning' });
+        }
         continue;
       }
-      const rawBlocks = slim && stepNumber <= slimOldBefore
-        ? [{ type: 'text', text: '[sessionport slim: tool result omitted, ' + JSON.stringify(result.content).length + ' chars]' }]
-        : contentBlocksForResult(result.content, options.losses);
+      const rawBlocks = contentBlocksForResult(result.content, options.losses);
       const resultBlocks = slim
         ? rawBlocks.map((block) => {
             if (block !== null && typeof block === 'object' && (block as { type?: string }).type === 'text') {
@@ -811,9 +902,9 @@ async function writeOneSession(session: IrSession, options: {
         },
       }, { surfaceOp: 'append' });
     }
-    // 补占位结果，保证每个 tool-call 都有 tool/result（目标端可加载性）
-    for (const call of step.toolCalls) {
-      if (allResultIds.has(call.callId)) continue;
+    // 补占位结果，保证每个已写出的 tool-call 都有 tool/result（目标端可加载性）
+    for (const { call } of emittedCalls) {
+      if (activeResultIds.has(call.callId)) continue;
       emit(ctx, 'tool/result', msOf(call.at, toolTime), {
         turn: ctx.turn,
         step: stepNumber,
@@ -831,6 +922,7 @@ async function writeOneSession(session: IrSession, options: {
 
     emit(ctx, 'step/end', at, { turn: ctx.turn, step: stepNumber });
   }
+  counts.reasoning = emittedReasoning;
 
   if (slimStats.oldToolEvents > 0) {
     options.losses.add('dsh.slim-old-tool-events-dropped', '精简导入：较早步骤的 tool_call/tool_result 事件整体丢弃（只保留最近 ' + slimStepKeep + ' 个 step 的工具交互）', { count: slimStats.oldToolEvents, severity: 'info' });
@@ -889,9 +981,17 @@ async function writeOneSession(session: IrSession, options: {
         const shadowedTokenCount = Math.max(1, Math.round(shadowedChars / 3.2));
         const summaryBudget = Math.max(800, Math.min(4000, Math.floor(shadowedChars / 20)));
         let summaryText: string;
-        if (options.summaryCommand !== undefined && options.summaryCommand.trim().length > 0 && options.dryRun !== true) {
+        const promptRunner: ((input: string) => Promise<string>) | undefined =
+          options.dryRun === true
+            ? undefined
+            : options.summaryEngine !== undefined
+              ? (input: string) => runSummaryEngine(options.summaryEngine!, input)
+              : options.summaryCommand !== undefined && options.summaryCommand.trim().length > 0
+                ? (input: string) => runSummaryCommand(options.summaryCommand!, input)
+                : undefined;
+        if (promptRunner !== undefined) {
           try {
-            summaryText = await buildLlmCompactionSummary(steps.slice(0, shadowSteps), options.summaryCommand, summaryBudget, options.losses);
+            summaryText = await buildLlmCompactionSummary(steps.slice(0, shadowSteps), promptRunner, summaryBudget, options.losses);
           } catch (error) {
             options.losses.add('dsh.summary-llm-failed', 'LLM 摘要失败，回退到抽取式摘要: ' + String(error), { count: 1, severity: 'warning' });
             summaryText = buildCompactionSummary(steps.slice(0, shadowSteps), summaryBudget);
@@ -964,7 +1064,7 @@ async function writeOneSession(session: IrSession, options: {
   const sessionDir = dshSessionDir(sessionsRoot(options.home), cwd, options.id);
   if (!options.dryRun) {
     await writeZstdJsonl(filePath, lines, { headerLines: 1, batchSize: 1 });
-    await writeFile(join(sessionDir, 'session.lock'), '');
+    await writeFileAtomicAsync(join(sessionDir, 'session.lock'), '');
   }
   return { filePath, sessionDir, header, rows: ctx.rows, counts };
 }
@@ -990,6 +1090,9 @@ function normalizeChildId(raw: string | undefined, rootId: string, used: Set<str
  * 不写 projcache（应用会重建）；workspace.json 注册可选（应用启动也会重建）。
  */
 export async function writeDshSession(bundle: IrBundle, options: WriteDshOptions = {}): Promise<WriteDshResult> {
+  if (options.summaryEngine !== undefined && options.summaryEngine !== 'claude' && options.summaryEngine !== 'codex') {
+    throw new Error('不支持的 summaryEngine（仅允许 claude 或 codex）: ' + String(options.summaryEngine));
+  }
   const session = bundle.root;
   const home = dshHome(options.home);
   const rawCwd = options.cwd ?? session.meta.cwd ?? process.cwd();
@@ -1016,10 +1119,13 @@ export async function writeDshSession(bundle: IrBundle, options: WriteDshOptions
     compact: options.compact === true,
     compactKeepRecentSteps: options.compactKeepRecentSteps,
     compactBudgetChars: options.compactBudgetChars,
+    summaryEngine: options.summaryEngine,
     summaryCommand: options.summaryCommand,
     slim: options.slim === true,
     keepRecentReasoning: options.keepRecentReasoning,
+    keepRecentSteps: options.keepRecentSteps,
     maxToolResultChars: options.maxToolResultChars,
+    maxToolCallChars: options.maxToolCallChars,
     // 不写 agentPreset：headless one-shot runner 只 compose 自己的 preset，
     // 写了 "standard" 会被拒绝加载（实测错误：agent preset "standard" ... does not compose）。
     // GUI 会话会自己写入 standard；跨端导入交给目标端默认 preset 更稳。
@@ -1048,7 +1154,9 @@ export async function writeDshSession(bundle: IrBundle, options: WriteDshOptions
             compact: false,
             slim: options.slim === true,
             keepRecentReasoning: options.keepRecentReasoning,
+            keepRecentSteps: options.keepRecentSteps,
             maxToolResultChars: options.maxToolResultChars,
+            maxToolCallChars: options.maxToolCallChars,
             losses,
             dryRun,
           });

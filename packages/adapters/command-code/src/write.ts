@@ -1,9 +1,12 @@
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { extname, isAbsolute } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 
-import { LossCollector, normalizeToolCall } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  LossCollector,
+  normalizeToolCall,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrContent, IrEvent, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
 import {
@@ -14,7 +17,7 @@ import {
   newEntryId,
   normalizeIso,
 } from './wire.ts';
-import type { CcBlock, CcEntry, CcImageBlock, CcMessageEntry, CcSessionHeader, CcToolResultBlock } from './wire.ts';
+import type { CcBlock, CcEntry, CcMessageEntry, CcSessionHeader, CcToolResultBlock } from './wire.ts';
 import { registerCommandCodeThread } from './register.ts';
 import type { RegisterResult } from './register.ts';
 
@@ -62,6 +65,8 @@ export interface WriteCommandCodeOptions {
   userDataDir?: string;
   /** 是否把跨源工具调用改写为 Command Code 原生工具（默认 true；--raw-tools 可关闭） */
   normalizeTools?: boolean;
+  /** 内部使用：appendCommandCodeDelta 预加载的历史 tool_use id 集合 */
+  _knownToolUseIds?: Iterable<string>;
 }
 
 export interface WriteCommandCodeResult extends WriteReport {
@@ -98,38 +103,50 @@ interface BuildResult {
   counts: { messages: number; toolCalls: number; toolResults: number; reasoning: number };
 }
 
-const MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
+const ALLOWED_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 
-/** IR 的 image ref（data URL 或绝对路径）-> Command Code base64 image block */
-async function imageBlockFromRef(ref: string, losses: LossCollector): Promise<CcImageBlock | undefined> {
+/**
+ * IR 的 image ref -> Command Code block。
+ * 安全边界（C-3）：绝不读取任意本地文件路径（即使在 dryRun 模式下）；
+ * 仅允许白名单图片 MIME（png/jpeg/gif/webp）且不超过 10 MiB 的 base64 data URL，其余降级为文本引用并显式记录损失。
+ */
+function imageBlockFromRef(ref: string, losses: LossCollector): CcBlock | undefined {
   if (typeof ref !== 'string' || ref.length === 0) return undefined;
   if (ref.startsWith('data:')) {
-    const match = /^data:([^;]+);base64,(.*)$/s.exec(ref);
-    if (match && match[1]) return { type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] ?? '' } };
-    losses.add('command-code.image-dropped', 'IR image ref 是 data URL 但无法解析，已丢弃', { severity: 'info' });
-    return undefined;
-  }
-  if (isAbsolute(ref) && existsSync(ref)) {
-    try {
-      const data = await readFile(ref);
-      const media = MIME_BY_EXT[extname(ref).toLowerCase()] ?? 'image/png';
-      return { type: 'image', source: { type: 'base64', media_type: media, data: data.toString('base64') } };
-    } catch {
-      losses.add('command-code.image-dropped', 'IR image ref 指向的文件读取失败，已丢弃', { severity: 'info' });
-      return undefined;
+    const match = ALLOWED_IMAGE_DATA_URL_RE.exec(ref);
+    if (!match || !match[1] || match[2] === undefined) {
+      losses.add(
+        'command-code.image-dropped',
+        'IR image data URL 非允许的图片 MIME（仅允许 png/jpeg/gif/webp base64），已降级为文本引用',
+        { count: 1, severity: 'warning' },
+      );
+      return { type: 'text', text: '[image: unsupported-data-url]' };
     }
+    const base64Data = match[2].replace(/\s+/gu, '');
+    const decodedBytes = Buffer.from(base64Data, 'base64').length;
+    if (decodedBytes > MAX_INLINE_IMAGE_BYTES) {
+      losses.add(
+        'command-code.image-dropped',
+        'IR 内联图片超过 10 MiB 安全上限，已降级为文本引用',
+        { count: 1, severity: 'warning' },
+      );
+      return { type: 'text', text: '[image: oversized-inline-image]' };
+    }
+    return {
+      type: 'image',
+      source: { type: 'base64', media_type: match[1].toLowerCase(), data: base64Data },
+    };
   }
-  losses.add('command-code.image-dropped', 'IR image ref 既不是 data URL 也不是可读文件路径，已丢弃', { severity: 'info' });
-  return undefined;
+  losses.add(
+    'command-code.image-local-path-not-inlined',
+    '出于安全边界限制，不读取本地文件路径内联图片，已降级为文本引用',
+    { count: 1, severity: 'warning' },
+  );
+  return { type: 'text', text: '[image: ' + ref + ']' };
 }
 
-async function contentBlocksFromIr(content: IrContent[], losses: LossCollector): Promise<CcBlock[]> {
+function contentBlocksFromIr(content: IrContent[], losses: LossCollector): CcBlock[] {
   const blocks: CcBlock[] = [];
   for (const part of content) {
     if (part.type === 'text') {
@@ -137,8 +154,8 @@ async function contentBlocksFromIr(content: IrContent[], losses: LossCollector):
       continue;
     }
     if (part.type === 'image') {
-      const image = await imageBlockFromRef(part.ref, losses);
-      if (image) blocks.push(image);
+      const block = imageBlockFromRef(part.ref, losses);
+      if (block) blocks.push(block);
       continue;
     }
     if (part.type === 'json') {
@@ -150,15 +167,15 @@ async function contentBlocksFromIr(content: IrContent[], losses: LossCollector):
   return blocks;
 }
 
-async function messagePartsToBlocks(event: Extract<IrEvent, { kind: 'message' }>, losses: LossCollector): Promise<CcBlock[]> {
+function messagePartsToBlocks(event: Extract<IrEvent, { kind: 'message' }>, losses: LossCollector): CcBlock[] {
   const blocks: CcBlock[] = [];
   for (const part of event.parts) {
     if (part.type === 'text') {
       if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
       continue;
     }
-    const image = await imageBlockFromRef(part.ref, losses);
-    if (image) blocks.push(image);
+    const block = imageBlockFromRef(part.ref, losses);
+    if (block) blocks.push(block);
   }
   return blocks;
 }
@@ -169,7 +186,7 @@ function toolResultText(content: CcBlock[] | string | undefined): string {
   return content.map((block) => (block.type === 'text' ? block.text : '[' + block.type + ']')).join('\n');
 }
 
-async function buildItems(session: IrSession, options: { keepInjected?: boolean; normalizeTools?: boolean } = {}): Promise<BuildResult> {
+function buildItems(session: IrSession, options: { keepInjected?: boolean; normalizeTools?: boolean } = {}): BuildResult {
   const losses = new LossCollector();
   const counts = { messages: 0, toolCalls: 0, toolResults: 0, reasoning: 0 };
   const items: Item[] = [];
@@ -213,7 +230,7 @@ async function buildItems(session: IrSession, options: { keepInjected?: boolean;
     const at = eventAt(event);
     fallbackAt = at;
     if (event.kind === 'message') {
-      const blocks = await messagePartsToBlocks(event, losses);
+      const blocks = messagePartsToBlocks(event, losses);
       if (event.role === 'user') {
         flushAll();
         if (blocks.length === 0) {
@@ -236,7 +253,6 @@ async function buildItems(session: IrSession, options: { keepInjected?: boolean;
       continue;
     }
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('command-code.reasoning-opaque-dropped', 'opaque reasoning 没有 Command Code 原生结构，已丢弃', { severity: 'warning' });
         continue;
@@ -245,6 +261,7 @@ async function buildItems(session: IrSession, options: { keepInjected?: boolean;
       const chunk = ensureAssistant(at);
       const signature = event.reasoning.signature ?? '';
       chunk.blocks.push({ type: 'thinking', thinking: event.reasoning.text, signature });
+      counts.reasoning += 1;
       continue;
     }
     if (event.kind === 'tool_call') {
@@ -271,7 +288,7 @@ async function buildItems(session: IrSession, options: { keepInjected?: boolean;
     }
     if (event.kind === 'tool_result') {
       const chunk = ensureResults(at);
-      const content = await contentBlocksFromIr(event.content, losses);
+      const content = contentBlocksFromIr(event.content, losses);
       const block: CcToolResultBlock = { type: 'tool_result', tool_use_id: event.callId, content };
       if (event.isError === true) {
         losses.add('command-code.tool-error-flag-dropped', 'Command Code 的 tool_result 没有 is_error 字段，错误标记已丢弃（错误文本仍在 content 里）', { severity: 'info' });
@@ -294,7 +311,7 @@ async function buildItems(session: IrSession, options: { keepInjected?: boolean;
   return { items, losses, counts };
 }
 
-function repairToolPairs(items: Item[], losses: LossCollector): Item[] {
+function repairToolPairs(items: Item[], losses: LossCollector, knownToolUseIds?: Iterable<string>): Item[] {
   const out = items.slice();
   for (let index = 0; index < out.length; index += 1) {
     const item = out[index]!;
@@ -321,7 +338,7 @@ function repairToolPairs(items: Item[], losses: LossCollector): Item[] {
     losses.add('command-code.tool-result-synthesized', '源会话里工具调用没有对应结果，已合成占位 tool_result 以保持可加载', { count: missing.length });
     index += 1;
   }
-  const allUses = new Set<string>();
+  const allUses = new Set<string>(knownToolUseIds ?? []);
   for (const item of out) if (item.kind === 'chunk') for (const id of item.chunk.toolUseIds) allUses.add(id);
   for (const item of out) {
     if (item.kind !== 'chunk') continue;
@@ -395,13 +412,13 @@ export async function writeCommandCodeSession(bundle: IrBundle, options: WriteCo
   const session = bundle.root;
   const cwd = options.cwd ?? session.meta.cwd ?? process.cwd();
   const home = commandCodeHome(options.home);
-  const sessionId = options.id ?? randomUUID();
+  const sessionId = assertSafePathSegment(options.id ?? randomUUID(), 'command-code sessionId');
   const model = options.model ?? session.meta.model;
   const projectDir = commandCodeProjectDir(home, cwd);
   const paths = ccSessionPaths(projectDir, sessionId);
 
-  const built = await buildItems(session, { keepInjected: options.keepInjected, normalizeTools: options.normalizeTools });
-  const items = repairToolPairs(built.items, built.losses);
+  const built = buildItems(session, { keepInjected: options.keepInjected, normalizeTools: options.normalizeTools });
+  const items = repairToolPairs(built.items, built.losses, options._knownToolUseIds);
   const rows = materialize(items, { sessionId, cwd, model, losses: built.losses });
   const header: CcSessionHeader = {
     type: 'session',
@@ -453,7 +470,7 @@ export async function writeCommandCodeSession(bundle: IrBundle, options: WriteCo
         register: false,
       });
       childResults.push({ sessionId: childReport.sessionId, label, filePath: childReport.filePath });
-      if (options.register === true) {
+      if (!options.dryRun && options.register === true) {
         registerCommandCodeThread(
           {
             id: childReport.sessionId,
@@ -485,10 +502,9 @@ export async function writeCommandCodeSession(bundle: IrBundle, options: WriteCo
 
   let registration: RegisterResult | undefined;
   if (!options.dryRun) {
-    await mkdir(projectDir, { recursive: true });
     const body = [header, ...rows].map((row) => JSON.stringify(row)).join('\n') + '\n';
-    await writeFile(paths.jsonl, body, 'utf8');
-    await writeFile(paths.meta, JSON.stringify(metaFile, null, 2), 'utf8');
+    await writeFileAtomicAsync(paths.jsonl, body);
+    await writeFileAtomicAsync(paths.meta, JSON.stringify(metaFile, null, 2));
     if (options.register) {
       registration = registerCommandCodeThread(
         {
@@ -551,12 +567,23 @@ export async function appendCommandCodeDelta(
     throw new Error('Command Code transcript 为空，无法尾部追加: ' + filePath);
   }
 
-  const header = JSON.parse(existingLines[0]!) as Partial<CcSessionHeader>;
+  let header: Partial<CcSessionHeader>;
+  try {
+    const parsedHeader = JSON.parse(existingLines[0]!) as unknown;
+    if (parsedHeader === null || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+      throw new Error('not object');
+    }
+    header = parsedHeader as Partial<CcSessionHeader>;
+  } catch {
+    throw new Error('Command Code transcript 首行不是合法 JSON v3 header: ' + filePath);
+  }
   if (header.type !== 'session' || typeof header.id !== 'string' || typeof header.cwd !== 'string') {
     throw new Error('Command Code transcript 首行不是合法 v3 header: ' + filePath);
   }
+  assertSafePathSegment(header.id, 'command-code header.id');
 
   const existingIds = new Set<string>();
+  const historicalToolUseIds = new Set<string>();
   let tailId: string | null = null;
   let lastMs = Number.isFinite(Date.parse(String(header.timestamp ?? '')))
     ? Date.parse(String(header.timestamp))
@@ -564,7 +591,12 @@ export async function appendCommandCodeDelta(
 
   for (const rawLine of existingLines.slice(1)) {
     try {
-      const entry = JSON.parse(rawLine) as { id?: unknown; timestamp?: unknown };
+      const entry = JSON.parse(rawLine) as {
+        type?: unknown;
+        id?: unknown;
+        timestamp?: unknown;
+        message?: { role?: unknown; content?: unknown };
+      };
       if (typeof entry.id === 'string' && entry.id.length > 0) {
         existingIds.add(entry.id);
         tailId = entry.id;
@@ -572,6 +604,19 @@ export async function appendCommandCodeDelta(
       if (typeof entry.timestamp === 'string') {
         const ms = Date.parse(entry.timestamp);
         if (Number.isFinite(ms)) lastMs = Math.max(lastMs, ms);
+      }
+      if (entry.type === 'message' && entry.message?.role === 'assistant' && Array.isArray(entry.message.content)) {
+        for (const block of entry.message.content) {
+          if (
+            block !== null &&
+            typeof block === 'object' &&
+            (block as { type?: unknown }).type === 'tool_use' &&
+            typeof (block as { id?: unknown }).id === 'string' &&
+            ((block as { id: string }).id.length > 0)
+          ) {
+            historicalToolUseIds.add((block as { id: string }).id);
+          }
+        }
       }
     } catch {
       // 跳过损坏行
@@ -585,6 +630,7 @@ export async function appendCommandCodeDelta(
     includeChildren: false,
     register: false,
     dryRun: true,
+    _knownToolUseIds: historicalToolUseIds,
   });
 
   let prevId: string | null = tailId;
@@ -607,9 +653,7 @@ export async function appendCommandCodeDelta(
   if (dryReport.rows.length > 0 && options.dryRun !== true) {
     const needsNewline = existingBuf.length > 0 && existingBuf[existingBuf.length - 1] !== 0x0a;
     const appendText = (needsNewline ? '\n' : '') + dryReport.rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
-    const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-    await writeFile(tmpPath, Buffer.concat([existingBuf, Buffer.from(appendText, 'utf8')]));
-    await rename(tmpPath, filePath);
+    await writeFileAtomicAsync(filePath, Buffer.concat([existingBuf, Buffer.from(appendText, 'utf8')]));
   }
 
   return {

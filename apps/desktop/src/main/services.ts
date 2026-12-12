@@ -123,6 +123,8 @@ export interface ReadResult {
   notices: Array<{ code: string; message: string; count?: number; severity: string }>;
   /** 本次返回的事件数上限 */
   truncated: boolean;
+  /** 本次分页的起始偏移量 */
+  offset?: number;
   /** 会话总事件数（用于「加载更多」） */
   totalEvents: number;
   /** 当前读的是子代理会话时，指向父会话 IR id */
@@ -292,12 +294,14 @@ export interface MigrationOptions {
   compactBudgetChars?: number;
   /** dsh 目标：压缩导入时强制保留的最近 step 数 */
   compactKeepRecentSteps?: number;
-  /** dsh 目标：用外部 CLI 生成 LLM 摘要（prompt 走 stdin），如 "claude -p" */
-  summaryCommand?: string;
+  /** dsh 目标：受控 LLM 摘要引擎（由主进程映射到固定 CLI，不接受任意 shell 字符串） */
+  summaryEngine?: 'claude' | 'codex';
   /** 是否把跨源工具调用归一化为目标 harness 原生工具（默认 true） */
   normalizeTools?: boolean;
   /** antigravity 目标：只生成本地交接文件，不调 CreateConversation API */
   handoffOnly?: boolean;
+  /** antigravity 目标：显式 opt-in 调用本地 CreateConversation API */
+  createConversation?: boolean;
   /** antigravity 目标：覆盖语言服务器地址 */
   lsAddress?: string;
   /** antigravity 目标：覆盖 CSRF token */
@@ -517,7 +521,13 @@ function summarizeChildren(bundle: IrBundle): ChildSessionSummary[] {
   });
 }
 
-export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 400, childId?: string): Promise<ReadResult> {
+export async function readSession(
+  agent: AgentId,
+  ref: SessionRefInput,
+  limit = 400,
+  childId?: string,
+  offset = 0,
+): Promise<ReadResult> {
   const adapter = await requireReader(
     agent,
     'session.noReader',
@@ -526,8 +536,10 @@ export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 
   const bundle = await adapter.read(resolveReadInput(agent, ref));
   const picked = selectSession(bundle, childId);
   const events = picked.session.events;
+  const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 400;
   const rows: SessionEventRow[] = [];
-  for (const event of events.slice(0, limit)) {
+  for (const event of events.slice(safeOffset, safeOffset + safeLimit)) {
     if (event.kind === 'message') {
       const text = event.parts.map((part) => (part.type === 'text' ? part.text : '[' + part.type + ']')).join('\n');
       rows.push({ id: event.id, kind: 'message', at: event.at, role: event.role, text, synthetic: event.synthetic === true });
@@ -550,7 +562,8 @@ export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 
     cwd: picked.session.meta.cwd,
     events: rows,
     notices: picked.session.notices,
-    truncated: events.length > rows.length,
+    truncated: safeOffset + rows.length < events.length,
+    offset: safeOffset,
     totalEvents: events.length,
     ...(picked.isChild ? { isChild: true, parentSessionId: bundle.root.id } : {}),
     children: picked.children,
@@ -590,8 +603,9 @@ function buildAdapterWriteOpts(
     compact: options.compact === true,
     compactBudgetChars: options.compactBudgetChars,
     compactKeepRecentSteps: options.compactKeepRecentSteps,
-    summaryCommand: options.summaryCommand,
+    ...(options.summaryEngine !== undefined ? { summaryEngine: options.summaryEngine } : {}),
     ...(options.handoffOnly === true ? { handoffOnly: true } : {}),
+    ...(options.createConversation === true ? { createConversation: true } : {}),
     ...(options.lsAddress !== undefined ? { lsAddress: options.lsAddress } : {}),
     ...(options.csrfToken !== undefined ? { csrfToken: options.csrfToken } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),

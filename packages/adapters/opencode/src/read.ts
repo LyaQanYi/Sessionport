@@ -12,6 +12,7 @@ import {
   detectOpencodeExportFormat,
   opencodeCliBinary,
   opencodeExportArgs,
+  opencodeHomeEnv,
   opencodeSpawnTarget,
   parseOpencodeExport,
   readOpencodeExportFile,
@@ -20,10 +21,14 @@ import {
 export interface ReadOpencodeOptions {
   /** opencode CLI 路径 */
   binary?: string;
+  /** opencode 数据目录或 .db 文件（与 list/write/adapter 语义对齐） */
+  home?: string;
   /** 额外环境变量（隔离 OPENCODE_DB / XDG_DATA_HOME 等） */
   env?: Record<string, string>;
   /** 子进程 cwd（opencode 可能依赖它解析项目） */
   cwd?: string;
+  /** 子进程超时毫秒数（默认 60000） */
+  timeoutMs?: number;
 }
 
 export interface ReadOpencodeResult {
@@ -46,8 +51,11 @@ function blockAt(block: OpencodeV2ContentBlock, fallback: string): string {
 
 function runExportCommand(binary: string, args: string[], file: string, options: ReadOpencodeOptions): Promise<void> {
   const fd = openSync(file, 'w');
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const mergedEnv = { ...process.env, ...opencodeHomeEnv(options.home), ...options.env };
   return new Promise<void>((resolvePromise, rejectPromise) => {
     let closed = false;
+    let settled = false;
     const closeFd = (): void => {
       if (closed) return;
       closed = true;
@@ -56,21 +64,35 @@ function runExportCommand(binary: string, args: string[], file: string, options:
     const invocation = opencodeSpawnTarget(binary, args);
     const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
-      env: { ...process.env, ...options.env },
+      env: mergedEnv,
+      shell: false,
       stdio: ['ignore', fd, 'pipe'],
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });
     let stderr = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      closeFd();
+      rejectPromise(new Error('opencode ' + args.slice(0, 2).join(' ') + ' 超时（' + timeoutMs + 'ms）'));
+    }, timeoutMs);
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
     child.on('close', (code) => {
+      clearTimeout(timer);
       closeFd();
+      if (settled) return;
+      settled = true;
       if (code === 0) resolvePromise();
       else rejectPromise(new Error('opencode ' + args.slice(0, 2).join(' ') + ' 失败 (exit ' + code + '): ' + stderr.slice(-800)));
     });
     child.on('error', (error) => {
+      clearTimeout(timer);
       closeFd();
+      if (settled) return;
+      settled = true;
       rejectPromise(error);
     });
   });
@@ -91,7 +113,8 @@ function shouldStopFallback(error: unknown): boolean {
  */
 export async function exportOpencodeSession(sessionId: string, options: ReadOpencodeOptions = {}): Promise<OpencodeExport> {
   const binary = opencodeCliBinary(options.binary);
-  const version = await detectOpencodeCliVersion(binary, options.env);
+  const mergedEnv = { ...opencodeHomeEnv(options.home), ...options.env };
+  const version = await detectOpencodeCliVersion(binary, mergedEnv);
   const candidates: string[][] =
     version?.major !== undefined
       ? [opencodeExportArgs(sessionId, version.major >= 2 ? 'v2' : 'v1')]
@@ -371,7 +394,20 @@ export function exportToBundle(raw: OpencodeExport, _options: ReadOpencodeOption
     if (messageInfo.role === 'user') {
       const texts: string[] = [];
       for (const part of message.parts ?? []) {
-        if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) texts.push(part.text);
+        const partType = part.type ?? '';
+        if (partType === 'text') {
+          if (typeof part.text === 'string' && part.text.length > 0) texts.push(part.text);
+          continue;
+        }
+        if (partType === 'file') {
+          counters.fileParts += 1;
+          continue;
+        }
+        if (partType === 'step-start' || partType === 'step-finish') {
+          counters.stepParts += 1;
+          continue;
+        }
+        counters.unknownParts.set('user:' + (partType || '<missing>'), (counters.unknownParts.get('user:' + (partType || '<missing>')) ?? 0) + 1);
       }
       if (texts.length === 0) continue;
       const text = texts.join('\n');

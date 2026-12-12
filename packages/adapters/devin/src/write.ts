@@ -10,9 +10,16 @@
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 
-import { LossCollector, contentToText, normalizeToolCall } from '@sessionport/core';
+import {
+  LossCollector,
+  contentToText,
+  hasSqliteTable,
+  normalizeToolCall,
+  openSqliteSafe,
+  runSqliteTransaction,
+} from '@sessionport/core';
 import type {
   ExportCaps,
   IrBundle,
@@ -186,6 +193,7 @@ interface BuildChainContext {
   keepThinking: boolean;
   keepInjected: boolean;
   childViaMap?: ReadonlyMap<string, string>;
+  knownCallKinds?: ReadonlyMap<string, ReturnType<typeof devinToolKind>>;
   losses: LossCollector;
   written: WriteReport['written'];
 }
@@ -207,7 +215,7 @@ function buildDevinNodes(
   }
   let pending: PendingAssistant | undefined;
 
-  const knownCallKinds = new Map<string, ReturnType<typeof devinToolKind>>();
+  const knownCallKinds = new Map<string, ReturnType<typeof devinToolKind>>(ctx.knownCallKinds);
   const unmatchedCalls = new Set<string>();
 
   const pushNode = (chatMsg: DevinChatMessage, atSec: number): void => {
@@ -488,6 +496,43 @@ function resolveWriteDbAndId(options: WriteDevinOptions): { dbPath: string; sess
   };
 }
 
+function sqliteTableColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const rows = db.prepare('PRAGMA table_info(' + tableName + ')').all() as Array<{ name?: unknown }>;
+  const cols = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.name === 'string') cols.add(row.name);
+  }
+  return cols;
+}
+
+function preloadHistoricalCallKinds(
+  db: DatabaseSync,
+  sessionId: string,
+): Map<string, ReturnType<typeof devinToolKind>> {
+  const map = new Map<string, ReturnType<typeof devinToolKind>>();
+  if (!hasSqliteTable(db, 'message_nodes')) return map;
+  const rows = db
+    .prepare('SELECT chat_message FROM message_nodes WHERE session_id = ? ORDER BY node_id ASC')
+    .all(sessionId) as Array<{ chat_message?: unknown }>;
+  for (const row of rows) {
+    if (typeof row.chat_message !== 'string') continue;
+    try {
+      const msg = JSON.parse(row.chat_message) as DevinChatMessage;
+      if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          if (tc !== null && typeof tc === 'object' && typeof tc.id === 'string' && tc.id.length > 0) {
+            const name = typeof tc.name === 'string' ? tc.name : '';
+            map.set(tc.id, devinToolKind(name));
+          }
+        }
+      }
+    } catch {
+      // 容忍旧记录里存在坏 JSON
+    }
+  }
+  return map;
+}
+
 export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOptions = {}): Promise<WriteDevinReport> {
   const { dbPath, sessionId } = resolveWriteDbAndId(options);
   const dryRun = options.dryRun === true;
@@ -591,13 +636,15 @@ export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOpt
 
     const db = ensureDevinDatabase(dbPath);
     try {
-      const existing = db.prepare('SELECT id FROM sessions WHERE id = ?').get(sessionId) as { id?: string } | undefined;
-      if (existing !== undefined && !allowOverwrite) {
-        throw new Error('Devin 会话已存在: ' + sessionId + '（传入 --force 或 allowOverwrite 覆盖）');
-      }
+      runSqliteTransaction(db, () => {
+        if (!hasSqliteTable(db, 'sessions') || !hasSqliteTable(db, 'message_nodes')) {
+          throw new Error('Devin 数据库缺少必需的 sessions / message_nodes 表：' + dbPath);
+        }
+        const existing = db.prepare('SELECT id FROM sessions WHERE id = ?').get(sessionId) as { id?: string } | undefined;
+        if (existing !== undefined && !allowOverwrite) {
+          throw new Error('Devin 会话已存在: ' + sessionId + '（传入 --force 或 allowOverwrite 覆盖）');
+        }
 
-      db.exec('BEGIN IMMEDIATE');
-      try {
         if (existing !== undefined) {
           for (const tbl of [
             'subagent_heads',
@@ -608,14 +655,26 @@ export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOpt
             'live_row_times',
             'session_window_tools',
           ]) {
-            db.prepare('DELETE FROM ' + tbl + ' WHERE session_id = ?').run(sessionId);
+            if (hasSqliteTable(db, tbl)) {
+              db.prepare('DELETE FROM ' + tbl + ' WHERE session_id = ?').run(sessionId);
+            }
           }
           db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
         }
 
-        db.prepare(
-          'INSERT INTO sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, shell_last_seen_index, workspace_dirs, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)',
-        ).run(
+        const sessionCols = sqliteTableColumns(db, 'sessions');
+        const insertCols: string[] = [
+          'id',
+          'working_directory',
+          'backend_type',
+          'model',
+          'agent_mode',
+          'created_at',
+          'last_activity_at',
+          'title',
+          'main_chain_id',
+        ];
+        const insertVals: Array<string | number | null> = [
           sessionId,
           cwd,
           DEVIN_DEFAULT_BACKEND,
@@ -625,8 +684,26 @@ export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOpt
           updatedAt,
           title,
           mainBuilt.lastNodeId,
-          JSON.stringify([]),
-        );
+        ];
+        if (sessionCols.has('shell_last_seen_index')) {
+          insertCols.push('shell_last_seen_index');
+          insertVals.push(0);
+        }
+        if (sessionCols.has('workspace_dirs')) {
+          insertCols.push('workspace_dirs');
+          insertVals.push(JSON.stringify([]));
+        }
+        if (sessionCols.has('hidden')) {
+          insertCols.push('hidden');
+          insertVals.push(0);
+        }
+        db.prepare(
+          'INSERT INTO sessions (' +
+            insertCols.join(', ') +
+            ') VALUES (' +
+            insertCols.map(() => '?').join(', ') +
+            ')',
+        ).run(...insertVals);
 
         const insNode = db.prepare(
           'INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -635,7 +712,7 @@ export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOpt
           insNode.run(sessionId, node.nodeId, node.parentNodeId, node.chatMessage, node.createdAt);
         }
 
-        if (subagentHeads.length > 0) {
+        if (subagentHeads.length > 0 && hasSqliteTable(db, 'subagent_heads')) {
           const insSub = db.prepare(
             'INSERT INTO subagent_heads (session_id, agent_id, chain_node_id, updated_at) VALUES (?, ?, ?, ?)',
           );
@@ -643,12 +720,7 @@ export async function writeDevinSession(bundle: IrBundle, options: WriteDevinOpt
             insSub.run(sessionId, sub.agentId, sub.chainNodeId, sub.updatedAt);
           }
         }
-
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
     } finally {
       db.close();
     }
@@ -692,19 +764,12 @@ export async function appendDevinDelta(
   }
 
   const dryRun = options.dryRun === true;
-  const db = dryRun ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  const normalizeTools = options.normalizeTools !== false;
+  const keepThinking = options.keepThinking === true;
+  const keepInjected = options.keepInjected === true;
+
+  const db = openSqliteSafe(dbPath, { readonly: dryRun });
   try {
-    const session = db.prepare('SELECT id, main_chain_id FROM sessions WHERE id = ?').get(sessionId) as
-      | { id: string; main_chain_id: number | null }
-      | undefined;
-    if (session === undefined) {
-      throw new Error('找不到目标 Devin 会话: ' + sessionId);
-    }
-
-    const stats = db
-      .prepare('SELECT COALESCE(MAX(node_id), 0) AS maxId, COUNT(*) AS cnt FROM message_nodes WHERE session_id = ?')
-      .get(sessionId) as { maxId: number; cnt: number };
-
     const losses = new LossCollector();
     const written: WriteReport['written'] = {
       events: 0,
@@ -714,20 +779,36 @@ export async function appendDevinDelta(
       reasoning: 0,
     };
 
-    const built = buildDevinNodes(deltaBundle.root.events, {
-      sourceAgent: deltaBundle.root.source.agent,
-      startNodeId: Number(stats.maxId) + 1,
-      initialParentId: session.main_chain_id,
-      normalizeTools: options.normalizeTools === true,
-      keepThinking: options.keepThinking === true,
-      keepInjected: options.keepInjected === true,
-      losses,
-      written,
-    });
+    const runWork = (): { appendedNodes: number; totalNodes: number } => {
+      if (!hasSqliteTable(db, 'sessions') || !hasSqliteTable(db, 'message_nodes')) {
+        throw new Error('Devin 数据库缺少必需的 sessions / message_nodes 表：' + dbPath);
+      }
+      const session = db.prepare('SELECT id, main_chain_id FROM sessions WHERE id = ?').get(sessionId) as
+        | { id: string; main_chain_id: number | null }
+        | undefined;
+      if (session === undefined) {
+        throw new Error('找不到目标 Devin 会话: ' + sessionId);
+      }
 
-    if (!dryRun && built.nodes.length > 0) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      const stats = db
+        .prepare('SELECT COALESCE(MAX(node_id), 0) AS maxId, COUNT(*) AS cnt FROM message_nodes WHERE session_id = ?')
+        .get(sessionId) as { maxId: number; cnt: number };
+
+      const knownCallKinds = preloadHistoricalCallKinds(db, sessionId);
+
+      const built = buildDevinNodes(deltaBundle.root.events, {
+        sourceAgent: deltaBundle.root.source.agent,
+        startNodeId: Number(stats.maxId) + 1,
+        initialParentId: session.main_chain_id,
+        normalizeTools,
+        keepThinking,
+        keepInjected,
+        knownCallKinds,
+        losses,
+        written,
+      });
+
+      if (!dryRun && built.nodes.length > 0) {
         const insNode = db.prepare(
           'INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at) VALUES (?, ?, ?, ?, ?)',
         );
@@ -740,20 +821,23 @@ export async function appendDevinDelta(
           nowSec,
           sessionId,
         );
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
       }
-    }
+
+      return {
+        appendedNodes: built.nodes.length,
+        totalNodes: Number(stats.cnt) + built.nodes.length,
+      };
+    };
+
+    const outcome = dryRun ? runWork() : runSqliteTransaction(db, runWork);
 
     return {
       target: DEVIN_AGENT,
       sessionId,
       dbPath,
       paths: [dbPath],
-      appendedNodes: built.nodes.length,
-      totalNodes: Number(stats.cnt) + built.nodes.length,
+      appendedNodes: outcome.appendedNodes,
+      totalNodes: outcome.totalNodes,
       written,
       losses: losses.sorted(),
       caps: DEVIN_CAPS,

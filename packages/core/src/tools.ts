@@ -1,3 +1,4 @@
+import type { LossCollector } from './loss.ts';
 import { pathBaseName } from './paths.ts';
 
 export type CanonicalTool =
@@ -31,6 +32,8 @@ export interface NormalizeResult {
   input: unknown;
   custom?: boolean;
   status: 'native' | 'normalized' | 'unmapped' | 'skipped';
+  /** 跨源归一时因目标工具不支持而被丢弃的源字段名列表（非空时存在） */
+  droppedFields?: string[];
 }
 
 export function normalizeToolKey(name: string): string {
@@ -40,6 +43,17 @@ export function normalizeToolKey(name: string): string {
 export function shellQuote(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
+
+const SAFE_UNQUOTED_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
+
+function quoteArgvToken(token: string): string {
+  if (token.length === 0) return "''";
+  if (SAFE_UNQUOTED_ARG_RE.test(token)) return token;
+  return shellQuote(token);
+}
+
+/** 源端 shell `timeout` 字段以秒（而非毫秒）为单位的 harness 集合 */
+const SECONDS_TIMEOUT_AGENTS = new Set(['kimi-code', 'step-code']);
 
 const SHELL_ALIASES = new Set([
   'bash',
@@ -233,7 +247,7 @@ function extractShellCommand(raw: unknown): string | undefined {
       const isPwsh = (exe === 'powershell' || exe === 'pwsh') && (flag === '-c' || flag === '-command');
       if (isUnixShell || isCmd || isPwsh) return raw[2];
     }
-    return raw.map((part) => (typeof part === 'string' ? part : safeStringify(part))).join(' ');
+    return raw.map((part) => quoteArgvToken(typeof part === 'string' ? part : safeStringify(part))).join(' ');
   }
   return undefined;
 }
@@ -252,7 +266,7 @@ function normalizeGrepOutputMode(value: string | undefined): 'content' | 'files_
   return undefined;
 }
 
-export function classifyTool(name: string, input: unknown): CanonicalTool | undefined {
+export function classifyTool(name: string, input: unknown, sourceAgent?: string): CanonicalTool | undefined {
   const key = normalizeToolKey(name);
   const { record, rawString } = parseInput(input);
 
@@ -265,7 +279,16 @@ export function classifyTool(name: string, input: unknown): CanonicalTool | unde
           : undefined;
     if (command === undefined || command.trim().length === 0) return undefined;
     const cwd = record ? firstNonEmptyString(record, ['cwd', 'workdir', 'working_directory', 'Cwd']) : undefined;
-    const timeoutMs = record ? firstFiniteNumber(record, ['timeout', 'timeout_ms', 'timeoutMs', 'WaitMsBeforeAsync']) : undefined;
+    const explicitMs = record ? firstFiniteNumber(record, ['timeout_ms', 'timeoutMs', 'WaitMsBeforeAsync']) : undefined;
+    const rawTimeout = record ? firstFiniteNumber(record, ['timeout']) : undefined;
+    const timeoutMs =
+      explicitMs !== undefined
+        ? explicitMs
+        : rawTimeout !== undefined
+          ? sourceAgent !== undefined && SECONDS_TIMEOUT_AGENTS.has(sourceAgent)
+            ? Math.round(rawTimeout * 1000)
+            : rawTimeout
+          : undefined;
     const description = record ? firstNonEmptyString(record, ['description', 'toolSummary']) : undefined;
     return {
       kind: 'shell',
@@ -927,7 +950,10 @@ export function isNativeToolName(target: ToolRenderTarget, name: string): boolea
 
 function renderedInputMatchesRaw(renderedInput: unknown, rawInput: unknown): boolean {
   if (!isRecord(renderedInput) || !isRecord(rawInput)) return renderedInput === rawInput;
-  for (const [key, value] of Object.entries(renderedInput)) {
+  const renderedEntries = Object.entries(renderedInput).filter(([, value]) => value !== undefined);
+  const rawEntries = Object.entries(rawInput).filter(([, value]) => value !== undefined);
+  if (renderedEntries.length !== rawEntries.length) return false;
+  for (const [key, value] of renderedEntries) {
     if (!(key in rawInput)) return false;
     const rawValue = rawInput[key];
     if (rawValue === value) continue;
@@ -941,18 +967,110 @@ function renderedInputMatchesRaw(renderedInput: unknown, rawInput: unknown): boo
   return true;
 }
 
+const SHELL_CMD_KEYS = new Set(['command', 'cmd', 'script', 'CommandLine']);
+const SHELL_CWD_KEYS = new Set(['cwd', 'workdir', 'working_directory', 'Cwd']);
+const SHELL_TIMEOUT_KEYS = new Set(['timeout', 'timeout_ms', 'timeoutMs', 'WaitMsBeforeAsync']);
+const SHELL_DESC_KEYS = new Set(['description', 'toolSummary']);
+
+const READ_KEYS = new Set([
+  'file_path', 'filePath', 'path', 'target_file', 'targetFile', 'absolute_path', 'Path', 'AbsolutePath',
+  'offset', 'line_offset', 'lineOffset', 'start_line', 'startLine', 'StartLine',
+  'limit', 'n_lines', 'nLines', 'line_count', 'lineCount', 'EndLine', 'endLine', 'end_line',
+]);
+const WRITE_KEYS = new Set([
+  'file_path', 'filePath', 'path', 'target_file', 'targetFile', 'Path', 'TargetFile',
+  'relativeWorkspacePath', 'relative_workspace_path',
+  'content', 'contents', 'contentsAfterEdit', 'contents_after_edit', 'file_text',
+  'new_content', 'newContent', 'text', 'Content', 'CodeContent',
+]);
+const EDIT_BASE_KEYS = new Set([
+  'file_path', 'filePath', 'path', 'target_file', 'targetFile', 'Path', 'TargetFile',
+  'relativeWorkspacePath', 'relative_workspace_path',
+  'old_string', 'oldString', 'old_str', 'old_text', 'oldText', 'Target', 'TargetContent',
+  'new_string', 'newString', 'new_str', 'new_text', 'newText', 'Replacement', 'ReplacementContent',
+  'edits',
+]);
+const EDIT_REPLACE_ALL_KEYS = new Set(['replace_all', 'replaceAll']);
+const PATCH_KEYS = new Set(['input', 'patch', 'patchText']);
+const GREP_BASE_KEYS = new Set([
+  'pattern', 'query', 'regex', 'Query', 'Pattern',
+  'path', 'directory', 'target_directory', 'targetDirectory', 'SearchDirectory', 'SearchPath', 'Path',
+  'glob', 'glob_pattern', 'include',
+]);
+const GREP_CI_KEYS = new Set(['-i', 'case_insensitive', 'caseInsensitive', 'CaseInsensitive', 'ignoreCase', 'ignore_case']);
+const GREP_MODE_KEYS = new Set(['output_mode', 'outputMode']);
+const GLOB_KEYS = new Set(['pattern', 'glob_pattern', 'globPattern', 'Pattern', 'path', 'target_directory', 'targetDirectory', 'SearchDirectory', 'Path']);
+const LIST_KEYS = new Set(['path', 'target_directory', 'targetDirectory', 'directory', 'dir', 'DirectoryPath', 'Path']);
+const TODO_KEYS = new Set(['todos', 'items', 'plan', 'steps']);
+
+const SHELL_CWD_TARGETS = new Set<ToolRenderTarget>(['codex', 'devin', 'kimi-code', 'generic']);
+const SHELL_DESC_TARGETS = new Set<ToolRenderTarget>(['claude-code', 'qoder', 'qoder-cn', 'workbuddy', 'command-code', 'opencode', 'kimi-code', 'generic']);
+const EDIT_REPLACE_ALL_TARGETS = new Set<ToolRenderTarget>(['claude-code', 'qoder', 'qoder-cn', 'workbuddy', 'command-code', 'opencode', 'kimi-code', 'generic']);
+const GREP_MODE_TARGETS = new Set<ToolRenderTarget>(['claude-code', 'qoder', 'qoder-cn', 'workbuddy', 'command-code', 'devin', 'kimi-code', 'generic']);
+
+function detectDroppedInputFields(
+  canonical: CanonicalTool,
+  target: ToolRenderTarget,
+  rawInput: unknown,
+): string[] {
+  if (!isRecord(rawInput)) return [];
+  const dropped: string[] = [];
+  for (const [key, value] of Object.entries(rawInput)) {
+    if (value === undefined) continue;
+    let preserved = false;
+    switch (canonical.kind) {
+      case 'shell':
+        if (SHELL_CMD_KEYS.has(key)) preserved = true;
+        else if (SHELL_CWD_KEYS.has(key)) preserved = SHELL_CWD_TARGETS.has(target);
+        else if (SHELL_TIMEOUT_KEYS.has(key)) preserved = target !== 'codex';
+        else if (SHELL_DESC_KEYS.has(key)) preserved = SHELL_DESC_TARGETS.has(target);
+        break;
+      case 'read':
+        preserved = READ_KEYS.has(key);
+        break;
+      case 'write':
+        preserved = WRITE_KEYS.has(key);
+        break;
+      case 'edit':
+        if (EDIT_BASE_KEYS.has(key)) preserved = true;
+        else if (EDIT_REPLACE_ALL_KEYS.has(key)) preserved = canonical.replaceAll !== true || EDIT_REPLACE_ALL_TARGETS.has(target);
+        break;
+      case 'patch':
+        preserved = PATCH_KEYS.has(key);
+        break;
+      case 'grep':
+        if (GREP_BASE_KEYS.has(key)) preserved = true;
+        else if (GREP_CI_KEYS.has(key)) preserved = canonical.caseInsensitive !== true || target !== 'opencode';
+        else if (GREP_MODE_KEYS.has(key)) preserved = canonical.outputMode === undefined || GREP_MODE_TARGETS.has(target);
+        break;
+      case 'glob':
+        preserved = GLOB_KEYS.has(key);
+        break;
+      case 'list':
+        preserved = LIST_KEYS.has(key);
+        break;
+      case 'todo':
+        preserved = TODO_KEYS.has(key);
+        break;
+    }
+    if (!preserved) dropped.push(key);
+  }
+  return dropped;
+}
+
 export function normalizeToolCall(args: {
   target: ToolRenderTarget;
   sourceAgent: string;
   name: string;
   input: unknown;
   enabled?: boolean;
+  losses?: LossCollector;
 }): NormalizeResult {
-  const { target, sourceAgent, name, input, enabled } = args;
+  const { target, sourceAgent, name, input, enabled, losses } = args;
   if (enabled === false || sourceAgent === target) {
     return { name, input, status: 'skipped' };
   }
-  const canonical = classifyTool(name, input);
+  const canonical = classifyTool(name, input, sourceAgent);
   const rendered = canonical === undefined ? undefined : renderTool(target, canonical);
   if (isNativeToolName(target, name)) {
     if (!isRecord(input) || rendered === undefined || (rendered.name === name && renderedInputMatchesRaw(rendered.input, input))) {
@@ -960,10 +1078,19 @@ export function normalizeToolCall(args: {
     }
   }
   if (rendered !== undefined) {
+    const droppedFields = canonical !== undefined ? detectDroppedInputFields(canonical, target, input) : [];
+    if (droppedFields.length > 0 && losses !== undefined) {
+      losses.add(
+        'tool.fields-dropped',
+        `跨源工具 ${name} -> ${rendered.name} 归一时丢弃目标端不支持的参数: ${droppedFields.join(', ')}`,
+        { severity: 'warning' },
+      );
+    }
     return {
       name: rendered.name,
       input: rendered.input,
       ...(rendered.custom === true ? { custom: true } : {}),
+      ...(droppedFields.length > 0 ? { droppedFields } : {}),
       status: 'normalized',
     };
   }

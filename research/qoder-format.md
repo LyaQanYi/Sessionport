@@ -5,7 +5,7 @@
 
 标记约定：**[实测]** 本机读到/跑通；**[推测]** 从 asar 代码或单一样本推断。
 
-> 2026-10-28 补充：核对真实子代理样本（`~/.qoder-cn/projects/-Users-lyaqanyi-Documents-GitHub-vscodefork/c9de23df-ba7f-4a33-9680-72496730b4f5/subagents/`）、
+> 2026-10-28 补充：核对真实子代理样本（`~/.qoder-cn/projects/-Users-<user>-Documents-GitHub-vscodefork/c9de23df-ba7f-4a33-9680-72496730b4f5/subagents/`）、
 > asar 内 SDK 读取代码，并实现 writer/verify 的子代理写回。新增 §5，其余章节顺延。
 
 ---
@@ -102,7 +102,7 @@ SDK 的 `listSessions()`（asar 内函数 `il`）：
 
 ## 5. 子代理（subagents）格式 [实测]
 
-真实样本：`~/.qoder-cn/projects/-Users-lyaqanyi-Documents-GitHub-vscodefork/c9de23df-ba7f-4a33-9680-72496730b4f5/subagents/`
+真实样本：`~/.qoder-cn/projects/-Users-<user>-Documents-GitHub-vscodefork/c9de23df-ba7f-4a33-9680-72496730b4f5/subagents/`
 （qodercli 1.1.69，2026-10-16，会话里有 2 个 `Explore` 子代理）。
 
 ### 5.1 文件与命名
@@ -416,7 +416,7 @@ node packages/cli/src/index.ts push 'workbuddy:f022affa-196f-4fc4-a789-2439bdbd3
   --to qoder --home .tmp/dogfood/qoder-children-home --include-children \
   --id f0f0f0f0-2222-4222-8222-222222222222
 node packages/cli/src/index.ts verify --agent qoder --home .tmp/dogfood/qoder-children-home \
-  --file .tmp/dogfood/qoder-children-home/projects/-Users-lyaqanyi-Documents-GitHub-neko-auth-platform/f0f0f0f0-2222-4222-8222-222222222222.jsonl
+  --file .tmp/dogfood/qoder-children-home/projects/-Users-<user>-Documents-GitHub-neko-auth-platform/f0f0f0f0-2222-4222-8222-222222222222.jsonl
 ```
 
 Qoder 自己的 SDK（app.asar 内，Electron 的 Node 可读 asar；用 `QODERCN_CONFIG_DIR` 指向隔离 home）：
@@ -426,7 +426,7 @@ QODERCN_CONFIG_DIR="$PWD/.tmp/dogfood/qoder-children-home" \
 ELECTRON_RUN_AS_NODE=1 '/Applications/Qoder CN.app/Contents/MacOS/Qoder CN' -e "
 const sdk = await import('/Applications/Qoder CN.app/Contents/Resources/app.asar/node_modules/@qoder-ai/qoder-cn-agent-sdk/dist/index.js');
 const id = 'f0f0f0f0-2222-4222-8222-222222222222';
-const dir = '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform';
+const dir = '/Users/<user>/Documents/GitHub/neko-auth-platform';
 console.log(await sdk.listSubagents(id, { dir }));
 console.log((await sdk.getSubagentMessages(id, (await sdk.listSubagents(id, { dir }))[0], { dir })).length);
 "

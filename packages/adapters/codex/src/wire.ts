@@ -8,12 +8,14 @@
  * - response_item 是模型层（message / reasoning / function_call / function_call_output），
  * - event_msg 是 UI 层镜像，reader 以 response_item 为准，event_msg 只计数跳过（否则内容会翻倍）。
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { zstdDecompressSync } from 'node:zlib';
+import type { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+
+import { expandHome, hasSqliteTable, openSqliteSafe } from '@sessionport/core';
 
 export interface CodexLine {
   timestamp?: string;
@@ -77,6 +79,18 @@ export const CODEX_DIR = '.codex';
 const ZSTD_MAGIC = 0xfd2fb528;
 const SKIPPABLE_MASK = 0xfffffff0;
 const SKIPPABLE_MAGIC = 0x184d2a50;
+
+/** 判断缓冲区首部是否为 Zstandard 帧魔数（标准帧或可跳过帧） */
+export function isZstdBuffer(buffer: Buffer): boolean {
+  if (buffer.length < 4) return false;
+  const magic = buffer.readUInt32LE(0);
+  return magic === ZSTD_MAGIC || (magic & SKIPPABLE_MASK) === SKIPPABLE_MAGIC;
+}
+
+/** 压缩为 Zstandard 帧 */
+export function compressZstd(buffer: Buffer): Buffer {
+  return zstdCompressSync(buffer);
+}
 
 /** 解压单帧或多帧拼接的 Zstandard 缓冲区（Node zstdDecompressSync 默认只解第一帧） */
 export function decompressZstd(buffer: Buffer): Buffer {
@@ -147,9 +161,9 @@ export function decompressZstd(buffer: Buffer): Buffer {
 }
 
 export function codexHome(explicit?: string): string {
-  if (explicit) return explicit.startsWith('~/') ? join(homedir(), explicit.slice(2)) : explicit;
+  if (explicit) return expandHome(explicit);
   const fromEnv = process.env.CODEX_HOME;
-  if (fromEnv && fromEnv.length > 0) return fromEnv;
+  if (fromEnv && fromEnv.length > 0) return expandHome(fromEnv);
   return join(homedir(), '.codex');
 }
 
@@ -169,11 +183,27 @@ export function isRolloutFilename(name: string): boolean {
   return name.startsWith('rollout-') && (name.endsWith('.jsonl') || name.endsWith('.jsonl.zst'));
 }
 
-/** 递归找 sessions/ 与 archived_sessions/ 下所有 rollout 文件（含 .jsonl / .jsonl.zst，按 mtime 降序） */
+/** 递归找 sessions/ 与 archived_sessions/ 下所有 rollout 文件（含 .jsonl / .jsonl.zst，按 mtime 降序；带 symlink 环检测） */
 export function listRolloutFiles(home: string): string[] {
   const out: string[] = [];
+  const visitedDirs = new Set<string>();
   const walk = (dir: string): void => {
-    for (const name of readdirSync(dir)) {
+    let realDir: string;
+    try {
+      realDir = realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
       const full = join(dir, name);
       let stat;
       try {
@@ -243,7 +273,9 @@ export function parseRollout(text: string): { lines: CodexLine[]; badLines: numb
 
 export function readRolloutText(filePath: string): string {
   const buffer = readFileSync(filePath);
-  return filePath.endsWith('.zst') ? decompressZstd(buffer).toString('utf8') : buffer.toString('utf8');
+  return filePath.endsWith('.zst') || isZstdBuffer(buffer)
+    ? decompressZstd(buffer).toString('utf8')
+    : buffer.toString('utf8');
 }
 
 export function readRollout(filePath: string): { lines: CodexLine[]; badLines: number } {
@@ -261,7 +293,12 @@ export async function readRolloutHead(filePath: string, maxBytes = 128 * 1024): 
     const len = Math.min(stat.size, maxBytes);
     const buffer = Buffer.alloc(len);
     const { bytesRead } = await handle.read(buffer, 0, len, 0);
-    return buffer.subarray(0, bytesRead).toString('utf8');
+    const slice = buffer.subarray(0, bytesRead);
+    if (isZstdBuffer(slice)) {
+      const full = await readFile(filePath);
+      return decompressZstd(full).toString('utf8');
+    }
+    return slice.toString('utf8');
   } finally {
     await handle.close();
   }
@@ -302,7 +339,8 @@ export function readStateThreads(home: string): Map<string, CodexStateThreadRow>
 
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openSqliteSafe(dbPath, { readonly: true });
+    if (!hasSqliteTable(db, 'threads')) return result;
     const colsRaw = db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>;
     const cols = new Set(colsRaw.map((row) => String(row.name ?? '')));
     if (!cols.has('id')) return result;
@@ -348,8 +386,7 @@ export function readStateThreads(home: string): Map<string, CodexStateThreadRow>
       });
     }
 
-    const edgeTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").get();
-    if (edgeTable !== undefined) {
+    if (hasSqliteTable(db, 'thread_spawn_edges')) {
       const edges = db.prepare('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges').all() as Array<Record<string, unknown>>;
       for (const edge of edges) {
         const parentId = nonEmptyText(edge.parent_thread_id);

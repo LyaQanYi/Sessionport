@@ -1,7 +1,14 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+import {
+  hasSqliteTable,
+  openSqliteSafe,
+  runSqliteTransaction,
+  sessionportHome,
+  writeFileAtomic,
+} from '@sessionport/core';
 
 /**
  * 把一份 transcript 注册进 Command Code 桌面端列表。
@@ -33,7 +40,7 @@ export interface RegisterResult {
 export interface RegisterOptions {
   /** 桌面端数据目录，默认按平台定位（macOS ~/Library/Application Support/Command Code，Windows %APPDATA%\\Command Code） */
   userDataDir?: string;
-  /** 备份目录，默认 .tmp/cc-backups */
+  /** 备份目录，默认 ~/.sessionport/backups/command-code */
   backupDir?: string;
 }
 
@@ -69,7 +76,7 @@ export function registerCommandCodeThread(spec: RegisterThreadSpec, options: Reg
   const createdAt = spec.createdAt ?? now;
   const lastActivityAt = spec.lastActivityAt ?? now;
   const backupPaths: string[] = [];
-  const backupDir = options.backupDir ?? join(process.cwd(), '.tmp', 'cc-backups');
+  const backupDir = options.backupDir ?? join(sessionportHome(), 'backups', 'command-code');
   try {
     mkdirSync(backupDir, { recursive: true });
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
@@ -125,18 +132,22 @@ export function registerCommandCodeThread(spec: RegisterThreadSpec, options: Reg
       doc.trustedProjectRoots = roots;
     }
 
-    writeFileSync(appStatePath, JSON.stringify(doc, null, 2));
+    writeFileAtomic(appStatePath, JSON.stringify(doc, null, 2));
   }
 
-  const db = new DatabaseSync(dbPath);
+  const db = openSqliteSafe(dbPath);
   try {
     db.exec('PRAGMA journal_mode = WAL');
-    db.prepare(
-      'INSERT INTO threads (id,title,project_path,model,git_branch,unread,created_at,updated_at,last_activity_at,has_transcript) ' +
-        'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ' +
-        'title=excluded.title, project_path=excluded.project_path, model=excluded.model, git_branch=excluded.git_branch, ' +
-        'unread=excluded.unread, updated_at=excluded.updated_at, last_activity_at=excluded.last_activity_at, has_transcript=excluded.has_transcript',
-    ).run(spec.id, spec.title, spec.projectPath, spec.model ?? '', '', 0, createdAt, lastActivityAt, lastActivityAt, 1);
+    if (hasSqliteTable(db, 'threads')) {
+      runSqliteTransaction(db, () => {
+        db.prepare(
+          'INSERT INTO threads (id,title,project_path,model,git_branch,unread,created_at,updated_at,last_activity_at,has_transcript) ' +
+            'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ' +
+            'title=excluded.title, project_path=excluded.project_path, model=excluded.model, git_branch=excluded.git_branch, ' +
+            'unread=excluded.unread, updated_at=excluded.updated_at, last_activity_at=excluded.last_activity_at, has_transcript=excluded.has_transcript',
+        ).run(spec.id, spec.title, spec.projectPath, spec.model ?? '', '', 0, createdAt, lastActivityAt, lastActivityAt, 1);
+      });
+    }
   } finally {
     db.close();
   }

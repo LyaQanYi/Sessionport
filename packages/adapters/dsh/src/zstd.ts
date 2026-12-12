@@ -12,9 +12,10 @@
  * - 末尾允许存在"撕裂帧"（进程崩溃时写了一半）：官方 restore 会用
  *   ZSTD_e_flush 尽力恢复出完整行，当前代验证则拒绝。这里读端容忍并记录。
  */
-import { mkdir, open, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { open, readFile } from 'node:fs/promises';
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+
+import { writeFileAtomicAsync } from '@sessionport/core';
 
 const ZSTD_MAGIC = 0xfd2fb528; // 字节序列 28 B5 2F FD
 const SKIPPABLE_MASK = 0xfffffff0;
@@ -201,7 +202,6 @@ export async function writeZstdJsonl(path: string, lines: string[], options: Wri
     index += batch.length;
   }
   const body = Buffer.concat(compressed);
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, body);
+  await writeFileAtomicAsync(path, body);
   return { frames: compressed.length, bytes: body.length };
 }

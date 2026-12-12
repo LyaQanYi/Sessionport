@@ -8,8 +8,8 @@ import { countRootSessionsByAgent } from '../sessionTree.ts';
 import { useT } from '../i18n/I18nProvider.tsx';
 import { Badge, Button, EmptyState, Spinner, Topbar, cn } from '../ui.tsx';
 
-/** 有无头 resume 冒烟（结构化校验之外）的 agent */
-const RESUME_SMOKE_AGENTS = new Set(['claude-code', 'codex', 'command-code', 'dsh', 'opencode']);
+/** 有无头 resume 冒烟（结构化校验之外）的 agent（与 HARNESS_BASELINES verificationScope='resume' 对齐） */
+const RESUME_SMOKE_AGENTS = new Set(['claude-code', 'codex', 'command-code', 'cursor', 'dsh', 'opencode']);
 
 const HOME_KEY: Record<string, string> = {
   'kimi-code': 'kimi',
@@ -142,7 +142,10 @@ export function AgentsPage(props: { onOpenAgent: (agent: string) => void; prefs:
                       ) : (
                         <Capability ok={canWrite} label={t('agents.write')} />
                       )}
-                      <Capability ok={RESUME_SMOKE_AGENTS.has(agent)} label={t('agents.headlessResume')} />
+                      <Capability
+                        ok={doctorEntry ? doctorEntry.verificationScope === 'resume' : RESUME_SMOKE_AGENTS.has(agent)}
+                        label={t('agents.headlessResume')}
+                      />
                     </div>
 
                     {isAntigravity && canWrite ? (

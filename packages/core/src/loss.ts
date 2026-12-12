@@ -1,6 +1,12 @@
 import type { AgentId } from './ir.ts';
 
-export type LossSeverity = 'info' | 'warning';
+export type LossSeverity = 'info' | 'warning' | 'error';
+
+const SEVERITY_LEVEL: Record<LossSeverity, number> = {
+  info: 0,
+  warning: 1,
+  error: 2,
+};
 
 export interface LossEntry {
   code: string;
@@ -48,26 +54,31 @@ export class LossCollector {
   }
 
   add(code: string, message: string, opts: { count?: number; severity?: LossSeverity } = {}): void {
+    const nextSeverity: LossSeverity = opts.severity ?? 'warning';
     const existing = this.entries.find((e) => e.code === code && e.message === message);
     if (existing) {
       existing.count += opts.count ?? 1;
+      if (SEVERITY_LEVEL[nextSeverity] > SEVERITY_LEVEL[existing.severity]) {
+        existing.severity = nextSeverity;
+      }
       return;
     }
     this.entries.push({
       code,
       message,
       count: opts.count ?? 1,
-      severity: opts.severity ?? 'warning',
+      severity: nextSeverity,
     });
   }
 
   entries_(): LossEntry[] {
-    return this.entries;
+    return this.entries.map((entry) => ({ ...entry }));
   }
 
   sorted(): LossEntry[] {
-    const rank = (s: LossSeverity): number => (s === 'warning' ? 0 : 1);
-    return [...this.entries].sort((a, b) => rank(a.severity) - rank(b.severity) || a.code.localeCompare(b.code));
+    return this.entries
+      .map((entry) => ({ ...entry }))
+      .sort((a, b) => SEVERITY_LEVEL[b.severity] - SEVERITY_LEVEL[a.severity] || a.code.localeCompare(b.code));
   }
 
   isEmpty(): boolean {
