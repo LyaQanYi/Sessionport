@@ -27,6 +27,7 @@ import {
   listHistory,
   loadHistoryRecord,
   loadRegistry,
+  mutateRegistryRef,
   OFFICIAL_IMPORTS,
   officialSupport,
   parseSessionArchive,
@@ -34,10 +35,8 @@ import {
   planSync,
   probeHarnessVersion,
   runDoctor,
-  saveRegistry,
   sessionportHome,
   sourceKeyOf,
-  upsertRef,
   validateIrBundle,
   verifyOfficialImport,
 } from '@sessionport/core';
@@ -690,7 +689,7 @@ async function readTargetSessionBundle(
   if (agent === 'opencode') {
     if (targetHome !== undefined && targetHome.length > 0) {
       const mod = await import('@sessionport/adapter-opencode');
-      const raw = await mod.exportOpencodeSession(targetId, { env: { XDG_DATA_HOME: targetHome } });
+      const raw = await mod.exportOpencodeSession(targetId, { home: targetHome });
       return mod.exportToBundle(raw);
     }
     const adapter = await requireReader(agent, 'session.noReader', 'opencode 缺少 reader');
@@ -749,9 +748,10 @@ async function prepareMigrationFromBundle(
     extRef === undefined || !writer.countTarget
       ? { exists: false, units: 0 }
       : await writer.countTarget(countOutcome, { home: options.home, targetPath });
+  const sourceHeadHash = eventFingerprint(bundle.root.events.at(-1));
   const decision: SyncDecision = planSync({
     ref: extRef,
-    source: { head: bundle.root.head, events: bundle.root.events.length },
+    source: { head: bundle.root.head, headHash: sourceHeadHash, events: bundle.root.events.length },
     target: { exists: current.exists, units: current.units },
   });
 
@@ -1030,6 +1030,7 @@ async function executeMigration(
       }
     }
 
+    const sourceHeadHash = eventFingerprint(prepared.bundle.root.events.at(-1));
     const nextRef: ExternalRef = {
       sourceKey: prepared.sync.sourceKey,
       target,
@@ -1039,6 +1040,7 @@ async function executeMigration(
       targetUnits: outcome.units,
       sourceEvents: prepared.bundle.root.events.length,
       sourceHead: prepared.bundle.root.head,
+      ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
       updatedAt: new Date().toISOString(),
       sourceAgent: prepared.bundle.root.source.agent,
       ...(prepared.sourcePath !== undefined ? { sourcePath: prepared.sourcePath } : {}),
@@ -1047,8 +1049,7 @@ async function executeMigration(
       ...(targetIrHead !== undefined ? { targetIrHead } : {}),
       ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
     };
-    upsertRef(prepared.registry, nextRef);
-    saveRegistry(prepared.registry, prepared.stateHome);
+    const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
     const cursor: CursorUndoInfo | undefined =
       target === 'cursor'
@@ -1062,6 +1063,7 @@ async function executeMigration(
       targetId: outcome.targetId,
       actualPaths: target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [mutated.delta],
     });
 
     const handoff = outcome.report.handoff as AntigravityHandoffInfo | undefined;
@@ -1455,6 +1457,7 @@ export async function runImportArchive(
           }
         }
 
+        const sourceHeadHash = eventFingerprint(prepared.bundle.root.events.at(-1));
         const nextRef: ExternalRef = {
           sourceKey: prepared.sync.sourceKey,
           target,
@@ -1464,6 +1467,7 @@ export async function runImportArchive(
           targetUnits: outcome.units,
           sourceEvents: prepared.bundle.root.events.length,
           sourceHead: prepared.bundle.root.head,
+          ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
           updatedAt: new Date().toISOString(),
           sourceAgent: prepared.bundle.root.source.agent,
           ...(prepared.sourcePath !== undefined ? { sourcePath: prepared.sourcePath } : {}),
@@ -1472,8 +1476,7 @@ export async function runImportArchive(
           ...(targetIrHead !== undefined ? { targetIrHead } : {}),
           ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
         };
-        upsertRef(prepared.registry, nextRef);
-        saveRegistry(prepared.registry, prepared.stateHome);
+        const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
         const cursorInfo: CursorUndoInfo | undefined =
           target === 'cursor'
@@ -1491,6 +1494,7 @@ export async function runImportArchive(
           targetId: outcome.targetId,
           actualPaths,
           ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+          registryDelta: mutated.delta,
         });
 
         succeeded += 1;
@@ -1854,6 +1858,7 @@ export async function runMergeBack(
         )
       : { exists: true, units: extRef.targetUnits };
 
+    const updatedSourceHeadHash = eventFingerprint(updatedSource.root.events.at(-1));
     const nextRef: ExternalRef = {
       ...extRef,
       sourceAgent: prep.sourceAgent,
@@ -1863,13 +1868,13 @@ export async function runMergeBack(
       targetUnits: countedTarget.exists ? countedTarget.units : extRef.targetUnits,
       sourceEvents: updatedSource.root.events.length,
       sourceHead: updatedSource.root.head,
+      sourceHeadHash: updatedSourceHeadHash,
       targetIrEvents: targetBundle.root.events.length,
       targetIrHead: targetBundle.root.head,
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
       updatedAt: new Date().toISOString(),
     };
-    upsertRef(prep.registry, nextRef);
-    saveRegistry(prep.registry, options.stateHome);
+    const mutated = mutateRegistryRef(nextRef, options.stateHome);
 
     const cursor: CursorUndoInfo | undefined =
       prep.sourceAgent === 'cursor'
@@ -1883,6 +1888,7 @@ export async function runMergeBack(
       targetId: outcome.targetId,
       actualPaths: prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [mutated.delta],
     });
 
     return {

@@ -351,6 +351,7 @@ function buildDevinNodes(
         name: ev.name,
         input: ev.input,
         enabled: ctx.normalizeTools,
+        losses: ctx.losses,
       });
       const toolName = norm.name;
       const toolInput = norm.input;

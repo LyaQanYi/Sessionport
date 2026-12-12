@@ -539,6 +539,7 @@ function buildChunks(session: IrSession, opts: WriteClaudeOptions, losses: LossC
           name: ev.name,
           input: ev.input,
           enabled: opts.normalizeTools,
+          losses,
         });
         if (normalized.status === 'normalized') {
           losses.add('claude.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });

@@ -254,6 +254,7 @@ function buildWorkBuddyLines(
           name: ev.name,
           input: ev.input,
           enabled: normalizeTools,
+          losses,
         });
         if (normalized.status === 'normalized') {
           losses.add('workbuddy.tool-normalized', '工具调用已改写为 WorkBuddy 原生工具格式（--raw-tools 可关闭）', {

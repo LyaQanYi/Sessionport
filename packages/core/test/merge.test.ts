@@ -236,3 +236,86 @@ test('H-8 merge: 位置 ID 同号但内容哈希不同时绝不误锚定，且�
   const bothChanged = planMergeBack({ ref: okRef, source: srcModified, target: validTarget, sourceWritable: true });
   assert.equal(bothChanged.kind, 'both-changed');
 });
+
+test('P1-4 merge: 旧版 registry 跨适配器工具归一时固定链尾缩短窗口，绝不回退匹配前轮导致重复追加', () => {
+  const msg = (id: string, parentId: string | null, role: 'user' | 'assistant', text: string): IrEvent => ({
+    kind: 'message',
+    id,
+    parentId,
+    at: '2026-01-01T00:00:00.000Z',
+    role,
+    parts: [{ type: 'text', text }],
+  });
+
+  // 1. 源端 [提问, Bash, 结果, 回答] vs 目标端 [提问, exec_command, 结果, 回答, 新消息]
+  //    3 事件窗口因 Bash != exec_command 失配，缩短到固定链尾的 2 事件窗口 [结果, 回答] 唯一命中，只提取 [新消息]
+  const q1 = msg('s1', null, 'user', 'run check');
+  const tc: IrEvent = { kind: 'tool_call', id: 's2', parentId: 's1', at: '2026-01-01T00:00:01.000Z', callId: 'c1', name: 'Bash', input: { command: 'ls' } };
+  const tr: IrEvent = { kind: 'tool_result', id: 's3', parentId: 's2', at: '2026-01-01T00:00:02.000Z', callId: 'c1', content: [{ type: 'text', text: 'file.ts' }] };
+  const a1 = msg('s4', 's3', 'assistant', 'all checked');
+  const source = makeSession('claude-code', 'src-norm', [q1, tc, tr, a1]);
+
+  const target = makeSession('codex', 'tgt-norm', [
+    { ...q1, id: 't1', parentId: null },
+    { kind: 'tool_call', id: 't2', parentId: 't1', at: '2026-01-01T00:00:01.000Z', callId: 'c1', name: 'exec_command', input: { cmd: 'ls' } },
+    { ...tr, id: 't3', parentId: 't2' },
+    { ...a1, id: 't4', parentId: 't3' },
+    msg('t5', 't4', 'user', 'new follow-up'),
+  ]);
+  const legacyRef = baseRef({
+    sourceEvents: 4,
+    sourceHead: 's4',
+    targetIrEvents: undefined,
+    targetIrHead: undefined,
+    targetIrHeadHash: undefined,
+  });
+
+  const extracted = extractTargetDelta({ source, target, ref: legacyRef });
+  assert.equal(extracted.ok, true);
+  if (extracted.ok) {
+    assert.equal(extracted.anchorMode, 'fingerprint-fallback');
+    assert.deepEqual(
+      extracted.deltaEvents.map((e) => e.id),
+      ['t5'],
+      '只应提取新消息，绝不能把已同步的 exec_command/结果/回答 重复当成增量',
+    );
+  }
+
+  // 2. 链尾本身是被归一的工具调用（[提问, Bash] vs [提问, exec_command, 新消息]）：
+  //    链尾无法匹配时应直接返回 ok=false，绝不能向前滑窗匹配到 [提问] 而重复追加 exec_command
+  const srcToolTail = makeSession('claude-code', 'src-tail-tool', [q1, tc]);
+  const tgtToolTail = makeSession('codex', 'tgt-tail-tool', [
+    { ...q1, id: 't1', parentId: null },
+    { kind: 'tool_call', id: 't2', parentId: 't1', at: '2026-01-01T00:00:01.000Z', callId: 'c1', name: 'exec_command', input: { cmd: 'ls' } },
+    msg('t3', 't2', 'assistant', 'after tool'),
+  ]);
+  const toolTailRef = baseRef({
+    sourceEvents: 2,
+    sourceHead: 's2',
+    targetIrEvents: undefined,
+    targetIrHead: undefined,
+    targetIrHeadHash: undefined,
+  });
+  const unanchored = extractTargetDelta({ source: srcToolTail, target: tgtToolTail, ref: toolTailRef });
+  assert.equal(unanchored.ok, false);
+
+  // 3. 链尾在目标端出现多处歧义匹配（如 [提问, Bash, "ok"] vs [提问, exec_command, "ok", ..., "ok"]）-> 必须停止合并
+  const srcAmbig = makeSession('claude-code', 'src-ambig', [q1, tc, msg('s3', 's2', 'assistant', 'ok')]);
+  const tgtAmbig = makeSession('codex', 'tgt-ambig', [
+    { ...q1, id: 't1', parentId: null },
+    { kind: 'tool_call', id: 't2', parentId: 't1', at: '2026-01-01T00:00:01.000Z', callId: 'c1', name: 'exec_command', input: { cmd: 'ls' } },
+    msg('t3', 't2', 'assistant', 'ok'),
+    msg('t4', 't3', 'user', 'next'),
+    msg('t5', 't4', 'assistant', 'ok'),
+  ]);
+  const ambigRef = baseRef({
+    sourceEvents: 3,
+    sourceHead: 's3',
+    targetIrEvents: undefined,
+    targetIrHead: undefined,
+    targetIrHeadHash: undefined,
+  });
+  const ambig = extractTargetDelta({ source: srcAmbig, target: tgtAmbig, ref: ambigRef });
+  assert.equal(ambig.ok, false);
+});
+

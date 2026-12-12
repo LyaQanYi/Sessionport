@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
+  existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { mkdir, open as openAsync, rename as renameAsync, unlink as unlinkAsync } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 
 import { toAbsolute } from './paths.ts';
 
@@ -287,3 +288,63 @@ export function readFileHead(filePath: string, maxBytes: number = DEFAULT_READ_H
     closeSync(fd);
   }
 }
+
+export interface NodeScriptLaunch {
+  command: string;
+  args: string[];
+  envPatch?: Record<string, string>;
+}
+
+export interface ResolveNodeForScriptDeps {
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  isElectron?: boolean;
+  env?: NodeJS.ProcessEnv;
+  exists?: (filePath: string) => boolean;
+}
+
+/**
+ * 解析用于执行 JS 脚本的 Node 可执行文件与环境变量补丁。
+ * - 普通 Node 进程：直接使用 `process.execPath`。
+ * - Electron 主进程（`process.versions.electron` 存在）：`process.execPath` 指向桌面应用二进制而非 Node，
+ *   优先在 PATH 中解析真实 `node` / `node.exe`；若未找到独立 Node，则回退到 `process.execPath`
+ *   并显式注入 `ELECTRON_RUN_AS_NODE: '1'`，避免重新拉起桌面端实例。
+ */
+export function resolveNodeForScript(
+  scriptPath: string,
+  args: readonly string[],
+  deps: ResolveNodeForScriptDeps = {},
+): NodeScriptLaunch {
+  const platform = deps.platform ?? process.platform;
+  const execPath = deps.execPath ?? process.execPath;
+  const isElectron =
+    deps.isElectron ??
+    Boolean((process.versions as NodeJS.ProcessVersions & { electron?: string }).electron);
+  if (!isElectron) {
+    return { command: execPath, args: [scriptPath, ...args] };
+  }
+
+  const env = deps.env ?? process.env;
+  const exists = deps.exists ?? existsSync;
+  const pathSep = platform === 'win32' ? ';' : delimiter;
+  const pathValue = env.PATH ?? env.Path ?? '';
+  const binaryName = platform === 'win32' ? 'node.exe' : 'node';
+  const dirs = pathValue.split(pathSep).filter((dir) => dir.length > 0);
+  for (const dir of dirs) {
+    const candidate = join(dir, binaryName);
+    try {
+      if (exists(candidate)) {
+        return { command: candidate, args: [scriptPath, ...args] };
+      }
+    } catch {
+      // ignore probe errors
+    }
+  }
+
+  return {
+    command: execPath,
+    args: [scriptPath, ...args],
+    envPatch: { ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+

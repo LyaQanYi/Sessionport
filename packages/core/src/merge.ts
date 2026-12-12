@@ -273,7 +273,7 @@ export function extractTargetDelta(input: {
     }
   }
 
-  // 3. 兼容兜底：针对 Route A 之前旧 registry（无 targetIrEvents），使用自适应窗口哈希在实义事件序列中定位
+  // 3. 兼容兜底：针对 Route A 之前旧 registry（无 targetIrEvents），固定已同步链尾、从宽到窄缩短窗口并校验唯一性
   if (ref.targetIrEvents === undefined) {
     const prefixEnd = Math.min(Math.max(0, ref.sourceEvents), source.events.length);
     const sourceCandidates = source.events.slice(0, prefixEnd).filter(isFingerprintCandidate);
@@ -285,29 +285,49 @@ export function extractTargetDelta(input: {
       }
     }
     const targetCandidateFps = targetCandidateEntries.map((item) => item.fp);
-    const expectedCandidateEnd = Math.max(0, sourceCandidates.length - 1);
+    const tailIdx = sourceCandidates.length - 1;
 
-    for (let end = sourceCandidates.length - 1; end >= 0; end -= 1) {
-      const windowSize = Math.min(3, end + 1);
-      const winFps: string[] = [];
-      let valid = true;
-      for (let i = end - windowSize + 1; i <= end; i += 1) {
-        const fp = eventFingerprint(sourceCandidates[i]);
-        if (fp === null) {
-          valid = false;
-          break;
+    if (tailIdx >= 0) {
+      const maxWin = Math.min(3, sourceCandidates.length);
+      for (let winSize = maxWin; winSize >= 1; winSize -= 1) {
+        const winFps: string[] = [];
+        let valid = true;
+        for (let i = tailIdx - winSize + 1; i <= tailIdx; i += 1) {
+          const fp = eventFingerprint(sourceCandidates[i]);
+          if (fp === null) {
+            valid = false;
+            break;
+          }
+          winFps.push(fp);
         }
-        winFps.push(fp);
-      }
-      if (!valid || winFps.length === 0) continue;
-      const matchedCandidateEnd = findWindowMatchIndex(targetCandidateFps, winFps, expectedCandidateEnd);
-      if (matchedCandidateEnd >= 0) {
-        const origIdx = targetCandidateEntries[matchedCandidateEnd]!.origIndex;
-        return {
-          ok: true,
-          anchorMode: 'fingerprint-fallback',
-          deltaEvents: target.events.slice(origIdx + 1),
-        };
+        if (!valid || winFps.length === 0) continue;
+
+        const matchIndices: number[] = [];
+        for (let end = winSize - 1; end < targetCandidateFps.length; end += 1) {
+          let allMatch = true;
+          for (let offset = 0; offset < winSize; offset += 1) {
+            if (targetCandidateFps[end - winSize + 1 + offset] !== winFps[offset]) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (allMatch) matchIndices.push(end);
+        }
+
+        if (matchIndices.length === 1) {
+          const origIdx = targetCandidateEntries[matchIndices[0]!]!.origIndex;
+          return {
+            ok: true,
+            anchorMode: 'fingerprint-fallback',
+            deltaEvents: target.events.slice(origIdx + 1),
+          };
+        }
+        if (matchIndices.length > 1) {
+          return {
+            ok: false,
+            reason: '无法在目标会话里唯一确认上次同步链尾的共同祖先锚点（存在多处相同内容匹配），已停止合并以防重复或遗漏消息',
+          };
+        }
       }
     }
   }

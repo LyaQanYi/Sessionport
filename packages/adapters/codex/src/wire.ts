@@ -92,19 +92,32 @@ export function compressZstd(buffer: Buffer): Buffer {
   return zstdCompressSync(buffer);
 }
 
-/** 解压单帧或多帧拼接的 Zstandard 缓冲区（Node zstdDecompressSync 默认只解第一帧） */
-export function decompressZstd(buffer: Buffer): Buffer {
+/** 解压单帧或多帧拼接的 Zstandard 缓冲区（Node zstdDecompressSync 默认只解第一帧）；strict=true 时严禁截断尾帧，解码不完整即抛错 */
+export function decompressZstd(buffer: Buffer, options: { strict?: boolean } = {}): Buffer {
   if (buffer.length === 0) return Buffer.alloc(0);
+  const strict = options.strict === true;
+  const failTruncated = (detail: string, at: number): never => {
+    throw new Error('Codex Zstandard rollout 截断或损坏（' + detail + '）offset=' + String(at));
+  };
   const chunks: Buffer[] = [];
   let offset = 0;
   while (offset < buffer.length) {
     const start = offset;
-    if (buffer.length - offset < 4) break;
+    if (buffer.length - offset < 4) {
+      if (strict) failTruncated('尾部不足 4 字节帧魔数', offset);
+      break;
+    }
     const magic = buffer.readUInt32LE(offset);
     if ((magic & SKIPPABLE_MASK) === SKIPPABLE_MAGIC) {
-      if (buffer.length - offset < 8) break;
+      if (buffer.length - offset < 8) {
+        if (strict) failTruncated('可跳过帧头不完整', offset);
+        break;
+      }
       const size = buffer.readUInt32LE(offset + 4);
-      if (buffer.length - offset - 8 < size) break;
+      if (buffer.length - offset - 8 < size) {
+        if (strict) failTruncated('可跳过帧负载截断', offset);
+        break;
+      }
       offset += 8 + size;
       continue;
     }
@@ -112,7 +125,10 @@ export function decompressZstd(buffer: Buffer): Buffer {
       throw new Error('Codex Zstandard rollout 损坏: 非法帧魔数 offset=' + String(offset));
     }
     offset += 4;
-    if (offset >= buffer.length) break;
+    if (offset >= buffer.length) {
+      if (strict) failTruncated('缺少帧描述符字节', offset);
+      break;
+    }
     const descriptor = buffer.readUInt8(offset);
     offset += 1;
     if ((descriptor & 24) !== 0) {
@@ -125,7 +141,10 @@ export function decompressZstd(buffer: Buffer): Buffer {
     const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag;
     const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag;
     const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes;
-    if (buffer.length - offset < remainingHeaderBytes) break;
+    if (buffer.length - offset < remainingHeaderBytes) {
+      if (strict) failTruncated('帧头字段截断', offset);
+      break;
+    }
     offset += remainingHeaderBytes;
     let torn = false;
     for (;;) {
@@ -149,12 +168,21 @@ export function decompressZstd(buffer: Buffer): Buffer {
       offset += payloadBytes;
       if (lastBlock) break;
     }
-    if (torn) break;
+    if (torn) {
+      if (strict) failTruncated('帧内 block 截断', start);
+      break;
+    }
     if (checksum) {
-      if (buffer.length - offset < 4) break;
+      if (buffer.length - offset < 4) {
+        if (strict) failTruncated('帧尾校验和截断', offset);
+        break;
+      }
       offset += 4;
     }
     chunks.push(zstdDecompressSync(buffer.subarray(start, offset)));
+  }
+  if (strict && offset !== buffer.length) {
+    failTruncated('流尾部存在未消费字节', offset);
   }
   if (chunks.length === 0) return zstdDecompressSync(buffer);
   return Buffer.concat(chunks);

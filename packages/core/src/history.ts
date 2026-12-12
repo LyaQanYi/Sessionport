@@ -166,6 +166,8 @@ export interface BatchRecordItemInput {
   actualPaths?: string[];
   cursor?: CursorUndoInfo;
   caveats?: string[];
+  /** 可选显式记录本条目在锁内产生的精确 registry 差量，避免并发写时整表 diff 误捕他进程改动 */
+  registryDelta?: RegistryDeltaEntry;
 }
 
 export interface BatchBackupHandle {
@@ -426,6 +428,7 @@ export function beginBatchBackup(opts: BeginBatchBackupOptions): BatchBackupHand
   const seenPaths = new Set<string>();
   const batchItems: BatchHistoryItem[] = [];
   const cursorBackups: CursorUndoInfo[] = [];
+  const explicitDeltas = new Map<string, RegistryDeltaEntry>();
 
   const record: HistoryRecord = {
     version: 1,
@@ -462,6 +465,18 @@ export function beginBatchBackup(opts: BeginBatchBackupOptions): BatchBackupHand
       if (item.caveats && item.caveats.length > 0) {
         record.caveats = dedupeStrings([...record.caveats, ...item.caveats]);
       }
+      if (item.registryDelta !== undefined) {
+        const key = refKeyOf(item.registryDelta.sourceKey, item.registryDelta.target);
+        const existing = explicitDeltas.get(key);
+        if (existing !== undefined) {
+          explicitDeltas.set(key, {
+            ...existing,
+            ...(item.registryDelta.newEntry !== undefined ? { newEntry: structuredClone(item.registryDelta.newEntry) } : {}),
+          });
+        } else {
+          explicitDeltas.set(key, structuredClone(item.registryDelta));
+        }
+      }
       batchItems.push({
         sourceKey: item.sourceKey,
         ...(item.sourceAgent !== undefined ? { sourceAgent: item.sourceAgent } : {}),
@@ -482,7 +497,10 @@ export function beginBatchBackup(opts: BeginBatchBackupOptions): BatchBackupHand
         items: batchItems,
       };
       if (record.registry !== undefined) {
-        record.registry.deltas = computeRegistryDeltas(scaffold.beforeRegistryMap ?? new Map(), opts.stateHome);
+        record.registry.deltas =
+          explicitDeltas.size > 0
+            ? [...explicitDeltas.values()]
+            : computeRegistryDeltas(scaffold.beforeRegistryMap ?? new Map(), opts.stateHome);
       }
       writeJsonAtomic(join(scaffold.dir, 'manifest.json'), record);
       pruneHistory(opts.stateHome, 50);
@@ -610,12 +628,91 @@ export async function applyUndo(
     }
   }
 
+  // 在触碰任何磁盘文件或 Cursor DB 之前，先检查 registry 与较新未撤销历史记录中的冲突，
+  // 防止非 LIFO 撤销覆盖或删除较新操作写入的会话文件/Cursor 记录。
+  const conflictedPaths = new Set<string>();
+  const conflictedCursors = new Set<string>();
+  const cursorConflictKey = (dbPath: string, composerId: string): string => resolve(dbPath) + '\0' + composerId;
+
+  const stateHome = sessionportHome(opts.stateHome);
+  const regFile = join(stateHome, 'registry.json');
+  if (record.registry !== undefined && Array.isArray(record.registry.deltas)) {
+    const liveRegistry = withStateLock(stateHome, () => (existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry()));
+    const singleDeltaRecord = record.registry.deltas.length === 1 && record.batch === undefined;
+    for (const delta of record.registry.deltas) {
+      const currentEntry = findRef(liveRegistry, delta.sourceKey, delta.target);
+      if (
+        delta.newEntry !== undefined &&
+        currentEntry !== undefined &&
+        JSON.stringify(currentEntry) !== JSON.stringify(delta.newEntry)
+      ) {
+        if (currentEntry.targetPath) conflictedPaths.add(resolve(currentEntry.targetPath));
+        if (delta.newEntry.targetPath) conflictedPaths.add(resolve(delta.newEntry.targetPath));
+        if (currentEntry.sourcePath) conflictedPaths.add(resolve(currentEntry.sourcePath));
+        if (delta.newEntry.sourcePath) conflictedPaths.add(resolve(delta.newEntry.sourcePath));
+        if (record.batch !== undefined) {
+          for (const item of record.batch.items) {
+            if (item.sourceKey === delta.sourceKey) {
+              for (const p of item.paths) conflictedPaths.add(resolve(p));
+            }
+          }
+        } else if (singleDeltaRecord) {
+          for (const f of record.files) conflictedPaths.add(resolve(f.path));
+        }
+        if (currentEntry.target === 'cursor' && currentEntry.targetPath) {
+          conflictedCursors.add(cursorConflictKey(currentEntry.targetPath, currentEntry.targetId));
+        }
+        if (delta.newEntry.target === 'cursor' && delta.newEntry.targetPath) {
+          conflictedCursors.add(cursorConflictKey(delta.newEntry.targetPath, delta.newEntry.targetId));
+        }
+      }
+    }
+  }
+
+  // 同时检查更晚发生且尚未撤销的历史操作，防止无 registry（如裸 push/import）或共用文件时误删较新数据
+  const recordFileSet = new Set(record.files.map((f) => resolve(f.path)));
+  const recordCursorEntries =
+    record.cursorBackups && record.cursorBackups.length > 0
+      ? record.cursorBackups
+      : record.cursor?.backupPath !== undefined
+        ? [record.cursor]
+        : [];
+  const recordCursorKeySet = new Set(recordCursorEntries.map((c) => cursorConflictKey(c.dbPath, c.composerId)));
+  for (const other of listHistory(opts.stateHome, 0)) {
+    if (other.id === record.id || other.undoneAt !== undefined) continue;
+    const isNewer =
+      other.createdAt > record.createdAt || (other.createdAt === record.createdAt && other.id > record.id);
+    if (!isNewer) continue;
+    for (const f of other.files) {
+      const abs = resolve(f.path);
+      if (recordFileSet.has(abs)) {
+        conflictedPaths.add(abs);
+      }
+    }
+    const otherCursors =
+      other.cursorBackups && other.cursorBackups.length > 0
+        ? other.cursorBackups
+        : other.cursor !== undefined
+          ? [other.cursor]
+          : [];
+    for (const c of otherCursors) {
+      const key = cursorConflictKey(c.dbPath, c.composerId);
+      if (recordCursorKeySet.has(key)) {
+        conflictedCursors.add(key);
+      }
+    }
+  }
+
   const restoredFiles: string[] = [];
   const deletedFiles: string[] = [];
   const missingFiles: string[] = [];
 
   for (const file of record.files) {
     if (!file.existed) continue;
+    if (conflictedPaths.has(resolve(file.path))) {
+      caveats.push(`文件 ${file.path} 已被较新操作修改，撤销时跳过恢复以保留较新会话数据`);
+      continue;
+    }
     const backupFile = join(filesDir, file.backupFile!);
     copyFileAtomic(backupFile, file.path);
     restoredFiles.push(file.path);
@@ -623,6 +720,10 @@ export async function applyUndo(
   // 逆序删除新建文件，确保嵌套子文件先删、父空目录可顺利清理
   for (const file of [...record.files].reverse()) {
     if (file.existed) continue;
+    if (conflictedPaths.has(resolve(file.path))) {
+      caveats.push(`文件 ${file.path} 已被较新操作复用或修改，撤销时跳过删除以保留较新会话数据`);
+      continue;
+    }
     if (existsSync(file.path)) {
       unlinkSync(file.path);
       deletedFiles.push(file.path);
@@ -639,8 +740,6 @@ export async function applyUndo(
   let registryRestored = false;
   let registryDeleted = false;
   if (record.registry !== undefined) {
-    const stateHome = sessionportHome(opts.stateHome);
-    const regFile = join(stateHome, 'registry.json');
     withStateLock(stateHome, () => {
       if (Array.isArray(record.registry!.deltas)) {
         const current = existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry();
@@ -687,29 +786,33 @@ export async function applyUndo(
   }
 
   let cursorRestored = false;
-  const cursorEntries =
-    record.cursorBackups && record.cursorBackups.length > 0
-      ? record.cursorBackups
-      : record.cursor?.backupPath !== undefined
-        ? [record.cursor]
-        : [];
-  const cursorBackupPaths = cursorEntries
-    .map((entry) => entry.backupPath)
-    .filter((p): p is string => typeof p === 'string' && p.length > 0);
-  if (cursorBackupPaths.length > 0) {
-    if (opts.restoreCursor) {
-      for (const backupPath of [...cursorBackupPaths].reverse()) {
-        await opts.restoreCursor(backupPath);
+  const cursorBackupEntries = recordCursorEntries.filter(
+    (entry): entry is CursorUndoInfo & { backupPath: string } =>
+      typeof entry.backupPath === 'string' && entry.backupPath.length > 0,
+  );
+  if (cursorBackupEntries.length > 0) {
+    const safeCursorEntries = cursorBackupEntries.filter((entry) => {
+      if (conflictedCursors.has(cursorConflictKey(entry.dbPath, entry.composerId))) {
+        caveats.push(`Cursor 会话 ${entry.composerId} 已被较新操作修改，撤销时跳过回滚以保留较新数据`);
+        return false;
       }
-      cursorRestored = true;
-    } else {
-      caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + cursorBackupPaths.join(', '));
+      return true;
+    });
+    if (safeCursorEntries.length > 0) {
+      if (opts.restoreCursor) {
+        for (const entry of [...safeCursorEntries].reverse()) {
+          await opts.restoreCursor(entry.backupPath);
+        }
+        cursorRestored = true;
+      } else {
+        caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + safeCursorEntries.map((e) => e.backupPath).join(', '));
+      }
     }
   }
 
   const updated: HistoryRecord = {
     ...record,
-    caveats,
+    caveats: dedupeStrings(caveats),
     undoneAt: new Date().toISOString(),
   };
   writeJsonAtomic(join(opDir, 'manifest.json'), updated);
@@ -723,6 +826,6 @@ export async function applyUndo(
     registryRestored,
     registryDeleted,
     cursorRestored,
-    caveats,
+    caveats: updated.caveats,
   };
 }

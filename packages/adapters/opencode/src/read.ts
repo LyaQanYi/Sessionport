@@ -64,7 +64,7 @@ function runExportCommand(binary: string, args: string[], file: string, options:
     const invocation = opencodeSpawnTarget(binary, args);
     const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
-      env: mergedEnv,
+      env: { ...mergedEnv, ...invocation.envPatch },
       shell: false,
       stdio: ['ignore', fd, 'pipe'],
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),

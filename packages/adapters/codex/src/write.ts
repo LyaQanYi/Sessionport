@@ -385,6 +385,7 @@ export async function writeCodexSession(bundle: IrBundle, options: WriteCodexOpt
         name: event.name,
         input: event.input,
         enabled: options.normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add('codex.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });
@@ -589,7 +590,7 @@ export async function appendCodexDelta(
 ): Promise<AppendCodexDeltaResult> {
   const existingBuf = await readFile(filePath);
   const isZstd = filePath.endsWith('.zst') || isZstdBuffer(existingBuf);
-  const existingPlainBuf = isZstd ? decompressZstd(existingBuf) : existingBuf;
+  const existingPlainBuf = isZstd ? decompressZstd(existingBuf, { strict: true }) : existingBuf;
   const existingText = existingPlainBuf.toString('utf8');
   const existingLines = existingText.split('\n').filter((line) => line.trim().length > 0);
   if (existingLines.length === 0) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -208,3 +208,53 @@ test('M-7: inspectCursorTranscript 使用 readFileHead 快速提取大 transcrip
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-2: Cursor 覆盖超过 1 MiB 的旧气泡时完整无损备份，且 restoreCursorBackup 可完整还原', async () => {
+  const fixture = createCursorFixture({ composers: [] });
+  const cid = '44444444-4444-4444-8444-444444444444';
+  const backupDir = join(fixture.home, 'backups');
+  try {
+    const bigText = 'LARGE_BUBBLE_PAYLOAD_' + 'X'.repeat(1_200_000) + '_END';
+    const v1 = makeIrBundle(
+      [
+        userMessage(bigText, new Date(BASE_MS).toISOString()),
+        assistantMessage('v1-reply', new Date(BASE_MS + 1000).toISOString()),
+      ],
+      { cwd: fixture.cwd, title: 'big-v1' },
+    );
+    await writeCursorSession(v1, { home: fixture.home, composerId: cid, backupDir });
+
+    const v2 = makeIrBundle(
+      [
+        userMessage('small-v2', new Date(BASE_MS + 5000).toISOString()),
+      ],
+      { cwd: fixture.cwd, title: 'small-v2' },
+    );
+    const overwriteRes = await writeCursorSession(v2, {
+      home: fixture.home,
+      composerId: cid,
+      backupDir,
+      allowOverwrite: true,
+    });
+    assert.ok(overwriteRes.backupPath);
+
+    // 确认备份文件未截断任何旧值
+    const backupJson = JSON.parse(readFileSync(overwriteRes.backupPath!, 'utf8')) as {
+      existing: Record<string, { truncated?: boolean; bytes: number }>;
+    };
+    for (const [key, entry] of Object.entries(backupJson.existing)) {
+      assert.notEqual(entry.truncated, true, '备份条目不应被截断: ' + key);
+    }
+
+    // 回滚必须成功并完整恢复 >1 MiB 的原始气泡内容
+    restoreCursorBackup(overwriteRes.backupPath!);
+    const restored = await readCursorSession(cid, { home: fixture.home });
+    const firstMsg = restored.root.events.find((e) => e.kind === 'message' && e.role === 'user');
+    assert.ok(firstMsg && firstMsg.kind === 'message');
+    const restoredText = firstMsg.parts.find((p) => p.type === 'text');
+    assert.equal(restoredText?.type === 'text' ? restoredText.text : '', bigText);
+  } finally {
+    fixture.cleanup();
+  }
+});
+

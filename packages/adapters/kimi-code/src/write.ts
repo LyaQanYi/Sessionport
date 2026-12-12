@@ -451,6 +451,7 @@ function buildAgentWire(
           name: ev.name,
           input: ev.input,
           enabled: normalizeTools,
+          losses,
         });
         if (normalized.status === 'normalized') {
           losses.add('kimi.tool-normalized', '工具调用已改写为 Kimi 原生工具参数格式（--raw-tools 可关闭）', {

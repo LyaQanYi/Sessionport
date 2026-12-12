@@ -272,6 +272,7 @@ function buildItems(session: IrSession, options: { keepInjected?: boolean; norma
         name: event.name,
         input: event.input,
         enabled: options.normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add('command-code.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });

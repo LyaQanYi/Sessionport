@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
-import { expandHome } from '@sessionport/core';
+import { expandHome, resolveNodeForScript } from '@sessionport/core';
 
 const execFileAsync = promisify(execFile);
 
@@ -321,10 +321,13 @@ const CMD_SHELL_META_RE = /[&|<>^%!\r\n\x00-\x1f]/;
  * 从 Windows `.cmd` / `.bat` shim 中解析底层 JS 入口或同名 `.exe`，
  * 以便用 `shell: false` 直接启动进程，彻底避免 `cmd.exe /d /c` 命令注入（CVE-2024-27980 / BatBadBut）。
  */
-function resolveWindowsCmdUnderlyingTarget(cmdPath: string): { command: string; prefixArgs: string[] } | undefined {
+function resolveWindowsCmdUnderlyingTarget(
+  cmdPath: string,
+  args: readonly string[],
+): { command: string; args: string[]; envPatch?: Record<string, string> } | undefined {
   const siblingExe = cmdPath.replace(/\.(cmd|bat)$/i, '.exe');
   if (siblingExe !== cmdPath && existsSync(siblingExe)) {
-    return { command: siblingExe, prefixArgs: [] };
+    return { command: siblingExe, args: [...args] };
   }
   try {
     const raw = readFileSync(cmdPath, 'utf8');
@@ -333,7 +336,7 @@ function resolveWindowsCmdUnderlyingTarget(cmdPath: string): { command: string; 
     if (match !== null && match[1] !== undefined) {
       const candidate = resolve(dir, match[1].replace(/\\/g, '/'));
       if (existsSync(candidate)) {
-        return { command: process.execPath, prefixArgs: [candidate] };
+        return resolveNodeForScript(candidate, args, { platform: 'win32' });
       }
     }
   } catch {
@@ -346,11 +349,11 @@ export function opencodeSpawnTarget(
   binary: string,
   args: string[],
   platform: NodeJS.Platform = process.platform,
-): { command: string; args: string[] } {
+): { command: string; args: string[]; envPatch?: Record<string, string> } {
   if (platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    const resolved = resolveWindowsCmdUnderlyingTarget(binary);
+    const resolved = resolveWindowsCmdUnderlyingTarget(binary, args);
     if (resolved !== undefined) {
-      return { command: resolved.command, args: [...resolved.prefixArgs, ...args] };
+      return resolved;
     }
     if (CMD_SHELL_META_RE.test(binary) || args.some((arg) => CMD_SHELL_META_RE.test(arg))) {
       throw new Error(
@@ -397,7 +400,7 @@ export async function detectOpencodeCliVersion(binary: string, env?: Record<stri
   try {
     const invocation = opencodeSpawnTarget(binary, ['--version']);
     const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env, ...invocation.envPatch },
       shell: false,
       timeout: 5000,
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),

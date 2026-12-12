@@ -100,6 +100,63 @@ export function saveRegistry(registry: RegistryFile, home?: string): string {
   return path;
 }
 
+export interface RegistryRefMutationResult {
+  path: string;
+  registry: RegistryFile;
+  delta: {
+    refKey: string;
+    sourceKey: string;
+    target: AgentId;
+    previousEntry?: ExternalRef;
+    newEntry?: ExternalRef;
+  };
+}
+
+/**
+ * 在同一把状态锁内完成「重新读取 -> 自定义更新 -> 原子写回」，避免并发进程用旧快照互相覆盖。
+ */
+export function updateRegistry<T>(
+  home: string | undefined,
+  updater: (registry: RegistryFile) => T,
+): { path: string; registry: RegistryFile; result: T } {
+  const stateHome = sessionportHome(home);
+  const path = join(stateHome, 'registry.json');
+  return withStateLock(stateHome, () => {
+    const current = existsSync(path) ? loadRegistry(stateHome) : emptyRegistry();
+    const result = updater(current);
+    writeFileAtomic(path, JSON.stringify(current, null, 2) + '\n');
+    return { path, registry: current, result };
+  });
+}
+
+/**
+ * 在同一把状态锁内完成「重新读取 -> 按 (sourceKey, target) 更新单条登记 -> 原子写回」，
+ * 并返回本次实际变更前后的精确差量供 history.ts 记录。
+ */
+export function mutateRegistryRef(nextRef: ExternalRef, home?: string): RegistryRefMutationResult {
+  const stateHome = sessionportHome(home);
+  const path = join(stateHome, 'registry.json');
+  return withStateLock(stateHome, () => {
+    const current = existsSync(path) ? loadRegistry(stateHome) : emptyRegistry();
+    const prev = findRef(current, nextRef.sourceKey, nextRef.target);
+    const previousEntry = prev !== undefined ? structuredClone(prev) : undefined;
+    const stored = structuredClone(nextRef);
+    upsertRef(current, stored);
+    writeFileAtomic(path, JSON.stringify(current, null, 2) + '\n');
+    return {
+      path,
+      registry: current,
+      delta: {
+        refKey: refKeyOf(nextRef.sourceKey, nextRef.target),
+        sourceKey: nextRef.sourceKey,
+        target: nextRef.target,
+        ...(previousEntry !== undefined ? { previousEntry } : {}),
+        newEntry: structuredClone(stored),
+      },
+    };
+  });
+}
+
 export function refKeyOf(sourceKey: string, target: AgentId): string {
   return sourceKey + '\0' + target;
 }

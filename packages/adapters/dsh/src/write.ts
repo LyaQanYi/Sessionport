@@ -22,7 +22,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
-import { LossCollector, randomUuid, writeFileAtomicAsync } from '@sessionport/core';
+import { LossCollector, randomUuid, resolveNodeForScript, writeFileAtomicAsync } from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrEvent, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
 import { DSH_AGENT } from './read.ts';
@@ -437,7 +437,10 @@ function resolveWindowsCmdJsEntry(cmdPath: string): string | undefined {
   return undefined;
 }
 
-function resolveWindowsBinary(bin: string, args: readonly string[]): { command: string; args: string[] } {
+function resolveWindowsBinary(
+  bin: string,
+  args: readonly string[],
+): { command: string; args: string[]; envPatch?: Record<string, string> } {
   const pathEnv = process.env.PATH ?? process.env.Path ?? '';
   const dirs = pathEnv.split(delimiter).filter((dir) => dir.length > 0);
   for (const dir of dirs) {
@@ -449,7 +452,7 @@ function resolveWindowsBinary(bin: string, args: readonly string[]): { command: 
       const candidate = join(dir, bin + ext);
       if (existsSync(candidate)) {
         const jsEntry = resolveWindowsCmdJsEntry(candidate);
-        if (jsEntry !== undefined) return { command: process.execPath, args: [jsEntry, ...args] };
+        if (jsEntry !== undefined) return resolveNodeForScript(jsEntry, args, { platform: 'win32' });
       }
     }
   }
@@ -499,7 +502,7 @@ function runSummaryEngine(engine: 'claude' | 'codex', input: string, timeoutMs =
     return Promise.reject(new Error('不支持的 summaryEngine: ' + String(engine)));
   }
   const [bin, baseArgs] = spec;
-  const target =
+  const target: { command: string; args: string[]; envPatch?: Record<string, string> } =
     process.platform === 'win32'
       ? resolveWindowsBinary(bin, baseArgs)
       : { command: bin, args: [...baseArgs] };
@@ -507,6 +510,7 @@ function runSummaryEngine(engine: 'claude' | 'codex', input: string, timeoutMs =
     shell: false,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    ...(target.envPatch !== undefined ? { env: { ...process.env, ...target.envPatch } } : {}),
   });
   return collectSpawnedSummary(child, input, timeoutMs);
 }

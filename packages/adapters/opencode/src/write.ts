@@ -199,6 +199,7 @@ function normalizeOpencodeTool(
     name: event.name,
     input: event.input,
     enabled: ctx.normalizeTools,
+    losses,
   });
   if (normalized.status === 'normalized') {
     losses.add('opencode.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });
@@ -612,7 +613,7 @@ export async function writeOpencodeSession(bundle: IrBundle, options: WriteOpenc
         const invocation = opencodeSpawnTarget(binary, args);
         await execFileAsync(invocation.command, invocation.args, {
           cwd: execCwd, // 1.x 用进程 cwd、2.x 用 --directory 覆盖 session 的 directory
-          env: { ...process.env, ...mergedEnv },
+          env: { ...process.env, ...mergedEnv, ...invocation.envPatch },
           shell: false,
           timeout: timeoutMs,
           maxBuffer: 64 * 1024 * 1024,

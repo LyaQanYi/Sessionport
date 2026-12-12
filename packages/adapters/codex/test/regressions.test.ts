@@ -207,3 +207,52 @@ test('M-7: listRolloutFiles 遇到 symlink 环不会无限递归', () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('P1-3: appendCodexDelta 遇到合法帧后附带截断 Zstd 尾帧时明确报错并保留原件不丢失数据', async () => {
+  const dir = makeTmp('sessionport-codex-p1-3-');
+  try {
+    const sid = '55555555-5555-4555-8555-555555555555';
+    const zstPath = join(dir, 'rollout-2026-10-16T10-00-00-' + sid + '.jsonl.zst');
+    const frame1 = zstdCompressSync(
+      Buffer.from(
+        [
+          JSON.stringify({ timestamp: '2026-10-16T10:00:00.000Z', type: 'session_meta', payload: { session_id: sid, cwd: '/tmp/proj' } }),
+          JSON.stringify({ timestamp: '2026-10-16T10:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'turn 1' }] } }),
+        ].join('\n') + '\n',
+        'utf8',
+      ),
+    );
+    const frame2 = zstdCompressSync(
+      Buffer.from(
+        JSON.stringify({ timestamp: '2026-10-16T10:00:02.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'important tail turn' }] } }) + '\n',
+        'utf8',
+      ),
+    );
+    // 截断第二帧尾部若干字节，模拟不完整的追加压缩流
+    const truncatedCombined = Buffer.concat([frame1, frame2.subarray(0, Math.max(6, frame2.length - 5))]);
+    writeFileSync(zstPath, truncatedCombined);
+
+    const delta: IrBundle = {
+      irVersion: IR_VERSION,
+      createdAt: '2026-10-16T10:01:00.000Z',
+      root: {
+        id: 'codex:' + sid,
+        source: { agent: 'codex', nativeSessionId: sid },
+        meta: { cwd: '/tmp/proj', createdAt: '2026-10-16T10:00:00.000Z' },
+        events: [
+          { id: 'e1', parentId: null, kind: 'message', at: '2026-10-16T10:01:00.000Z', role: 'user', parts: [{ type: 'text', text: 'new turn' }] },
+        ],
+        head: 'e1',
+        notices: [],
+      },
+      children: [],
+    };
+
+    await assert.rejects(() => appendCodexDelta(zstPath, delta, { emitUiEvents: false }), /截断或损坏/);
+    // 原文件字节必须完全保持不变
+    assert.deepEqual(readFileSync(zstPath), truncatedCombined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

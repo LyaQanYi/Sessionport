@@ -11,6 +11,7 @@ import {
   isSafePathSegment,
   openSqliteSafe,
   readFileHead,
+  resolveNodeForScript,
   runSqliteTransaction,
   withStateLock,
   writeFileAtomic,
@@ -235,3 +236,41 @@ test('primitives: readFileHead 仅读取文件前 N 字节且兼容短文件与 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-9: resolveNodeForScript 在 Electron 下优先解析真实 node，否则注入 ELECTRON_RUN_AS_NODE=1', () => {
+  const script = 'C:\\npm\\node_modules\\pkg\\cli.js';
+  // 1. 普通 Node 进程：直接复用 execPath，不注入 envPatch
+  const plain = resolveNodeForScript(script, ['--version'], {
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    isElectron: false,
+  });
+  assert.equal(plain.command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(plain.args, [script, '--version']);
+  assert.equal(plain.envPatch, undefined);
+
+  // 2. Electron 主进程且 PATH 中存在真实 node.exe：优先使用真实 node.exe
+  const electronWithNode = resolveNodeForScript(script, ['--version'], {
+    platform: 'win32',
+    execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Sessionport\\Sessionport.exe',
+    isElectron: true,
+    env: { PATH: 'C:\\Windows\\System32;C:\\Program Files\\nodejs' },
+    exists: (p) => p.endsWith('nodejs/node.exe') || p.endsWith('nodejs\\node.exe'),
+  });
+  assert.match(electronWithNode.command, /nodejs[\\/]node\.exe$/);
+  assert.deepEqual(electronWithNode.args, [script, '--version']);
+  assert.equal(electronWithNode.envPatch, undefined);
+
+  // 3. Electron 主进程且 PATH 中无独立 node.exe：回退 execPath 并显式注入 ELECTRON_RUN_AS_NODE=1
+  const electronFallback = resolveNodeForScript(script, ['--version'], {
+    platform: 'win32',
+    execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Sessionport\\Sessionport.exe',
+    isElectron: true,
+    env: { PATH: 'C:\\Windows\\System32' },
+    exists: () => false,
+  });
+  assert.equal(electronFallback.command, 'C:\\Users\\demo\\AppData\\Local\\Programs\\Sessionport\\Sessionport.exe');
+  assert.deepEqual(electronFallback.args, [script, '--version']);
+  assert.deepEqual(electronFallback.envPatch, { ELECTRON_RUN_AS_NODE: '1' });
+});
+

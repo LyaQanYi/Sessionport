@@ -40,9 +40,17 @@ export function openTargetApp(target: LaunchableAppTarget): boolean {
         return false;
       }
     }
+    // 仅当目标命令可被 where.exe 解析时才触发 start，避免在无头/未安装环境弹出 Windows 找不到文件模态弹窗导致阻塞
+    const probe = spawnSync('where.exe', [launch.windowsCommand], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    if (probe.status !== 0) return false;
     const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'start', '', launch.windowsCommand], {
       stdio: 'ignore',
       windowsHide: true,
+      timeout: 5000,
     });
     return result.status === 0;
   }

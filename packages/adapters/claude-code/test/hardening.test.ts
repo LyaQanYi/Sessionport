@@ -294,3 +294,36 @@ test('H-15: appendClaudeDelta 过滤 isSidechain 且预加载历史 callId 保�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-8: 普通迁移写入时报告被丢弃的跨源工具参数（如 Kimi Bash 的 cwd 与 run_in_background）', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sp-claude-p2-8-'));
+  try {
+    const events = chain([
+      { kind: 'message', id: 'u1', at: '2026-01-01T00:00:00Z', role: 'user', parts: [{ type: 'text', text: '跑个后台命令' }] },
+      {
+        kind: 'tool_call',
+        id: 'tc1',
+        at: '2026-01-01T00:00:01Z',
+        callId: 'call_kimi_bash',
+        name: 'Bash',
+        input: { command: 'npm test', cwd: '/tmp/workspace', run_in_background: true },
+      },
+      { kind: 'tool_result', id: 'tr1', at: '2026-01-01T00:00:02Z', callId: 'call_kimi_bash', content: [{ type: 'text', text: 'ok' }] },
+      { kind: 'message', id: 'a1', at: '2026-01-01T00:00:03Z', role: 'assistant', parts: [{ type: 'text', text: '完成' }] },
+    ]);
+    const report = await writeClaudeSession(makeBundle(events, { agent: 'kimi-code' }), {
+      configDir: dir,
+      sessionId: '55555555-5555-4555-8555-555555555555',
+      cwd: '/tmp/sessionport-hardening',
+      dryRun: true,
+    });
+    const droppedLoss = report.losses.find((l) => l.code === 'tool.fields-dropped');
+    assert.ok(droppedLoss, '迁移损耗报告必须包含 tool.fields-dropped');
+    assert.equal(droppedLoss.severity, 'warning');
+    assert.match(droppedLoss.message, /cwd/);
+    assert.match(droppedLoss.message, /run_in_background/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+

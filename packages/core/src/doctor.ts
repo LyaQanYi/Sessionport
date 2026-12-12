@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
+import { resolveNodeForScript } from './io.ts';
 import type { AgentId } from './ir.ts';
 import { SESSION_AGENTS } from './sessions.ts';
 
@@ -280,7 +281,16 @@ export function execVersionProbe(
       if (cmdBody !== undefined) {
         const jsTarget = parseWindowsCmdJsTarget(cmdBody, command);
         if (jsTarget !== undefined && exists(jsTarget)) {
-          const nodeRes = runSpawn(execPath, [jsTarget, ...args], baseOpts);
+          const launch = resolveNodeForScript(jsTarget, args, {
+            platform: 'win32',
+            execPath,
+            env,
+            exists,
+          });
+          const nodeRes = runSpawn(launch.command, launch.args, {
+            ...baseOpts,
+            ...(launch.envPatch !== undefined ? { env: { ...env, ...launch.envPatch } } : {}),
+          });
           return {
             code: nodeRes.error ? -1 : (nodeRes.status ?? -1),
             stdout: typeof nodeRes.stdout === 'string' ? nodeRes.stdout : '',

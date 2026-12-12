@@ -304,6 +304,7 @@ function buildItems(
         name: event.name,
         input: event.input,
         enabled: options.normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add('step-code.tool-normalized', '工具调用已改写为 Step Code 原生工具（--raw-tools 可关闭）', {

@@ -28,6 +28,7 @@ import {
   listHistory,
   loadHistoryRecord,
   loadRegistry,
+  mutateRegistryRef,
   parseCwdRemapArg,
   parseSessionArchive,
   planMergeBack,
@@ -35,11 +36,9 @@ import {
   probeHarnessVersion,
   readFileHead,
   runDoctor,
-  saveRegistry,
   sessionportHome,
   SESSION_AGENTS,
   sourceKeyOf,
-  upsertRef,
   validateIrBundle,
   writeFileAtomic,
 } from '@sessionport/core';
@@ -57,6 +56,7 @@ import type {
   HistoryAction,
   HistoryRecord,
   ParsedArchiveBundle,
+  RegistryDeltaEntry,
   SyncDecision,
 } from '@sessionport/core';
 import type { IrBundle, IrNotice } from '@sessionport/core';
@@ -112,7 +112,7 @@ const USAGE = [
   '  claude-code  |  claude-desktop  |  command-code  |  dsh  |  codex  |  opencode  |  kimi-code  |  cursor  |  qoder  |  qoder-cn  |  workbuddy  |  step-code  |  devin  |  antigravity (上下文交接)',
   '',
   '通用选项:',
-  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；codex: ~/.codex；opencode: XDG_DATA_HOME；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；devin: ~/.local/share/devin/cli；antigravity: ~/.gemini/antigravity）',
+  '  --home <dir>           目标数据根目录（claude: ~/.claude；claude-desktop: Desktop 数据目录；codex: ~/.codex；opencode: 数据目录或 .db，默认 ~/.local/share/opencode；kimi-code: ~/.kimi-code；command-code: ~/.commandcode；dsh: DSH_HOME；qoder: ~/.qoder；qoder-cn: ~/.qoder-cn；workbuddy: ~/.workbuddy；step-code: ~/.stepcode；devin: ~/.local/share/devin/cli；antigravity: ~/.gemini/antigravity）',
   '  --cwd <dir>            目标会话的工作目录；批量导入且同时有 --map-cwd 时作为未命中规则的回退目录',
   '  --map-cwd <old=new>    跨机 cwd 前缀重映射（可多次传入，按最长前缀优先，例如 --map-cwd /Users/a=/Users/b）',
   '  --all                  export: 导出全部已检测且可读的根会话（需配合 --out <backup.zip|dir>）',
@@ -443,7 +443,7 @@ async function readTargetBundle(
   if (agent === 'opencode') {
     if (targetHome !== undefined && targetHome.length > 0) {
       const mod = await import('@sessionport/adapter-opencode');
-      const raw = await mod.exportOpencodeSession(targetId, { env: { XDG_DATA_HOME: targetHome } });
+      const raw = await mod.exportOpencodeSession(targetId, { home: targetHome });
       return mod.exportToBundle(raw);
     }
     const adapter = await getAdapter('opencode');
@@ -536,7 +536,7 @@ async function writeWithBackup(input: {
   dryRun: boolean;
   includeRegistry: boolean;
   previewOutcome?: AdapterWriteOutcome;
-  afterWrite?: (outcome: AdapterWriteOutcome) => Promise<void> | void;
+  afterWrite?: (outcome: AdapterWriteOutcome) => Promise<{ registryDeltas?: RegistryDeltaEntry[] } | void> | { registryDeltas?: RegistryDeltaEntry[] } | void;
 }): Promise<{ outcome: AdapterWriteOutcome; backupRecord?: HistoryRecord }> {
   if (input.dryRun) {
     const outcome = await input.adapter.write(input.bundle, { ...input.opts, id: input.id, dryRun: true });
@@ -578,7 +578,7 @@ async function writeWithBackup(input: {
 
   try {
     const outcome = await input.adapter.write(input.bundle, lockedOpts);
-    if (input.afterWrite) await input.afterWrite(outcome);
+    const afterResult = input.afterWrite ? await input.afterWrite(outcome) : undefined;
     const cursor: CursorUndoInfo | undefined =
       input.target === 'cursor'
         ? {
@@ -594,6 +594,7 @@ async function writeWithBackup(input: {
           ? []
           : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      ...(afterResult?.registryDeltas !== undefined ? { registryDeltas: afterResult.registryDeltas } : {}),
     });
     return { outcome, backupRecord };
   } catch (error) {
@@ -967,8 +968,9 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
         ...(targetIrHead !== undefined ? { targetIrHead } : {}),
         ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
       };
-      upsertRef(registry, nextRef);
-      savedRegistryFile = saveRegistry(registry, stateHome);
+      const mutated = mutateRegistryRef(nextRef, stateHome);
+      savedRegistryFile = mutated.path;
+      return { registryDeltas: [mutated.delta] };
     },
   });
 
@@ -1269,8 +1271,8 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
       updatedAt: new Date().toISOString(),
     };
-    upsertRef(registry, nextRef);
-    const registryFile = saveRegistry(registry, stateHome);
+    const mutated = mutateRegistryRef(nextRef, stateHome);
+    const registryFile = mutated.path;
 
     const cursor: CursorUndoInfo | undefined =
       sourceAgent === 'cursor'
@@ -1287,6 +1289,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
           ? []
           : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [mutated.delta],
     });
 
     const allLosses = [...built.losses, ...((outcome.report.losses ?? []) as typeof built.losses)];
@@ -1759,7 +1762,7 @@ async function cmdVerify(values: CliValues): Promise<void> {
       const report = await mod.verifyOpencodeSession({
         filePath: file,
         sessionId: id,
-        ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+        ...(opencodeHome !== undefined ? { home: opencodeHome } : {}),
       });
       result = { ok: report.ok, checks: report.checks };
       break;
@@ -1873,7 +1876,7 @@ async function cmdVerify(values: CliValues): Promise<void> {
           sessionId: id,
           cwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
           model: typeof opts.model === 'string' ? opts.model : undefined,
-          ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+          ...(opencodeHome !== undefined ? { home: opencodeHome } : {}),
         });
         process.stdout.write('command: ' + smoke.command + '\n');
         process.stdout.write('exit=' + String(smoke.exitCode) + ' timedOut=' + String(smoke.timedOut) + '\n');
@@ -2459,25 +2462,28 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         }
       }
 
-      upsertRef(registry, {
-        sourceKey,
-        target,
-        targetId: outcome.targetId,
-        targetPath: writtenPath,
-        unit: outcome.unit,
-        targetUnits: outcome.units,
-        sourceEvents: effectiveBundle.root.events.length,
-        sourceHead: effectiveBundle.root.head,
-        ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
-        updatedAt: new Date().toISOString(),
-        sourceAgent: effectiveBundle.root.source.agent,
-        ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
-        ...(targetHome !== undefined ? { targetHome } : {}),
-        ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
-        ...(targetIrHead !== undefined ? { targetIrHead } : {}),
-        ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
-      });
-      saveRegistry(registry, stateHome);
+      const mutated = mutateRegistryRef(
+        {
+          sourceKey,
+          target,
+          targetId: outcome.targetId,
+          targetPath: writtenPath,
+          unit: outcome.unit,
+          targetUnits: outcome.units,
+          sourceEvents: effectiveBundle.root.events.length,
+          sourceHead: effectiveBundle.root.head,
+          ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
+          updatedAt: new Date().toISOString(),
+          sourceAgent: effectiveBundle.root.source.agent,
+          ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
+          ...(targetHome !== undefined ? { targetHome } : {}),
+          ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
+          ...(targetIrHead !== undefined ? { targetIrHead } : {}),
+          ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+        },
+        stateHome,
+      );
+      registry.refs = mutated.registry.refs;
 
       const cursorInfo: CursorUndoInfo | undefined =
         target === 'cursor'
@@ -2497,6 +2503,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         actualPaths,
         ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
         caveats: buildBackupCaveats(target, lockedOpts),
+        registryDelta: mutated.delta,
       });
 
       succeeded += 1;

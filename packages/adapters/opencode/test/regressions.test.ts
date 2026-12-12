@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,8 @@ import {
   OPENCODE_CAPS,
   opencodeHomeEnv,
   opencodeSpawnTarget,
+  resumeSmokeOpencode,
+  verifyOpencodeSession,
   writeOpencodeSession,
 } from '../src/index.ts';
 
@@ -123,3 +125,60 @@ test('H-16 & M-6: import 失败抛错、dryRun 不泄漏临时目录、--home �
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-6: verifyOpencodeSession 与 resumeSmokeOpencode 通过 home 选项传递一致的 OPENCODE_DB/OPENCODE_DATA_DIR', async () => {
+  if (process.platform === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-oc-p2-6-'));
+  try {
+    const customHome = join(dir, 'custom-foo');
+    const seenEnvLog = join(dir, 'seen-env.jsonl');
+    const mockBin = join(dir, 'mock-opencode');
+    const script = `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.2.0"
+  exit 0
+fi
+printf '{"cmd":"%s","db":"%s","data":"%s"}\\n' "$1" "$OPENCODE_DB" "$OPENCODE_DATA_DIR" >> "${seenEnvLog}"
+if [ "$1" = "session" ] && [ "$2" = "export" ]; then
+  cat <<'JSON'
+{"info":{"id":"ses_p26test0000000000000001","title":"P2-6","location":{"directory":"/tmp/proj"},"time":{"created":1700000000000,"updated":1700000001000}},"messages":[{"id":"msg_1","type":"user","text":"hi","time":{"created":1700000000000}},{"id":"msg_2","type":"assistant","content":[{"type":"text","text":"hello"}],"time":{"created":1700000001000}}]}
+JSON
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  echo "RESUME_OK"
+  exit 0
+fi
+exit 1
+`;
+    writeFileSync(mockBin, script, 'utf8');
+    chmodSync(mockBin, 0o755);
+
+    const verified = await verifyOpencodeSession({
+      sessionId: 'ses_p26test0000000000000001',
+      home: customHome,
+      binary: mockBin,
+    });
+    assert.equal(verified.ok, true, JSON.stringify(verified.checks));
+
+    const smoke = await resumeSmokeOpencode({
+      sessionId: 'ses_p26test0000000000000001',
+      home: customHome,
+      binary: mockBin,
+    });
+    assert.equal(smoke.ok, true, smoke.stderr);
+
+    const entries = readFileSync(seenEnvLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { cmd: string; db: string; data: string });
+    assert.equal(entries.length, 2);
+    for (const entry of entries) {
+      assert.equal(entry.db, join(customHome, 'opencode.db'));
+      assert.equal(entry.data, customHome);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
