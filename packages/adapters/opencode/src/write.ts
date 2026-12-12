@@ -1,12 +1,17 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
-import { LossCollector, normalizeToolCall } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  LossCollector,
+  normalizeToolCall,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrContent, IrEvent, IrPart, LossEntry, WriteReport } from '@sessionport/core';
 
 import type {
@@ -18,7 +23,13 @@ import type {
   OpencodeV2ContentBlock,
   OpencodeV2Message,
 } from './wire.ts';
-import { detectOpencodeCliVersion, opencodeCliBinary, opencodeImportArgs, opencodeSpawnTarget } from './wire.ts';
+import {
+  detectOpencodeCliVersion,
+  opencodeCliBinary,
+  opencodeHomeEnv,
+  opencodeImportArgs,
+  opencodeSpawnTarget,
+} from './wire.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -26,12 +37,14 @@ export const OPENCODE_CAPS: ExportCaps = {
   agent: 'opencode',
   reasoning: 'plain',
   toolResults: 'inline',
-  branching: true,
-  subagents: true,
+  branching: false,
+  subagents: false,
   modelPinned: false,
 };
 
 export interface WriteOpencodeOptions {
+  /** opencode 数据目录或 .db 文件（与 list/read/adapter 语义对齐） */
+  home?: string;
   /** 目标项目目录，默认取 IR 的 meta.cwd */
   cwd?: string;
   /** 目标会话 id（默认生成 ses_…） */
@@ -41,7 +54,7 @@ export interface WriteOpencodeOptions {
   provider?: string;
   /** 导出 JSON 格式：apply 时默认自动探测 CLI 版本（2.x 用 v2，1.x 用 v1）；apply=false 时默认 v1 */
   format?: OpencodeExportFormat;
-  /** 只生成 JSON，不调用 opencode import */
+  /** 只生成 JSON，不调用 opencode import，也不落盘临时文件 */
   dryRun?: boolean;
   /** 是否调用 `opencode import` / `opencode session import` 落库（默认 true；dryRun 时忽略） */
   apply?: boolean;
@@ -51,6 +64,8 @@ export interface WriteOpencodeOptions {
   env?: Record<string, string>;
   /** opencode import 的运行 cwd / --directory */
   runCwd?: string;
+  /** 子进程超时毫秒数（默认 60000） */
+  timeoutMs?: number;
   /** 是否把跨源工具调用改写为 opencode 原生工具（默认 true；--raw-tools 可关闭） */
   normalizeTools?: boolean;
 }
@@ -61,7 +76,7 @@ export interface WriteOpencodeResult extends WriteReport {
   format: OpencodeExportFormat;
   /** 生成的导出 JSON */
   exportData: OpencodeExport;
-  /** JSON 落盘路径（dryRun 时也写临时文件） */
+  /** JSON 落盘路径（导入并清理临时目录后或 dryRun 时为 undefined） */
   jsonPath?: string;
   imported: boolean;
   paths: string[];
@@ -100,7 +115,7 @@ function opencodeRandomId(prefix: 'ses' | 'msg' | 'prt'): string {
   return prefix + '_' + randomBytes(16).toString('hex').slice(0, 24);
 }
 
-function contentText(content: IrContent[]): string {
+function contentText(content: IrContent[], losses?: LossCollector): string {
   return content
     .map((block) => {
       switch (block.type) {
@@ -109,6 +124,10 @@ function contentText(content: IrContent[]): string {
         case 'terminal':
           return block.text;
         case 'image':
+          losses?.add('opencode.tool-result-image-flattened', '工具结果中的图片仅保留 [image: ref] 文本引用，无内联图片数据', {
+            count: 1,
+            severity: 'warning',
+          });
           return '[image: ' + block.ref + ']';
         case 'json':
           return JSON.stringify(block.value);
@@ -180,6 +199,7 @@ function normalizeOpencodeTool(
     name: event.name,
     input: event.input,
     enabled: ctx.normalizeTools,
+    losses,
   });
   if (normalized.status === 'normalized') {
     losses.add('opencode.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });
@@ -264,7 +284,6 @@ function buildV1Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
       continue;
     }
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('opencode.opaque-reasoning-dropped', '源端 reasoning 是密文，已丢弃', { severity: 'warning' });
         continue;
@@ -280,6 +299,7 @@ function buildV1Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
         time: { start: atMs, end: atMs },
       };
       target.parts!.push(part);
+      counts.reasoning += 1;
       continue;
     }
     if (event.kind === 'tool_call') {
@@ -301,7 +321,7 @@ function buildV1Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
     }
     if (event.kind === 'tool_result') {
       const part = pendingTools.get(event.callId);
-      const text = contentText(event.content);
+      const text = contentText(event.content, losses);
       if (part) {
         part.state = {
           ...(part.state ?? {}),
@@ -413,7 +433,6 @@ function buildV2Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
       continue;
     }
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('opencode.opaque-reasoning-dropped', '源端 reasoning 是密文，已丢弃', { severity: 'warning' });
         continue;
@@ -428,6 +447,7 @@ function buildV2Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
         time: { created: atMs, completed: atMs },
       };
       target.content!.push(block);
+      counts.reasoning += 1;
       continue;
     }
     if (event.kind === 'tool_call') {
@@ -454,7 +474,7 @@ function buildV2Payload(bundle: IrBundle, ctx: BuildContext): BuiltPayload {
     }
     if (event.kind === 'tool_result') {
       const block = pendingTools.get(event.callId);
-      const text = contentText(event.content);
+      const text = contentText(event.content, losses);
       if (block) {
         const startMs = block.time?.created ?? atMs;
         const input = block.state?.input ?? {};
@@ -536,12 +556,13 @@ export async function writeOpencodeSession(bundle: IrBundle, options: WriteOpenc
   const session = bundle.root;
   const rawCwd = options.cwd ?? session.meta.cwd ?? process.cwd();
   const cwd = isAbsolute(rawCwd) ? rawCwd : resolve(rawCwd);
-  const sessionId = options.id ?? opencodeRandomId('ses');
+  const sessionId = assertSafePathSegment(options.id ?? opencodeRandomId('ses'), 'opencode sessionId');
   const title = options.title ?? session.meta.title ?? 'Sessionport import';
   const agent = 'build';
   const modelId = options.model ?? session.meta.model ?? 'claude-haiku-5-5';
   const providerID = options.provider ?? process.env.SESSIONPORT_OPENCODE_PROVIDER ?? 'opencode-go';
   const explicitModel = options.model !== undefined || options.provider !== undefined;
+  const mergedEnv = { ...opencodeHomeEnv(options.home), ...options.env };
 
   const createdAt = session.meta.createdAt && Number.isFinite(Date.parse(session.meta.createdAt)) ? Date.parse(session.meta.createdAt) : Date.now();
   const updatedAt = session.meta.updatedAt && Number.isFinite(Date.parse(session.meta.updatedAt)) ? Date.parse(session.meta.updatedAt) : createdAt;
@@ -567,7 +588,7 @@ export async function writeOpencodeSession(bundle: IrBundle, options: WriteOpenc
     // 离线纯构造（不触发外部 CLI）：保持 v1 默认以确保确定性与既有调用兼容；需要 v2 时显式传 format: 'v2'
     candidateFormats = ['v1'];
   } else {
-    const version = await detectOpencodeCliVersion(binary, options.env);
+    const version = await detectOpencodeCliVersion(binary, mergedEnv);
     if (version?.major !== undefined) {
       candidateFormats = [version.major >= 2 ? 'v2' : 'v1'];
     } else {
@@ -579,47 +600,50 @@ export async function writeOpencodeSession(bundle: IrBundle, options: WriteOpenc
   let imported = false;
   let jsonPath: string | undefined;
 
-  if (options.apply !== false) {
+  if (options.apply !== false && options.dryRun !== true) {
     const dir = await mkdtemp(join(tmpdir(), 'sessionport-opencode-'));
-    jsonPath = join(dir, sessionId + '.json');
-    await writeFile(jsonPath, JSON.stringify(built.exportData), 'utf8');
-    if (options.dryRun !== true) {
+    const tempJsonPath = join(dir, sessionId + '.json');
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    try {
+      await writeFileAtomicAsync(tempJsonPath, JSON.stringify(built.exportData));
       const targetDir = options.runCwd ?? cwd;
       const runImport = async (format: OpencodeExportFormat): Promise<void> => {
-        const args = opencodeImportArgs(jsonPath!, format, targetDir);
+        const args = opencodeImportArgs(tempJsonPath, format, targetDir);
         const execCwd = format === 'v2' && !existsSync(targetDir) ? process.cwd() : targetDir;
         const invocation = opencodeSpawnTarget(binary, args);
         await execFileAsync(invocation.command, invocation.args, {
           cwd: execCwd, // 1.x 用进程 cwd、2.x 用 --directory 覆盖 session 的 directory
-          env: { ...process.env, ...options.env },
+          env: { ...process.env, ...mergedEnv, ...invocation.envPatch },
+          shell: false,
+          timeout: timeoutMs,
           maxBuffer: 64 * 1024 * 1024,
           ...(process.platform === 'win32' ? { windowsHide: true } : {}),
         });
       };
-      try {
-        let lastError: unknown;
-        for (let index = 0; index < candidateFormats.length; index += 1) {
-          const format = candidateFormats[index]!;
-          if (index > 0) {
-            built = buildPayload(bundle, format, ctx);
-            await writeFile(jsonPath, JSON.stringify(built.exportData), 'utf8');
-          }
-          try {
-            await runImport(format);
-            imported = true;
-            lastError = undefined;
-            break;
-          } catch (error) {
-            lastError = error;
-            if (isBinaryMissingError(error)) break;
-          }
+
+      let lastError: unknown;
+      for (let index = 0; index < candidateFormats.length; index += 1) {
+        const format = candidateFormats[index]!;
+        if (index > 0) {
+          built = buildPayload(bundle, format, ctx);
+          await writeFileAtomicAsync(tempJsonPath, JSON.stringify(built.exportData));
         }
-        if (!imported && lastError !== undefined) {
-          built.losses.add('opencode.import-failed', 'opencode import 失败: ' + String(lastError), { severity: 'warning' });
+        try {
+          await runImport(format);
+          imported = true;
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (isBinaryMissingError(error)) break;
         }
-      } finally {
-        await rm(dir, { recursive: true, force: true });
       }
+      if (!imported && lastError !== undefined) {
+        const detail = lastError instanceof Error ? lastError.message : String(lastError);
+        throw new Error('opencode import 失败: ' + detail);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   }
 

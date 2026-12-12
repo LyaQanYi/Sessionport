@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  LossCollector,
   classifyTool,
   isNativeToolName,
   normalizeToolCall,
@@ -398,4 +399,105 @@ test('classifyTool 与 renderTool：覆盖 WorkBuddy 工具与 Claude 风格归�
     normalizeToolCall({ target: 'workbuddy', sourceAgent: 'kimi-code', name: 'Read', input: { path: 'src/a.ts', line_offset: 2 } }),
     { name: 'Read', input: { file_path: 'src/a.ts', offset: 2 }, status: 'normalized' },
   );
+});
+
+test('H-10 & M-3 tools: 秒/毫秒超时往返、严格键集合校验防未知键透传与 argv 安全引号拼接', () => {
+  // H-10: kimi-code 与 step-code 的 timeout 为秒，classifyTool 按 sourceAgent 转为毫秒
+  const kimiShell = classifyTool('Bash', { command: 'npm test', timeout: 30 }, 'kimi-code');
+  assert.deepEqual(kimiShell, { kind: 'shell', command: 'npm test', timeoutMs: 30_000 });
+
+  const kimiToClaude = normalizeToolCall({
+    target: 'claude-code',
+    sourceAgent: 'kimi-code',
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30 },
+  });
+  assert.deepEqual(kimiToClaude, {
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30_000 },
+    status: 'normalized',
+  });
+
+  const kimiToStep = normalizeToolCall({
+    target: 'step-code',
+    sourceAgent: 'kimi-code',
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30 },
+  });
+  assert.deepEqual(kimiToStep, {
+    name: 'bash',
+    input: { command: 'npm test', timeout: 30 },
+    status: 'normalized',
+  });
+
+  const stepToClaude = normalizeToolCall({
+    target: 'claude-code',
+    sourceAgent: 'step-code',
+    name: 'bash',
+    input: { command: 'pnpm test', timeout: 45 },
+  });
+  assert.deepEqual(stepToClaude, {
+    name: 'Bash',
+    input: { command: 'pnpm test', timeout: 45_000 },
+    status: 'normalized',
+  });
+
+  // 往返：claude-code 30000ms -> kimi-code 30s -> claude-code 30000ms
+  const claudeToKimi = normalizeToolCall({
+    target: 'kimi-code',
+    sourceAgent: 'claude-code',
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30_000 },
+  });
+  assert.deepEqual(claudeToKimi, {
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30 },
+    status: 'normalized',
+  });
+  const backToClaude = normalizeToolCall({
+    target: 'claude-code',
+    sourceAgent: 'kimi-code',
+    name: claudeToKimi.name,
+    input: claudeToKimi.input,
+  });
+  assert.deepEqual(backToClaude, {
+    name: 'Bash',
+    input: { command: 'npm test', timeout: 30_000 },
+    status: 'normalized',
+  });
+
+  // M-3: renderedInputMatchesRaw 严格比对键集合，未知源参数与目标不支持参数不得静默透传为 native
+  const losses = new LossCollector();
+  const stripped = normalizeToolCall({
+    target: 'claude-code',
+    sourceAgent: 'kimi-code',
+    name: 'Bash',
+    input: {
+      command: 'ls',
+      cwd: '/repo',
+      dangerouslyDisableSandbox: true,
+      run_in_background: true,
+    },
+    losses,
+  });
+  assert.equal(stripped.status, 'normalized');
+  assert.deepEqual(stripped.input, { command: 'ls' });
+  assert.deepEqual(stripped.droppedFields, ['cwd', 'dangerouslyDisableSandbox', 'run_in_background']);
+  assert.equal(losses.entries_().length, 1);
+  assert.equal(losses.entries_()[0]!.code, 'tool.fields-dropped');
+  assert.equal(losses.entries_()[0]!.severity, 'warning');
+
+  // M-3: argv 数组拼接保留含空格/元字符参数的引号
+  assert.deepEqual(classifyTool('shell', { command: ['echo', 'hello world'] }), {
+    kind: 'shell',
+    command: "echo 'hello world'",
+  });
+  assert.deepEqual(classifyTool('shell', { command: ['rg', '-n', "it's $HOME; rm", 'src/a.ts'] }), {
+    kind: 'shell',
+    command: "rg -n 'it'\\''s $HOME; rm' src/a.ts",
+  });
+  assert.deepEqual(classifyTool('shell', { command: ['ls', '-la'] }), {
+    kind: 'shell',
+    command: 'ls -la',
+  });
 });

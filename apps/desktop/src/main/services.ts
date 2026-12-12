@@ -27,6 +27,7 @@ import {
   listHistory,
   loadHistoryRecord,
   loadRegistry,
+  mutateRegistryRef,
   OFFICIAL_IMPORTS,
   officialSupport,
   parseSessionArchive,
@@ -34,10 +35,8 @@ import {
   planSync,
   probeHarnessVersion,
   runDoctor,
-  saveRegistry,
   sessionportHome,
   sourceKeyOf,
-  upsertRef,
   validateIrBundle,
   verifyOfficialImport,
 } from '@sessionport/core';
@@ -123,6 +122,8 @@ export interface ReadResult {
   notices: Array<{ code: string; message: string; count?: number; severity: string }>;
   /** 本次返回的事件数上限 */
   truncated: boolean;
+  /** 本次分页的起始偏移量 */
+  offset?: number;
   /** 会话总事件数（用于「加载更多」） */
   totalEvents: number;
   /** 当前读的是子代理会话时，指向父会话 IR id */
@@ -292,12 +293,14 @@ export interface MigrationOptions {
   compactBudgetChars?: number;
   /** dsh 目标：压缩导入时强制保留的最近 step 数 */
   compactKeepRecentSteps?: number;
-  /** dsh 目标：用外部 CLI 生成 LLM 摘要（prompt 走 stdin），如 "claude -p" */
-  summaryCommand?: string;
+  /** dsh 目标：受控 LLM 摘要引擎（由主进程映射到固定 CLI，不接受任意 shell 字符串） */
+  summaryEngine?: 'claude' | 'codex';
   /** 是否把跨源工具调用归一化为目标 harness 原生工具（默认 true） */
   normalizeTools?: boolean;
   /** antigravity 目标：只生成本地交接文件，不调 CreateConversation API */
   handoffOnly?: boolean;
+  /** antigravity 目标：显式 opt-in 调用本地 CreateConversation API */
+  createConversation?: boolean;
   /** antigravity 目标：覆盖语言服务器地址 */
   lsAddress?: string;
   /** antigravity 目标：覆盖 CSRF token */
@@ -517,7 +520,13 @@ function summarizeChildren(bundle: IrBundle): ChildSessionSummary[] {
   });
 }
 
-export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 400, childId?: string): Promise<ReadResult> {
+export async function readSession(
+  agent: AgentId,
+  ref: SessionRefInput,
+  limit = 400,
+  childId?: string,
+  offset = 0,
+): Promise<ReadResult> {
   const adapter = await requireReader(
     agent,
     'session.noReader',
@@ -526,8 +535,10 @@ export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 
   const bundle = await adapter.read(resolveReadInput(agent, ref));
   const picked = selectSession(bundle, childId);
   const events = picked.session.events;
+  const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 400;
   const rows: SessionEventRow[] = [];
-  for (const event of events.slice(0, limit)) {
+  for (const event of events.slice(safeOffset, safeOffset + safeLimit)) {
     if (event.kind === 'message') {
       const text = event.parts.map((part) => (part.type === 'text' ? part.text : '[' + part.type + ']')).join('\n');
       rows.push({ id: event.id, kind: 'message', at: event.at, role: event.role, text, synthetic: event.synthetic === true });
@@ -550,7 +561,8 @@ export async function readSession(agent: AgentId, ref: SessionRefInput, limit = 
     cwd: picked.session.meta.cwd,
     events: rows,
     notices: picked.session.notices,
-    truncated: events.length > rows.length,
+    truncated: safeOffset + rows.length < events.length,
+    offset: safeOffset,
     totalEvents: events.length,
     ...(picked.isChild ? { isChild: true, parentSessionId: bundle.root.id } : {}),
     children: picked.children,
@@ -590,8 +602,9 @@ function buildAdapterWriteOpts(
     compact: options.compact === true,
     compactBudgetChars: options.compactBudgetChars,
     compactKeepRecentSteps: options.compactKeepRecentSteps,
-    summaryCommand: options.summaryCommand,
+    ...(options.summaryEngine !== undefined ? { summaryEngine: options.summaryEngine } : {}),
     ...(options.handoffOnly === true ? { handoffOnly: true } : {}),
+    ...(options.createConversation === true ? { createConversation: true } : {}),
     ...(options.lsAddress !== undefined ? { lsAddress: options.lsAddress } : {}),
     ...(options.csrfToken !== undefined ? { csrfToken: options.csrfToken } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
@@ -676,7 +689,7 @@ async function readTargetSessionBundle(
   if (agent === 'opencode') {
     if (targetHome !== undefined && targetHome.length > 0) {
       const mod = await import('@sessionport/adapter-opencode');
-      const raw = await mod.exportOpencodeSession(targetId, { env: { XDG_DATA_HOME: targetHome } });
+      const raw = await mod.exportOpencodeSession(targetId, { home: targetHome });
       return mod.exportToBundle(raw);
     }
     const adapter = await requireReader(agent, 'session.noReader', 'opencode 缺少 reader');
@@ -735,9 +748,10 @@ async function prepareMigrationFromBundle(
     extRef === undefined || !writer.countTarget
       ? { exists: false, units: 0 }
       : await writer.countTarget(countOutcome, { home: options.home, targetPath });
+  const sourceHeadHash = eventFingerprint(bundle.root.events.at(-1));
   const decision: SyncDecision = planSync({
     ref: extRef,
-    source: { head: bundle.root.head, events: bundle.root.events.length },
+    source: { head: bundle.root.head, headHash: sourceHeadHash, events: bundle.root.events.length },
     target: { exists: current.exists, units: current.units },
   });
 
@@ -1016,6 +1030,7 @@ async function executeMigration(
       }
     }
 
+    const sourceHeadHash = eventFingerprint(prepared.bundle.root.events.at(-1));
     const nextRef: ExternalRef = {
       sourceKey: prepared.sync.sourceKey,
       target,
@@ -1025,6 +1040,7 @@ async function executeMigration(
       targetUnits: outcome.units,
       sourceEvents: prepared.bundle.root.events.length,
       sourceHead: prepared.bundle.root.head,
+      ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
       updatedAt: new Date().toISOString(),
       sourceAgent: prepared.bundle.root.source.agent,
       ...(prepared.sourcePath !== undefined ? { sourcePath: prepared.sourcePath } : {}),
@@ -1033,8 +1049,7 @@ async function executeMigration(
       ...(targetIrHead !== undefined ? { targetIrHead } : {}),
       ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
     };
-    upsertRef(prepared.registry, nextRef);
-    saveRegistry(prepared.registry, prepared.stateHome);
+    const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
     const cursor: CursorUndoInfo | undefined =
       target === 'cursor'
@@ -1048,6 +1063,7 @@ async function executeMigration(
       targetId: outcome.targetId,
       actualPaths: target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [mutated.delta],
     });
 
     const handoff = outcome.report.handoff as AntigravityHandoffInfo | undefined;
@@ -1441,6 +1457,7 @@ export async function runImportArchive(
           }
         }
 
+        const sourceHeadHash = eventFingerprint(prepared.bundle.root.events.at(-1));
         const nextRef: ExternalRef = {
           sourceKey: prepared.sync.sourceKey,
           target,
@@ -1450,6 +1467,7 @@ export async function runImportArchive(
           targetUnits: outcome.units,
           sourceEvents: prepared.bundle.root.events.length,
           sourceHead: prepared.bundle.root.head,
+          ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
           updatedAt: new Date().toISOString(),
           sourceAgent: prepared.bundle.root.source.agent,
           ...(prepared.sourcePath !== undefined ? { sourcePath: prepared.sourcePath } : {}),
@@ -1458,8 +1476,7 @@ export async function runImportArchive(
           ...(targetIrHead !== undefined ? { targetIrHead } : {}),
           ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
         };
-        upsertRef(prepared.registry, nextRef);
-        saveRegistry(prepared.registry, prepared.stateHome);
+        const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
         const cursorInfo: CursorUndoInfo | undefined =
           target === 'cursor'
@@ -1477,6 +1494,7 @@ export async function runImportArchive(
           targetId: outcome.targetId,
           actualPaths,
           ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+          registryDelta: mutated.delta,
         });
 
         succeeded += 1;
@@ -1840,6 +1858,7 @@ export async function runMergeBack(
         )
       : { exists: true, units: extRef.targetUnits };
 
+    const updatedSourceHeadHash = eventFingerprint(updatedSource.root.events.at(-1));
     const nextRef: ExternalRef = {
       ...extRef,
       sourceAgent: prep.sourceAgent,
@@ -1849,13 +1868,13 @@ export async function runMergeBack(
       targetUnits: countedTarget.exists ? countedTarget.units : extRef.targetUnits,
       sourceEvents: updatedSource.root.events.length,
       sourceHead: updatedSource.root.head,
+      sourceHeadHash: updatedSourceHeadHash,
       targetIrEvents: targetBundle.root.events.length,
       targetIrHead: targetBundle.root.head,
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
       updatedAt: new Date().toISOString(),
     };
-    upsertRef(prep.registry, nextRef);
-    saveRegistry(prep.registry, options.stateHome);
+    const mutated = mutateRegistryRef(nextRef, options.stateHome);
 
     const cursor: CursorUndoInfo | undefined =
       prep.sourceAgent === 'cursor'
@@ -1869,6 +1888,7 @@ export async function runMergeBack(
       targetId: outcome.targetId,
       actualPaths: prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin' ? [] : collectOutcomePaths(outcome),
       ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [mutated.delta],
     });
 
     return {

@@ -13,6 +13,7 @@ import {
   latestUndoableRecord,
   listHistory,
   loadHistoryRecord,
+  mutateRegistryRef,
   planUndo,
   pruneHistory,
   saveRegistry,
@@ -305,3 +306,229 @@ test('history batch: beginBatchBackup 多条写入快照 -> registry 还原 -> �
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('H-9 history: 非 LIFO 撤销 Op A 不抹除较新的 Op B registry 记录，并保护被 Op B 覆写的同键记录', async () => {
+  const dir = makeTempDir('sessionport-hist-nonlifo-');
+  const stateHome = join(dir, 'state');
+  const fileA = join(dir, 'a.jsonl');
+  const fileB = join(dir, 'b.jsonl');
+  try {
+    // 场景 1：空 stateHome -> Op A 写 refA -> Op B 写 refB -> 撤销 Op A -> refB 必须完好保留，refA 被移除
+    const hA = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:a',
+      target: 'claude-code',
+      targetId: 'ta',
+      plannedPaths: [fileA],
+      includeRegistry: true,
+    });
+    writeFileSync(fileA, '{"a":1}\n', 'utf8');
+    const regAfterA = emptyRegistry();
+    upsertRef(regAfterA, {
+      sourceKey: 'codex:a',
+      target: 'claude-code',
+      targetId: 'ta',
+      targetPath: fileA,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 1,
+      sourceHead: 'ea1',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    const regPath = saveRegistry(regAfterA, stateHome);
+    const recA = hA.finalize({ actualPaths: [fileA] });
+    assert.equal(recA.registry?.deltas?.length, 1);
+
+    const hB = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb',
+      plannedPaths: [fileB],
+      includeRegistry: true,
+    });
+    writeFileSync(fileB, '{"b":1}\n', 'utf8');
+    const regAfterB = structuredClone(regAfterA);
+    upsertRef(regAfterB, {
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb',
+      targetPath: fileB,
+      unit: 'rows',
+      targetUnits: 1,
+      sourceEvents: 1,
+      sourceHead: 'eb1',
+      updatedAt: '2026-12-04T00:01:00.000Z',
+    });
+    saveRegistry(regAfterB, stateHome);
+    const recB = hB.finalize({ actualPaths: [fileB] });
+
+    // 非 LIFO：先撤销更早的 Op A
+    const undoA = await applyUndo(recA, { stateHome });
+    assert.equal(undoA.registryDeleted, false);
+    assert.equal(undoA.registryRestored, true);
+    assert.equal(existsSync(fileA), false);
+    assert.equal(existsSync(fileB), true);
+    assert.equal(existsSync(regPath), true);
+
+    const afterUndoA = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(afterUndoA.refs.length, 1);
+    assert.equal(afterUndoA.refs[0]!.sourceKey, 'codex:b');
+    assert.equal(afterUndoA.refs[0]!.targetId, 'tb');
+
+    // 场景 2：Op C 再次更新 codex:b (tb -> tb-v2) 并覆写 fileB，随后撤销较旧的 Op B -> 保留 tb-v2 且绝不删除/覆盖 C 写入的 fileB
+    const hC = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'codex:b',
+      target: 'claude-code',
+      targetId: 'tb-v2',
+      plannedPaths: [fileB],
+      includeRegistry: true,
+    });
+    writeFileSync(fileB, '{"b":2,"from":"C"}\n', 'utf8');
+    const mutC = mutateRegistryRef(
+      {
+        sourceKey: 'codex:b',
+        target: 'claude-code',
+        targetId: 'tb-v2',
+        targetPath: fileB,
+        unit: 'rows',
+        targetUnits: 5,
+        sourceEvents: 5,
+        sourceHead: 'eb5',
+        updatedAt: '2026-12-04T00:02:00.000Z',
+      },
+      stateHome,
+    );
+    hC.finalize({ actualPaths: [fileB], registryDeltas: [mutC.delta] });
+
+    const undoB = await applyUndo(recB, { stateHome });
+    assert.ok(undoB.caveats.some((c) => c.includes('已被较新操作修改')));
+    assert.equal(existsSync(fileB), true, '撤销较旧 Op B 时绝不能删除较新 Op C 写入的 fileB');
+    assert.equal(readFileSync(fileB, 'utf8'), '{"b":2,"from":"C"}\n', 'Op C 写入的文件内容必须保持完好');
+    assert.equal(undoB.deletedFiles.includes(fileB), false);
+    const afterUndoB = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(afterUndoB.refs.length, 1);
+    assert.equal(afterUndoB.refs[0]!.targetId, 'tb-v2');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1 & P1-5: 并发 mutateRegistryRef 不互相覆盖，且非顺序撤销较旧 Cursor 操作跳过 restoreCursor', async () => {
+  const dir = makeTempDir('sessionport-p1-1-5-');
+  const stateHome = join(dir, 'state');
+  const dbPath = join(dir, 'state.vscdb');
+  const backup1 = join(dir, 'backup-1.json');
+  const backup2 = join(dir, 'backup-2.json');
+  writeFileSync(backup1, '{}', 'utf8');
+  writeFileSync(backup2, '{}', 'utf8');
+  try {
+    // P1-5：两个调用方先后更新不同会话的登记，均在锁内重新读取并按键更新，互不覆盖
+    const m1 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:s1',
+        target: 'codex',
+        targetId: 't1',
+        targetPath: join(dir, 't1.jsonl'),
+        unit: 'rows',
+        targetUnits: 3,
+        sourceEvents: 2,
+        sourceHead: 'e2',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      },
+      stateHome,
+    );
+    const m2 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:s2',
+        target: 'codex',
+        targetId: 't2',
+        targetPath: join(dir, 't2.jsonl'),
+        unit: 'rows',
+        targetUnits: 4,
+        sourceEvents: 3,
+        sourceHead: 'e3',
+        updatedAt: '2026-12-05T00:00:01.000Z',
+      },
+      stateHome,
+    );
+    assert.equal(m1.delta.previousEntry, undefined);
+    assert.equal(m2.delta.previousEntry, undefined);
+    assert.equal(m2.registry.refs.length, 2);
+
+    // P1-1：两次 Cursor 操作修改同一 composer，撤销较旧操作时必须跳过 restoreCursor 回调
+    const c1 = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:cur',
+      target: 'cursor',
+      targetId: 'comp-1',
+      plannedPaths: [],
+      includeRegistry: true,
+    });
+    const mc1 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:cur',
+        target: 'cursor',
+        targetId: 'comp-1',
+        targetPath: dbPath,
+        unit: 'rows',
+        targetUnits: 2,
+        sourceEvents: 2,
+        sourceHead: 'e2',
+        updatedAt: '2026-12-05T00:01:00.000Z',
+      },
+      stateHome,
+    );
+    const recC1 = c1.finalize({
+      cursor: { dbPath, composerId: 'comp-1', backupPath: backup1 },
+      registryDeltas: [mc1.delta],
+    });
+
+    const c2 = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:cur',
+      target: 'cursor',
+      targetId: 'comp-1',
+      plannedPaths: [],
+      includeRegistry: true,
+    });
+    const mc2 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:cur',
+        target: 'cursor',
+        targetId: 'comp-1',
+        targetPath: dbPath,
+        unit: 'rows',
+        targetUnits: 6,
+        sourceEvents: 6,
+        sourceHead: 'e6',
+        updatedAt: '2026-12-05T00:02:00.000Z',
+      },
+      stateHome,
+    );
+    c2.finalize({
+      cursor: { dbPath, composerId: 'comp-1', backupPath: backup2 },
+      registryDeltas: [mc2.delta],
+    });
+
+    let restoredCalled = false;
+    const undoC1 = await applyUndo(recC1, {
+      stateHome,
+      restoreCursor: () => {
+        restoredCalled = true;
+      },
+    });
+    assert.equal(restoredCalled, false, '存在较新 Cursor 操作时撤销旧操作不得调用 restoreCursor');
+    assert.equal(undoC1.cursorRestored, false);
+    assert.ok(undoC1.caveats.some((c) => c.includes('Cursor 会话 comp-1 已被较新操作修改')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

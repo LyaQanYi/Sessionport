@@ -8,9 +8,8 @@
  * - role='system' 与 telemetry.source='cache_keepalive' 等运行时噪声记录到 IrNotice 后跳过。
  */
 import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 
-import { IR_VERSION, validateIrBundle } from '@sessionport/core';
+import { IR_VERSION, LossCollector, openSqliteSafe, validateIrBundle } from '@sessionport/core';
 import type {
   IrBundle,
   IrChildSession,
@@ -41,39 +40,29 @@ export interface ReadDevinOptions {
   home?: string;
 }
 
-interface NoticeCounter {
-  notices: IrNotice[];
-  add(code: string, message: string, severity: 'info' | 'warning'): void;
-}
-
-function createNoticeCounter(): NoticeCounter {
-  const notices: IrNotice[] = [];
-  return {
-    notices,
-    add(code, message, severity) {
-      const existing = notices.find((item) => item.code === code);
-      if (existing !== undefined) {
-        existing.count = (existing.count ?? 1) + 1;
-        return;
-      }
-      notices.push({ code, message, count: 1, severity });
-    },
-  };
-}
-
 function clipSummary(text: string, maxLen: number = 300): string {
   const collapsed = text.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
   return collapsed.slice(0, Math.max(1, maxLen - 1)) + '…';
 }
 
-function extractMessageText(content: unknown): string {
+function extractMessageText(content: unknown, losses?: LossCollector): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     const parts: string[] = [];
     for (const block of content) {
-      if (typeof block === 'string') parts.push(block);
-      else if (isPlainObject(block) && typeof block.text === 'string') parts.push(block.text);
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (isPlainObject(block) && typeof block.text === 'string') {
+        parts.push(block.text);
+      } else if (isPlainObject(block)) {
+        const blockType = typeof block.type === 'string' ? block.type : '';
+        if (blockType === 'image' || blockType === 'image_url' || block.image_url !== undefined) {
+          losses?.add('devin.image-dropped', 'Devin 消息中的图片块无法直接导入 IR，已跳过', { severity: 'warning' });
+        } else {
+          losses?.add('devin.non-text-block-dropped', 'Devin 消息中的非文本内容块未导入 IR，已跳过', { severity: 'warning' });
+        }
+      }
     }
     return parts.join('\n');
   }
@@ -136,7 +125,7 @@ function attachEvents(inputs: IrEventInput[], prefix: string): { events: IrEvent
 function convertNodesToEvents(
   nodes: DevinMessageNodeRow[],
   fallbackAt: string,
-  noticeCounter: NoticeCounter,
+  losses: LossCollector,
   subRefs: Map<string, { viaToolCallId?: string; profile?: string; model?: string }>,
 ): IrEventInput[] {
   const out: IrEventInput[] = [];
@@ -144,7 +133,7 @@ function convertNodesToEvents(
   for (const node of nodes) {
     const msg = parseJsonObject<DevinChatMessage>(node.chat_message);
     if (msg === undefined || typeof msg.role !== 'string') {
-      noticeCounter.add('devin.bad-node-json', '存在无法解析的 message_nodes.chat_message 记录并已跳过', 'warning');
+      losses.add('devin.bad-node-json', '存在无法解析的 message_nodes.chat_message 记录并已跳过', { severity: 'warning' });
       continue;
     }
 
@@ -175,7 +164,7 @@ function convertNodesToEvents(
       subRefs.set(agentRefId, existingRef);
     }
 
-    const text = extractMessageText(msg.content);
+    const text = extractMessageText(msg.content, losses);
 
     if (msg.role === 'system') {
       const isSummary = msgExt['devin-rs/summary'] !== undefined || (nodeMeta?.summarized_from !== undefined && nodeMeta.summarized_from !== null);
@@ -188,7 +177,7 @@ function convertNodesToEvents(
           _native: { node_id: node.node_id, nodeMeta, msg },
         });
       } else {
-        noticeCounter.add('devin.system-skipped', '运行时 system 上下文消息已跳过（目标端会自行注入）', 'info');
+        losses.add('devin.system-skipped', '运行时 system 上下文消息已跳过（目标端会自行注入）', { severity: 'info' });
       }
       continue;
     }
@@ -199,7 +188,7 @@ function convertNodesToEvents(
         msg.metadata?.telemetry?.source === 'cache_keepalive' ||
         msgExt['barista/prompt_cache_footer'] !== undefined;
       if (isKeepalive && !isUserInput) {
-        noticeCounter.add('devin.cache-keepalive-skipped', 'Prompt cache keepalive 占位用户行已跳过', 'info');
+        losses.add('devin.cache-keepalive-skipped', 'Prompt cache keepalive 占位用户行已跳过', { severity: 'info' });
         continue;
       }
       out.push({
@@ -272,7 +261,7 @@ function convertNodesToEvents(
       continue;
     }
 
-    noticeCounter.add('devin.unknown-role-skipped', '存在未知 role 的消息节点并已跳过: ' + msg.role, 'info');
+    losses.add('devin.unknown-role-skipped', '存在未知 role 的消息节点并已跳过: ' + msg.role, { severity: 'info' });
   }
 
   return out;
@@ -292,21 +281,31 @@ function firstRealUserPrompt(events: readonly IrEvent[]): string | undefined {
   return undefined;
 }
 
+function lossesToNotices(losses: LossCollector): IrNotice[] {
+  return losses.sorted().map((entry) => ({
+    code: entry.code,
+    message: entry.message,
+    count: entry.count,
+    severity: entry.severity === 'info' ? 'info' : 'warning',
+  }));
+}
+
 export async function readDevinSession(input: string, options: ReadDevinOptions = {}): Promise<IrBundle> {
   const parsed = parseDevinInput(input, options.home);
   if (!existsSync(parsed.dbPath)) {
     throw new Error('找不到 Devin 会话库：' + parsed.dbPath);
   }
 
-  const db = new DatabaseSync(parsed.dbPath, { readOnly: true });
+  const db = openSqliteSafe(parsed.dbPath, { readonly: true });
   try {
     if (!hasSqliteTable(db, 'sessions')) {
       throw new Error('Devin 数据库缺少 sessions 表：' + parsed.dbPath);
     }
+    if (!hasSqliteTable(db, 'message_nodes')) {
+      throw new Error('Devin 数据库缺少 message_nodes 表：' + parsed.dbPath);
+    }
     const session = db
-      .prepare(
-        'SELECT id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, shell_last_seen_index, cogs_json, workspace_dirs, hidden, metadata FROM sessions WHERE id = ?',
-      )
+      .prepare('SELECT * FROM sessions WHERE id = ?')
       .get(parsed.sessionId) as unknown as DevinSessionRow | undefined;
     if (session === undefined) {
       throw new Error('找不到 Devin 会话 ' + parsed.sessionId + '（库：' + parsed.dbPath + '）');
@@ -324,13 +323,14 @@ export async function readDevinSession(input: string, options: ReadDevinOptions 
       session.main_chain_id !== null && byNodeId.has(session.main_chain_id) ? session.main_chain_id : fallbackHead;
     const mainNodes = walkChain(byNodeId, mainHead);
     const mainNodeIds = new Set<number>(mainNodes.map((n) => n.node_id));
+    const visitedNodeIds = new Set<number>(mainNodeIds);
 
     const createdAt = epochToIso(session.created_at) ?? new Date().toISOString();
     const updatedAt = epochToIso(session.last_activity_at) ?? createdAt;
 
-    const rootNotices = createNoticeCounter();
+    const rootLosses = new LossCollector();
     const subRefs = new Map<string, { viaToolCallId?: string; profile?: string; model?: string }>();
-    const mainInputs = convertNodesToEvents(mainNodes, createdAt, rootNotices, subRefs);
+    const mainInputs = convertNodesToEvents(mainNodes, createdAt, rootLosses, subRefs);
     const rootSessionId = 'devin:' + session.id;
     const rootChain = attachEvents(mainInputs, rootSessionId);
 
@@ -338,6 +338,84 @@ export async function readDevinSession(input: string, options: ReadDevinOptions 
       typeof session.title === 'string' && session.title.trim().length > 0
         ? session.title.trim()
         : firstRealUserPrompt(rootChain.events);
+
+    const children: IrChildSession[] = [];
+    if (hasSqliteTable(db, 'subagent_heads')) {
+      const subRows = db
+        .prepare('SELECT session_id, agent_id, chain_node_id, updated_at FROM subagent_heads WHERE session_id = ? ORDER BY updated_at ASC')
+        .all(session.id) as unknown as DevinSubagentHeadRow[];
+      for (const sub of subRows) {
+        const subNodes = walkChain(byNodeId, sub.chain_node_id, mainNodeIds);
+        if (subNodes.length === 0) continue;
+        for (const subNode of subNodes) visitedNodeIds.add(subNode.node_id);
+        const subLosses = new LossCollector();
+        const subAt = epochToIso(sub.updated_at) ?? updatedAt;
+        const subInputs = convertNodesToEvents(subNodes, subAt, subLosses, new Map());
+        const childId = rootSessionId + '#sub:' + sub.agent_id;
+        const subChain = attachEvents(subInputs, childId);
+        const refInfo = subRefs.get(sub.agent_id);
+        const label = refInfo?.profile ? refInfo.profile + ' (' + sub.agent_id + ')' : sub.agent_id;
+        const childTitle = firstRealUserPrompt(subChain.events) ?? label;
+        const subSession: IrSession = {
+          id: childId,
+          source: {
+            agent: DEVIN_AGENT,
+            formatVersion: DEVIN_FORMAT_VERSION,
+            nativeSessionId: sub.agent_id,
+            nativePath: parsed.dbPath,
+          },
+          meta: {
+            ...(typeof session.working_directory === 'string' && session.working_directory.trim().length > 0
+              ? { cwd: session.working_directory.trim() }
+              : {}),
+            title: childTitle,
+            createdAt: epochToIso(subNodes[0]?.created_at) ?? subAt,
+            updatedAt: subAt,
+            ...(refInfo?.model !== undefined ? { model: refInfo.model } : {}),
+            ...(refInfo?.profile !== undefined ? { profile: refInfo.profile } : {}),
+          },
+          events: subChain.events,
+          head: subChain.head,
+          notices: lossesToNotices(subLosses),
+        };
+        children.push({
+          session: subSession,
+          parentSessionId: rootSessionId,
+          ...(refInfo?.viaToolCallId !== undefined ? { viaToolCallId: refInfo.viaToolCallId } : {}),
+          label,
+        });
+      }
+    }
+
+    // 显式记录消息树中未挂在主链或子代理链上的非活跃分支节点，避免静默丢数据
+    const inactiveNodes = nodeRows.length - visitedNodeIds.size;
+    if (inactiveNodes > 0) {
+      rootLosses.add(
+        'devin.inactive-branch-dropped',
+        'Devin 消息树中存在未属于主链或子代理的非活跃分支节点，已跳过',
+        { count: inactiveNodes, severity: 'warning' },
+      );
+    }
+
+    if (parsed.subagentId !== undefined) {
+      const matched = children.find((child) => child.session.source.nativeSessionId === parsed.subagentId);
+      if (matched === undefined) {
+        throw new Error(
+          '找不到 Devin 子代理会话 ' + parsed.sessionId + '#sub:' + parsed.subagentId + '（库：' + parsed.dbPath + '）',
+        );
+      }
+      const subBundle: IrBundle = {
+        irVersion: IR_VERSION,
+        createdAt: new Date().toISOString(),
+        root: matched.session,
+        children: [],
+      };
+      const subErrors = validateIrBundle(subBundle);
+      if (subErrors.length > 0) {
+        throw new Error('Devin 子代理 IR 校验失败: ' + subErrors.join('; '));
+      }
+      return subBundle;
+    }
 
     const root: IrSession = {
       id: rootSessionId,
@@ -361,53 +439,8 @@ export async function readDevinSession(input: string, options: ReadDevinOptions 
       },
       events: rootChain.events,
       head: rootChain.head,
-      notices: rootNotices.notices,
+      notices: lossesToNotices(rootLosses),
     };
-
-    const children: IrChildSession[] = [];
-    if (hasSqliteTable(db, 'subagent_heads')) {
-      const subRows = db
-        .prepare('SELECT session_id, agent_id, chain_node_id, updated_at FROM subagent_heads WHERE session_id = ? ORDER BY updated_at ASC')
-        .all(session.id) as unknown as DevinSubagentHeadRow[];
-      for (const sub of subRows) {
-        const subNodes = walkChain(byNodeId, sub.chain_node_id, mainNodeIds);
-        if (subNodes.length === 0) continue;
-        const subNotices = createNoticeCounter();
-        const subAt = epochToIso(sub.updated_at) ?? updatedAt;
-        const subInputs = convertNodesToEvents(subNodes, subAt, subNotices, new Map());
-        const childId = rootSessionId + '#sub:' + sub.agent_id;
-        const subChain = attachEvents(subInputs, childId);
-        const refInfo = subRefs.get(sub.agent_id);
-        const label = refInfo?.profile ? refInfo.profile + ' (' + sub.agent_id + ')' : sub.agent_id;
-        const childTitle = firstRealUserPrompt(subChain.events) ?? label;
-        const subSession: IrSession = {
-          id: childId,
-          source: {
-            agent: DEVIN_AGENT,
-            formatVersion: DEVIN_FORMAT_VERSION,
-            nativeSessionId: sub.agent_id,
-            nativePath: parsed.dbPath,
-          },
-          meta: {
-            ...(root.meta.cwd !== undefined ? { cwd: root.meta.cwd } : {}),
-            title: childTitle,
-            createdAt: epochToIso(subNodes[0]?.created_at) ?? subAt,
-            updatedAt: subAt,
-            ...(refInfo?.model !== undefined ? { model: refInfo.model } : {}),
-            ...(refInfo?.profile !== undefined ? { profile: refInfo.profile } : {}),
-          },
-          events: subChain.events,
-          head: subChain.head,
-          notices: subNotices.notices,
-        };
-        children.push({
-          session: subSession,
-          parentSessionId: rootSessionId,
-          ...(refInfo?.viaToolCallId !== undefined ? { viaToolCallId: refInfo.viaToolCallId } : {}),
-          label,
-        });
-      }
-    }
 
     const bundle: IrBundle = {
       irVersion: IR_VERSION,

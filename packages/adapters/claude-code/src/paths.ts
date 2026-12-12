@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { claudeProjectSlug } from '@sessionport/core';
+import { assertSafePathSegment, claudeProjectSlug } from '@sessionport/core';
 
 /**
  * Claude Code 的会话目录解析。
@@ -26,11 +26,13 @@ export function projectDir(configDir: string, cwd: string): string {
 }
 
 export function sessionFilePath(configDir: string, cwd: string, sessionId: string): string {
+  assertSafePathSegment(sessionId, 'sessionId');
   return join(projectDir(configDir, cwd), sessionId + '.jsonl');
 }
 
 /** 主会话旁边的同名目录：<projectDir>/<sessionId>/ */
 export function sessionDirPath(configDir: string, cwd: string, sessionId: string): string {
+  assertSafePathSegment(sessionId, 'sessionId');
   return join(projectDir(configDir, cwd), sessionId);
 }
 
@@ -40,9 +42,11 @@ export function subagentsDirPath(configDir: string, cwd: string, sessionId: stri
 }
 
 export function subagentFilePath(configDir: string, cwd: string, sessionId: string, agentId: string): string {
+  assertSafePathSegment(agentId, 'agentId');
   return join(subagentsDirPath(configDir, cwd, sessionId), 'agent-' + agentId + '.jsonl');
 }
 
 export function subagentMetaPath(configDir: string, cwd: string, sessionId: string, agentId: string): string {
+  assertSafePathSegment(agentId, 'agentId');
   return join(subagentsDirPath(configDir, cwd, sessionId), 'agent-' + agentId + '.meta.json');
 }

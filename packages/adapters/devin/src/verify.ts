@@ -4,7 +4,9 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+
+import { openSqliteSafe } from '@sessionport/core';
 
 import {
   devinDbPath,
@@ -70,7 +72,7 @@ export async function verifyDevinSession(
     return failReport();
   }
 
-  const db = new DatabaseSync(parsed.dbPath, { readOnly: true });
+  const db = openSqliteSafe(parsed.dbPath, { readonly: true });
   try {
     const hasSessions = hasSqliteTable(db, 'sessions') && hasSqliteTable(db, 'message_nodes');
     checks.push({ name: 'schema-tables', ok: hasSessions });
@@ -215,7 +217,7 @@ export async function countDevinTarget(
   if (!existsSync(dbPath)) return { exists: false, units: 0 };
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openSqliteSafe(dbPath, { readonly: true });
   } catch {
     return { exists: false, units: 0 };
   }

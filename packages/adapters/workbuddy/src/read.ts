@@ -79,6 +79,7 @@ interface Counters {
   creditUsage: number;
   forkNotices: number;
   unknownTypes: Map<string, number>;
+  droppedBlocks: Map<string, number>;
   toolCallsSeen: Set<string>;
   toolResultsSeen: Set<string>;
   toolCalls: number;
@@ -97,6 +98,7 @@ function emptyCounters(): Counters {
     creditUsage: 0,
     forkNotices: 0,
     unknownTypes: new Map(),
+    droppedBlocks: new Map(),
     toolCallsSeen: new Set(),
     toolResultsSeen: new Set(),
     toolCalls: 0,
@@ -107,10 +109,19 @@ function lineText(block: { type?: string; text?: string }): string {
   return typeof block.text === 'string' ? block.text : '';
 }
 
-function contentText(blocks: Array<{ type?: string; text?: string }> | undefined, allowed: Set<string>): string {
+function contentText(
+  blocks: Array<{ type?: string; text?: string }> | undefined,
+  allowed: Set<string>,
+  droppedBlocks?: Map<string, number>,
+): string {
   const parts: string[] = [];
   for (const block of blocks ?? []) {
-    if (typeof block.type === 'string' && allowed.has(block.type)) parts.push(lineText(block));
+    if (typeof block.type === 'string' && allowed.has(block.type)) {
+      parts.push(lineText(block));
+    } else if (droppedBlocks !== undefined) {
+      const kind = typeof block.type === 'string' && block.type.length > 0 ? block.type : 'unknown';
+      droppedBlocks.set(kind, (droppedBlocks.get(kind) ?? 0) + 1);
+    }
   }
   return parts.join('\n');
 }
@@ -202,7 +213,7 @@ export function workBuddyLinesToSession(lines: WbLine[], options: ConvertWorkBud
     if (type === 'message') {
       const message = line as WbMessageLine;
       if (message.role === 'user') {
-        const raw = contentText(message.content, new Set(['input_text', 'text']));
+        const raw = contentText(message.content, new Set(['input_text', 'text']), counters.droppedBlocks);
         if (raw.length === 0) {
           counters.emptyUser += 1;
           continue;
@@ -225,7 +236,7 @@ export function workBuddyLinesToSession(lines: WbLine[], options: ConvertWorkBud
         continue;
       }
       if (message.role === 'assistant') {
-        const text = contentText(message.content, new Set(['output_text', 'text']));
+        const text = contentText(message.content, new Set(['output_text', 'text']), counters.droppedBlocks);
         if (text.length === 0) continue;
         const interrupted =
           message.providerData?.skipRun === true ||
@@ -341,6 +352,14 @@ export function workBuddyLinesToSession(lines: WbLine[], options: ConvertWorkBud
   }
   if (counters.forkNotices > 0) {
     notices.push({ code: 'workbuddy.resend-fork', message: 'resend-fork-notice 已映射成 boundary(fork)', count: counters.forkNotices, severity: 'info' });
+  }
+  for (const [blockType, count] of counters.droppedBlocks) {
+    notices.push({
+      code: 'workbuddy.non-text-block-dropped',
+      message: '消息中的非文本内容块（' + blockType + '）未导入 IR，已跳过',
+      count,
+      severity: 'warning',
+    });
   }
   for (const [type, count] of counters.unknownTypes) {
     notices.push({ code: 'workbuddy.unknown-line', message: '未识别的行类型 ' + type, count, severity: 'warning' });

@@ -13,7 +13,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { finalizeSessionList } from '@sessionport/core';
+import { expandHome, finalizeSessionList, hasSqliteTable, openSqliteSafe } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
 import { opencodeDbPath } from './wire.ts';
@@ -23,9 +23,14 @@ export interface OpencodeListOptions extends ListSessionsOptions {
   dbPath?: string;
 }
 
-function readTableSessions(db: DatabaseSync, tableName: 'session_v2' | 'session', dbPath: string, seenIds: Set<string>): SessionSummary[] {
-  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
-  if (exists === undefined) return [];
+function readTableSessions(
+  db: DatabaseSync,
+  tableName: 'session_v2' | 'session',
+  dbPath: string,
+  seenIds: Set<string>,
+  includeChildren: boolean,
+): SessionSummary[] {
+  if (!hasSqliteTable(db, tableName)) return [];
 
   const columns = new Set<string>();
   for (const row of db.prepare('PRAGMA table_info(' + tableName + ')').all() as Array<Record<string, unknown>>) {
@@ -44,6 +49,8 @@ function readTableSessions(db: DatabaseSync, tableName: 'session_v2' | 'session'
     const sessionId = textOf(row['id']);
     if (sessionId === undefined || seenIds.has(sessionId)) continue;
     seenIds.add(sessionId);
+    const parentSessionId = textOf(row['parent_id']);
+    if (!includeChildren && parentSessionId !== undefined) continue;
     const summary: SessionSummary = {
       agent: 'opencode',
       sessionId,
@@ -58,7 +65,6 @@ function readTableSessions(db: DatabaseSync, tableName: 'session_v2' | 'session'
     if (createdAt !== undefined) summary.createdAt = createdAt;
     const updatedAt = msToIso(row['time_updated']);
     if (updatedAt !== undefined) summary.updatedAt = updatedAt;
-    const parentSessionId = textOf(row['parent_id']);
     if (parentSessionId !== undefined) summary.parentSessionId = parentSessionId;
     if (row['time_archived'] !== undefined && row['time_archived'] !== null) summary.archived = true;
     summaries.push(summary);
@@ -70,13 +76,13 @@ export async function listOpencodeSessions(options: OpencodeListOptions = {}): P
   const dbPath = await resolveDbPath(options);
   if (dbPath === undefined || !existsSync(dbPath)) return [];
 
-  const sqlite = await import('node:sqlite');
-  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  const includeChildren = options.includeChildren === true;
+  const db = openSqliteSafe(dbPath, { readonly: true });
   try {
     const seenIds = new Set<string>();
     const summaries: SessionSummary[] = [
-      ...readTableSessions(db, 'session_v2', dbPath, seenIds),
-      ...readTableSessions(db, 'session', dbPath, seenIds),
+      ...readTableSessions(db, 'session_v2', dbPath, seenIds, includeChildren),
+      ...readTableSessions(db, 'session', dbPath, seenIds, includeChildren),
     ];
     return finalizeSessionList(summaries, options.limit);
   } finally {
@@ -84,16 +90,21 @@ export async function listOpencodeSessions(options: OpencodeListOptions = {}): P
   }
 }
 
-/** 解析 db 路径：dbPath > home（文件则直接用，目录则拼 opencode.db）> 默认规则 */
+/** 解析 db 路径：dbPath > home（文件则直接用，目录则优先 <home>/opencode.db，其次兼容 <home>/opencode/opencode.db）> 默认规则 */
 async function resolveDbPath(options: OpencodeListOptions): Promise<string | undefined> {
   const explicit = textOf(options.dbPath);
-  if (explicit !== undefined) return explicit;
-  const home = textOf(options.home);
-  if (home !== undefined) {
+  if (explicit !== undefined) return expandHome(explicit);
+  const rawHome = textOf(options.home);
+  if (rawHome !== undefined) {
+    const home = expandHome(rawHome);
     if (home.endsWith('.db')) return home;
     const info = await stat(home).catch(() => undefined);
     if (info !== undefined && info.isFile()) return home;
-    return join(home, 'opencode.db');
+    const directDb = join(home, 'opencode.db');
+    if (existsSync(directDb)) return directDb;
+    const nestedDb = join(home, 'opencode', 'opencode.db');
+    if (existsSync(nestedDb)) return nestedDb;
+    return directDb;
   }
   return opencodeDbPath();
 }

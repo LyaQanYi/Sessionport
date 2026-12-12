@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 
-import { LossCollector, normalizeToolCall } from '@sessionport/core';
+import { LossCollector, normalizeToolCall, writeFileAtomic } from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrChildSession, IrContent, IrPart, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
 import type { RegisterQoderResult } from './register.ts';
@@ -254,6 +254,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
   let promptId = ctx.fixedPromptId ?? randomUUID();
   let lastPrompt = '';
   const toolUseUuid = new Map<string, string>();
+  const openCallIds = new Set<string>();
   let groupOpen = false;
 
   let controlMs = Date.now();
@@ -434,7 +435,6 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
     }
 
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('qoder.opaque-reasoning-dropped', '源端 reasoning 是密文/不可读，Qoder 只接受明文 thinking', { severity: 'warning' });
         continue;
@@ -444,6 +444,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
         { type: 'thinking', thinking: event.reasoning.text, ...(event.reasoning.signature !== undefined ? { signature: event.reasoning.signature } : {}) },
         at,
       );
+      counts.reasoning += 1;
       continue;
     }
 
@@ -454,6 +455,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
         name: event.name,
         input: event.input,
         enabled: ctx.normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add('qoder.tool-normalized', '工具调用已改写为目标端原生工具（--raw-tools 可关闭）', { severity: 'info' });
@@ -465,7 +467,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
       const toolInput = normalized.status === 'unmapped' && !isPlainObject ? { input: normalized.input } : normalized.input;
       const uuid = emitAssistantBlock({ type: 'tool_use', id: event.callId, name: normalized.name, input: toolInput ?? {} }, at);
       toolUseUuid.set(event.callId, uuid);
-      counts.pendingCalls += 1;
+      openCallIds.add(event.callId);
       counts.toolCalls += 1;
       continue;
     }
@@ -475,7 +477,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
         losses.add('qoder.image-part-flattened', '图片 part 只保留 [image: ref] 文本，没有内联图片数据', { count: event.content.filter((block) => block.type === 'image').length, severity: 'warning' });
       }
       const text = contentText(event.content);
-      if (counts.pendingCalls > 0) counts.pendingCalls -= 1;
+      openCallIds.delete(event.callId);
       emitToolResult(event.callId, text, event.isError === true, at);
       counts.toolResults += 1;
       continue;
@@ -487,6 +489,7 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
     }
   }
   closeAssistant();
+  counts.pendingCalls = openCallIds.size;
 
   if (ctx.controlRows) {
     if (lastPrompt.length === 0) {
@@ -506,20 +509,15 @@ function buildRows(session: IrSession, ctx: RowContext, losses: LossCollector): 
   return { rows, counts };
 }
 
-/** 原子写：同目录临时文件 + rename，避免 Qoder 读到写了一半的 jsonl */
+/** 原子写：使用 @sessionport/core writeFileAtomic（随机后缀 + fsync + rename）并设置权限 */
 function writeAtomic(path: string, text: string, mode: number): void {
-  const dir = dirname(path);
-  const temp = join(dir, '.' + path.slice(dir.length + 1) + '.tmp-' + String(process.pid));
-  try {
-    writeFileSync(temp, text, { encoding: 'utf8', mode });
-    renameSync(temp, path);
-  } catch (error) {
+  writeFileAtomic(path, text);
+  if (process.platform !== 'win32') {
     try {
-      rmSync(temp, { force: true });
+      chmodSync(path, mode);
     } catch {
-      // 忽略清理失败
+      // 忽略不支持 chmod 的文件系统
     }
-    throw error;
   }
 }
 

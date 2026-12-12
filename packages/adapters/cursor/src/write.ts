@@ -17,10 +17,10 @@
  * createComposerMessageHeaderGroupingData(Lts)；当前 composerData._v=18 / bubble._v=3。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
-import { LossCollector } from '@sessionport/core';
+import { LossCollector, assertSafePathSegment, sessionportHome, writeFileAtomic } from '@sessionport/core';
 import type {
   AgentId,
   ExportCaps,
@@ -41,6 +41,7 @@ import {
 } from './paths.ts';
 import type { CursorPaths, CursorWorkspaceIdentifier } from './paths.ts';
 import {
+  BUBBLE_KEY_PREFIX,
   BUBBLE_TYPE_AI,
   BUBBLE_TYPE_HUMAN,
   BUBBLE_VERSION,
@@ -731,7 +732,7 @@ export async function writeCursorSession(
     throw new Error('Cursor 数据库不存在: ' + dbPath + '（Cursor 是否安装/启动过？）');
   }
 
-  const composerId = options.composerId ?? newUuid();
+  const composerId = assertSafePathSegment(options.composerId ?? newUuid(), 'composerId');
   const cwd = resolve(options.cwd ?? session.meta.cwd ?? process.cwd());
   const title =
     options.title ??
@@ -1020,6 +1021,12 @@ export async function writeCursorSession(
           }
         }
         const replace = options.allowOverwrite === true;
+        if (replace) {
+          // 覆写已有会话时先清理旧 bubbleId:<composerId>:*，避免残留旧气泡导致 countCursorTarget 膨胀
+          const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
+          const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
+          db.prepare('DELETE FROM cursorDiskKV WHERE key >= ? AND key < ?').run(bubblePrefix, bubbleUpper);
+        }
         const insertHeader = db.prepare(
           'INSERT' +
             (replace ? ' OR REPLACE' : '') +
@@ -1107,11 +1114,30 @@ function inspectPlannedKeys(dbPath: string, composerId: string, kvKeys: string[]
       existing[HEADER_TABLE + ':' + composerId] = { bytes: byteLength(headerRow.value), value: headerRow.value };
       existingHeaderRow = headerRow;
     }
+    const seen = new Set<string>();
     for (const key of kvKeys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
       const value = readDiskKvValue(db, key);
       if (value === undefined) continue;
       existingKeys.push(key);
-      existing[key] = truncateValue(value);
+      existing[key] = { bytes: byteLength(value), value };
+    }
+    // 同时检查既有 bubbleId:<composerId>:*，以便 allowOverwrite 删除旧气泡时仍可完整备份与回滚
+    if (tableExists(db, 'cursorDiskKV')) {
+      const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
+      const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
+      const staleRows = db
+        .prepare('SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?')
+        .all(bubblePrefix, bubbleUpper) as Array<{ key?: unknown; value?: unknown }>;
+      for (const row of staleRows) {
+        if (typeof row.key !== 'string' || seen.has(row.key)) continue;
+        seen.add(row.key);
+        const rawValue = typeof row.value === 'string' ? row.value : Buffer.isBuffer(row.value) ? row.value.toString('utf8') : undefined;
+        if (rawValue === undefined) continue;
+        existingKeys.push(row.key);
+        existing[row.key] = { bytes: byteLength(rawValue), value: rawValue };
+      }
     }
   } finally {
     closeCursorDb(db);
@@ -1119,13 +1145,8 @@ function inspectPlannedKeys(dbPath: string, composerId: string, kvKeys: string[]
   return { existingKeys, existing, existingHeaderRow };
 }
 
-function truncateValue(value: string): { bytes: number; value?: string; truncated?: boolean } {
-  const bytes = byteLength(value);
-  const limit = 1024 * 1024;
-  return bytes > limit ? { bytes, value: value.slice(0, limit), truncated: true } : { bytes, value };
-}
-
-const MAX_BACKUP_VALUE = 1024 * 1024;
+/** 单条 Cursor 旧值无损备份上限（64 MiB）；超出时拒绝执行无法安全回滚的覆盖写入，绝不截断后删除原键 */
+const MAX_LOSSLESS_BACKUP_VALUE = 64 * 1024 * 1024;
 
 function writeBackup(
   backupDir: string | undefined,
@@ -1137,7 +1158,24 @@ function writeBackup(
     existingHeaderRow?: CursorHeaderRow;
   },
 ): string {
-  const dir = backupDir !== undefined && backupDir.length > 0 ? resolve(backupDir) : join(process.cwd(), '.tmp');
+  assertSafePathSegment(input.composerId, 'composerId');
+  for (const [key, entry] of Object.entries(input.existing)) {
+    if (entry.truncated === true || entry.bytes > MAX_LOSSLESS_BACKUP_VALUE || entry.value === undefined) {
+      throw new Error(
+        'Cursor 覆盖前备份失败：既有键 ' +
+          key +
+          ' 大小为 ' +
+          String(entry.bytes) +
+          ' 字节（超过无损备份上限 ' +
+          String(MAX_LOSSLESS_BACKUP_VALUE) +
+          ' 字节或内容缺失），已中止写入以避免原数据无法恢复',
+      );
+    }
+  }
+  const dir =
+    backupDir !== undefined && backupDir.length > 0
+      ? resolve(backupDir)
+      : join(sessionportHome(), 'backups', 'cursor');
   mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const file = join(dir, 'cursor-write-backup-' + stamp + '-' + input.composerId + '.json');
@@ -1146,19 +1184,12 @@ function writeBackup(
     createdAt: new Date().toISOString(),
     dbPath: input.dbPath,
     composerId: input.composerId,
-    note: '写入前备份：按计划 key 记录旧值（有则备份，空则撤销时删除）',
+    note: '写入前无损备份：按计划 key 与受影响的既有 bubbleId 记录完整旧值（有则备份，空则撤销时删除）',
     planned: input.rows,
     ...(input.existingHeaderRow !== undefined ? { existingHeaderRow: input.existingHeaderRow } : {}),
-    existing: Object.fromEntries(
-      Object.entries(input.existing).map(([key, value]) => {
-        if (value.value !== undefined && value.bytes > MAX_BACKUP_VALUE) {
-          return [key, { bytes: value.bytes, truncated: true, value: value.value.slice(0, MAX_BACKUP_VALUE) }];
-        }
-        return [key, value];
-      }),
-    ),
+    existing: input.existing,
   };
-  writeFileSync(file, JSON.stringify(payload, null, 2) + '\n');
+  writeFileAtomic(file, JSON.stringify(payload, null, 2) + '\n');
   return file;
 }
 
@@ -1240,6 +1271,7 @@ export function restoreCursorBackup(backupPath: string): RestoreCursorBackupResu
       const upsertKv = db.prepare('INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)');
       const deleteKv = db.prepare('DELETE FROM cursorDiskKV WHERE key = ?');
       const handledKeys = new Set<string>();
+      const headerBackupKey = HEADER_TABLE + ':' + composerId;
       for (const row of planned) {
         if (row.kind === 'header' || typeof row.key !== 'string' || row.key.length === 0) continue;
         if (handledKeys.has(row.key)) continue;
@@ -1251,6 +1283,14 @@ export function restoreCursorBackup(backupPath: string): RestoreCursorBackupResu
         } else {
           const info = deleteKv.run(row.key);
           deletedKeys += Number((info as { changes?: number | bigint }).changes ?? 0);
+        }
+      }
+      // 还原覆写前被清理的旧 bubbleId:<composerId>:* 等未出现在 planned 中的已有 KV
+      for (const [key, prev] of Object.entries(existing)) {
+        if (key === headerBackupKey || handledKeys.has(key)) continue;
+        if (prev && typeof prev.value === 'string') {
+          upsertKv.run(key, prev.value);
+          restoredKeys += 1;
         }
       }
       db.exec('COMMIT;');

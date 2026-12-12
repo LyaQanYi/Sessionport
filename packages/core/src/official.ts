@@ -7,12 +7,14 @@
  * - Cursor：官方文档没有会话导入；3.25.9 有 Developer 的 Import Chat 命令但只吃 Cursor 自己的
  *   v1 导出（protobuf conversationState + blobs），不是 Claude Code transcript
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { readFileHead } from './io.ts';
 import type { IrBundle } from './ir.ts';
 import { pathBaseName } from './paths.ts';
+import { openSqliteSafe } from './sqlite.ts';
 
 export type OfficialTarget = 'zcode' | 'qoder' | 'qoder-cn' | 'codex' | 'cursor';
 
@@ -328,8 +330,7 @@ export async function verifyOfficialImport(options: {
   if (options.target === 'zcode') {
     const dbPath = join(home, '.zcode', 'v2', 'tasks-index.sqlite');
     if (!existsSync(dbPath)) throw new Error('找不到 ZCode 任务索引：' + dbPath);
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const db = openSqliteSafe(dbPath, { readonly: true });
     try {
       const rows = db
         .prepare('select task_id, title, workspace_path, migration_source, updated_at from tasks order by updated_at desc limit 20')
@@ -356,8 +357,7 @@ export async function verifyOfficialImport(options: {
         : [join(process.env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'state_5.sqlite')];
     const dbPath = codexCandidates.find((candidate) => existsSync(candidate)) ?? codexCandidates[0]!;
     if (!existsSync(dbPath)) throw new Error('找不到 Codex 索引库：' + dbPath);
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const db = openSqliteSafe(dbPath, { readonly: true });
     try {
       const colsRaw = db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>;
       const cols = new Set(colsRaw.map((row) => String(row.name ?? '')));
@@ -425,7 +425,7 @@ export async function verifyOfficialImport(options: {
   files.sort((a, b) => b.mtime - a.mtime);
   const matches: OfficialVerifyResult['matches'] = [];
   for (const file of files.slice(0, 30)) {
-    const firstLines = readFileSync(file.path, 'utf8').split('\n', 10);
+    const firstLines = readFileHead(file.path, 64 * 1024).split('\n', 10);
     let cwd: string | undefined;
     let title: string | undefined;
     for (const line of firstLines) {

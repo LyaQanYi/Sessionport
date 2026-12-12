@@ -1385,3 +1385,107 @@ test('devin：桌面端迁移、appendDelta merge-back 与 undo 不删 sessions.
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-7: 桌面端迁移与合并回写后刷新 sourceHeadHash，后续目标端继续追加不会误判 both-changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p2-7-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const srcSid = '11111111-1111-4111-8111-111111111111';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p27');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-08T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'init' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-08T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ready' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mig = await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: codexHome,
+      stateHome,
+    });
+    const regPath = join(stateHome, 'registry.json');
+    const regAfterMig = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceHeadHash?: string }> };
+    const hashAfterMig = regAfterMig.refs[0]?.sourceHeadHash;
+    assert.ok(typeof hashAfterMig === 'string' && hashAfterMig.length > 0, 'runMigration 必须写入 sourceHeadHash');
+
+    // 第一次在目标端追加 1 轮并用桌面端合并回源端
+    const targetFile = mig.paths[0]!;
+    appendFileSync(
+      targetFile,
+      [
+        JSON.stringify({ timestamp: '2026-12-08T00:01:00.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'round 2' }] } }),
+        JSON.stringify({ timestamp: '2026-12-08T00:01:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer 2' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const mb1 = await runMergeBack('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: claudeHome,
+      targetHome: codexHome,
+      stateHome,
+    });
+    assert.equal(mb1.mergedEvents, 2);
+
+    const regAfterMb1 = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceHeadHash?: string }> };
+    const hashAfterMb1 = regAfterMb1.refs[0]?.sourceHeadHash;
+    assert.ok(typeof hashAfterMb1 === 'string' && hashAfterMb1.length > 0);
+    assert.notEqual(hashAfterMb1, hashAfterMig, 'runMergeBack 必须更新为合并后的最新 sourceHeadHash');
+
+    // 第二次仅在目标端追加新消息 -> previewMergeBack 必须仍为 fast-forward 而非误判 both-changed
+    appendFileSync(
+      targetFile,
+      [
+        JSON.stringify({ timestamp: '2026-12-08T00:02:00.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'round 3' }] } }),
+        JSON.stringify({ timestamp: '2026-12-08T00:02:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer 3' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const mb2Preview = await previewMergeBack('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: claudeHome,
+      targetHome: codexHome,
+      stateHome,
+    });
+    assert.equal(mb2Preview.decision, 'fast-forward');
+    assert.equal(mb2Preview.deltaEvents, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

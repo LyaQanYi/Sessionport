@@ -116,8 +116,17 @@ function anchorMatches(
   headHash: string | null | undefined,
 ): boolean {
   if (candidate === undefined) return false;
-  if (headId !== undefined && headId !== null && candidate.id === headId) return true;
-  if (headHash !== undefined && headHash !== null && eventFingerprint(candidate) === headHash) return true;
+  const hasId = headId !== undefined && headId !== null;
+  const hasHash = headHash !== undefined && headHash !== null;
+  if (hasId && hasHash) {
+    return candidate.id === headId && eventFingerprint(candidate) === headHash;
+  }
+  if (hasHash) {
+    return eventFingerprint(candidate) === headHash;
+  }
+  if (hasId) {
+    return candidate.id === headId;
+  }
   return false;
 }
 
@@ -126,14 +135,75 @@ function isFingerprintCandidate(event: IrEvent): boolean {
   return event.kind === 'tool_call' || event.kind === 'tool_result';
 }
 
+/**
+ * 在目标指纹序列中查找与参考窗口完全匹配的结束下标。
+ * 当存在多处匹配（例如极短 1 事件会话出现重复短消息 "ok"）时，优先选择距离 expectedEndIdx 最近的匹配（同距取更早）。
+ */
+function findWindowMatchIndex(
+  targetFingerprints: readonly (string | null)[],
+  windowHashes: readonly string[],
+  expectedEndIdx: number,
+): number {
+  const winLen = windowHashes.length;
+  if (winLen === 0 || targetFingerprints.length < winLen) return -1;
+  let bestEndIdx = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let end = winLen - 1; end < targetFingerprints.length; end += 1) {
+    let allMatch = true;
+    for (let offset = 0; offset < winLen; offset += 1) {
+      if (targetFingerprints[end - winLen + 1 + offset] !== windowHashes[offset]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (!allMatch) continue;
+    const dist = Math.abs(end - expectedEndIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestEndIdx = end;
+    }
+  }
+  return bestEndIdx;
+}
+
+/**
+ * 构建用于自适应窗口匹配的参考指纹窗口（长度 windowSize = Math.min(3, refEventCount)）。
+ */
+function buildAdaptiveWindowFromSource(
+  sourcePrefix: readonly IrEvent[],
+  targetHeadHash: string,
+  refEventCount: number,
+): string[] | undefined {
+  const effectiveRefCount = Math.max(0, refEventCount);
+  const windowSize = Math.min(3, effectiveRefCount);
+  if (windowSize === 0) return undefined;
+
+  // 若 sourcePrefix 长度足够且能找到与 targetHeadHash 对应的事件，取以该事件结尾的 windowSize 条指纹
+  const sourceFps = sourcePrefix.map((ev) => eventFingerprint(ev));
+  for (let idx = sourceFps.length - 1; idx >= 0; idx -= 1) {
+    if (sourceFps[idx] !== targetHeadHash) continue;
+    const avail = Math.min(windowSize, idx + 1);
+    const slice = sourceFps.slice(idx - avail + 1, idx + 1);
+    if (slice.every((fp): fp is string => fp !== null)) {
+      return slice;
+    }
+  }
+  // 极短 1 事件会话或无法在源端对齐前缀（如前置全为已归一工具）时，仅在 windowSize === 1 退化为单事件哈希
+  if (windowSize === 1) {
+    return [targetHeadHash];
+  }
+  return undefined;
+}
+
 export function extractTargetDelta(input: {
   source: IrSession;
   target: IrSession;
   ref: ExternalRef;
 }): DeltaExtractionResult {
   const { source, target, ref } = input;
+  const expectedEndIdx = Math.max(0, (ref.targetIrEvents ?? ref.sourceEvents) - 1);
 
-  // 1. 首选快速路径：按同步时记录的目标端 IR 事件总数 + 链尾 id/哈希锚定
+  // 1. 首选快速路径：按同步时记录的目标端 IR 事件总数 + 链尾 (id && hash) 联合锚定
   if (ref.targetIrEvents !== undefined) {
     if (ref.targetIrEvents === 0) {
       return { ok: true, anchorMode: 'ref-index', deltaEvents: [...target.events] };
@@ -150,33 +220,112 @@ export function extractTargetDelta(input: {
     }
   }
 
-  // 2. 次选扫描：target 前端行数可能被清洗/折叠，从尾部反扫 targetIrHead 或 targetIrHeadHash
-  if ((ref.targetIrHead !== undefined && ref.targetIrHead !== null) || (ref.targetIrHeadHash !== undefined && ref.targetIrHeadHash !== null)) {
-    for (let k = target.events.length - 1; k >= 0; k -= 1) {
-      if (anchorMatches(target.events[k], ref.targetIrHead, ref.targetIrHeadHash)) {
+  // 2. 次选扫描：target 前端可能插入/折叠了消息导致索引偏移
+  const hasTargetHeadId = ref.targetIrHead !== undefined && ref.targetIrHead !== null;
+  const hasTargetHeadHash = ref.targetIrHeadHash !== undefined && ref.targetIrHeadHash !== null;
+  if (hasTargetHeadId || hasTargetHeadHash) {
+    // 2a. 若同时具备 id 与 hash，先寻找 id && hash 同时命中的事件（优先距 expectedEndIdx 最近）
+    if (hasTargetHeadId && hasTargetHeadHash) {
+      let bestK = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let k = 0; k < target.events.length; k += 1) {
+        if (anchorMatches(target.events[k], ref.targetIrHead, ref.targetIrHeadHash)) {
+          const dist = Math.abs(k - expectedEndIdx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestK = k;
+          }
+        }
+      }
+      if (bestK >= 0) {
         return {
           ok: true,
           anchorMode: 'ref-head-scan',
-          deltaEvents: target.events.slice(k + 1),
+          deltaEvents: target.events.slice(bestK + 1),
         };
+      }
+    }
+
+    // 2b. 若位置 ID 已随偏移重编号，则用自适应窗口哈希 windowSize = Math.min(3, refEventCount) 在 target 中匹配
+    if (hasTargetHeadHash) {
+      const targetFps = target.events.map((ev) => eventFingerprint(ev));
+      const prefixEnd = Math.min(Math.max(0, ref.sourceEvents), source.events.length);
+      const sourcePrefix = source.events.slice(0, prefixEnd);
+      const refEventCount = ref.targetIrEvents ?? sourcePrefix.length;
+
+      const explicitWindow =
+        Array.isArray(ref.targetIrWindowHashes) && ref.targetIrWindowHashes.length > 0
+          ? ref.targetIrWindowHashes
+          : undefined;
+      const adaptiveWindow =
+        explicitWindow ?? buildAdaptiveWindowFromSource(sourcePrefix, ref.targetIrHeadHash!, refEventCount);
+
+      if (adaptiveWindow !== undefined) {
+        const matchedEnd = findWindowMatchIndex(targetFps, adaptiveWindow, expectedEndIdx);
+        if (matchedEnd >= 0) {
+          return {
+            ok: true,
+            anchorMode: 'ref-head-scan',
+            deltaEvents: target.events.slice(matchedEnd + 1),
+          };
+        }
       }
     }
   }
 
-  // 3. 兼容兜底：针对 Route A 之前旧 registry（无 targetIrEvents），在源前 ref.sourceEvents 内找最后一条实义事件并按内容指纹在 target 中定位
+  // 3. 兼容兜底：针对 Route A 之前旧 registry（无 targetIrEvents），固定已同步链尾、从宽到窄缩短窗口并校验唯一性
   if (ref.targetIrEvents === undefined) {
     const prefixEnd = Math.min(Math.max(0, ref.sourceEvents), source.events.length);
-    for (let s = prefixEnd - 1; s >= 0; s -= 1) {
-      const srcEvent = source.events[s]!;
-      if (!isFingerprintCandidate(srcEvent)) continue;
-      const fp = eventFingerprint(srcEvent);
-      if (fp === null) continue;
-      for (let k = target.events.length - 1; k >= 0; k -= 1) {
-        if (eventFingerprint(target.events[k]) === fp) {
+    const sourceCandidates = source.events.slice(0, prefixEnd).filter(isFingerprintCandidate);
+    const targetCandidateEntries: Array<{ origIndex: number; fp: string | null }> = [];
+    for (let k = 0; k < target.events.length; k += 1) {
+      const ev = target.events[k]!;
+      if (isFingerprintCandidate(ev)) {
+        targetCandidateEntries.push({ origIndex: k, fp: eventFingerprint(ev) });
+      }
+    }
+    const targetCandidateFps = targetCandidateEntries.map((item) => item.fp);
+    const tailIdx = sourceCandidates.length - 1;
+
+    if (tailIdx >= 0) {
+      const maxWin = Math.min(3, sourceCandidates.length);
+      for (let winSize = maxWin; winSize >= 1; winSize -= 1) {
+        const winFps: string[] = [];
+        let valid = true;
+        for (let i = tailIdx - winSize + 1; i <= tailIdx; i += 1) {
+          const fp = eventFingerprint(sourceCandidates[i]);
+          if (fp === null) {
+            valid = false;
+            break;
+          }
+          winFps.push(fp);
+        }
+        if (!valid || winFps.length === 0) continue;
+
+        const matchIndices: number[] = [];
+        for (let end = winSize - 1; end < targetCandidateFps.length; end += 1) {
+          let allMatch = true;
+          for (let offset = 0; offset < winSize; offset += 1) {
+            if (targetCandidateFps[end - winSize + 1 + offset] !== winFps[offset]) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (allMatch) matchIndices.push(end);
+        }
+
+        if (matchIndices.length === 1) {
+          const origIdx = targetCandidateEntries[matchIndices[0]!]!.origIndex;
           return {
             ok: true,
             anchorMode: 'fingerprint-fallback',
-            deltaEvents: target.events.slice(k + 1),
+            deltaEvents: target.events.slice(origIdx + 1),
+          };
+        }
+        if (matchIndices.length > 1) {
+          return {
+            ok: false,
+            reason: '无法在目标会话里唯一确认上次同步链尾的共同祖先锚点（存在多处相同内容匹配），已停止合并以防重复或遗漏消息',
           };
         }
       }
@@ -210,7 +359,12 @@ export function planMergeBack(input: {
     return { kind: 'up-to-date', ref, anchorMode: extracted.anchorMode };
   }
   const sourceDelta = source.events.length - ref.sourceEvents;
-  if (source.head === ref.sourceHead && sourceDelta === 0) {
+  const sourceHeadHash = eventFingerprint(source.events.at(-1));
+  const sourceHashMatches =
+    ref.sourceHeadHash === undefined ||
+    ref.sourceHeadHash === null ||
+    sourceHeadHash === ref.sourceHeadHash;
+  if (source.head === ref.sourceHead && sourceDelta === 0 && sourceHashMatches) {
     return {
       kind: 'fast-forward',
       ref,
@@ -337,6 +491,7 @@ export function buildDeltaAndMergedBundles(input: {
         name: cloned.name,
         input: cloned.input,
         enabled: normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add(prefix + '.tool-normalized', '已将回写增量中的跨源工具调用归一化为目标端原生工具', {

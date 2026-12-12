@@ -2,6 +2,7 @@ import clsx, { type ClassValue } from 'clsx';
 import { extendTailwindMerge } from 'tailwind-merge';
 import {
   createContext,
+  forwardRef,
   useContext,
   useEffect,
   useMemo,
@@ -94,10 +95,11 @@ export function Card(props: { children: ReactNode; className?: string }): ReactN
   return <div className={cn('rounded-panel border border-border bg-card text-card-foreground', props.className)}>{props.children}</div>;
 }
 
-export function Input(props: InputHTMLAttributes<HTMLInputElement> & { ref?: React.Ref<HTMLInputElement> }): ReactNode {
+export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input(props, ref) {
   const { className, ...rest } = props;
   return (
     <input
+      ref={ref}
       className={cn(
         'h-8 w-full rounded-control border border-input bg-background px-2.5 text-body text-fg-1',
         'placeholder:text-fg-3 focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
@@ -107,7 +109,7 @@ export function Input(props: InputHTMLAttributes<HTMLInputElement> & { ref?: Rea
       {...rest}
     />
   );
-}
+});
 
 export function SearchField(props: { value: string; onChange: (value: string) => void; placeholder?: string; className?: string }): ReactNode {
   const { t } = useT();

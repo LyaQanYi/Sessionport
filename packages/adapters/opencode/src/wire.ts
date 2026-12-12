@@ -10,8 +10,10 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+
+import { expandHome, resolveNodeForScript } from '@sessionport/core';
 
 const execFileAsync = promisify(execFile);
 
@@ -207,11 +209,11 @@ export function detectOpencodeExportFormat(raw: OpencodeExport): OpencodeExportF
 
 /** opencode 数据目录（XDG_DATA_HOME/opencode，Windows 兼容 APPDATA / LOCALAPPDATA 探测，默认 ~/.local/share/opencode） */
 export function opencodeDataDir(explicit?: string): string {
-  if (explicit) return explicit;
+  if (explicit) return expandHome(explicit);
   const fromEnv = process.env.OPENCODE_DATA_DIR;
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return expandHome(fromEnv);
   const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return join(xdg, 'opencode');
+  if (xdg) return join(expandHome(xdg), 'opencode');
   if (process.platform === 'win32') {
     const candidates = [
       join(homedir(), '.local', 'share', 'opencode'),
@@ -229,9 +231,42 @@ export function opencodeDataDir(explicit?: string): string {
 
 /** 默认数据库路径：$OPENCODE_DB 或 <dataDir>/opencode.db */
 export function opencodeDbPath(explicit?: string): string {
-  if (explicit) return explicit;
-  if (process.env.OPENCODE_DB) return process.env.OPENCODE_DB;
+  if (explicit) return expandHome(explicit);
+  if (process.env.OPENCODE_DB) return expandHome(process.env.OPENCODE_DB);
   return join(opencodeDataDir(), 'opencode.db');
+}
+
+/**
+ * 统一 `--home` 语义：
+ * - 传入 `.db` 文件路径 -> OPENCODE_DB=<file>, OPENCODE_DATA_DIR=<dirname>
+ * - 传入目录 `/foo` -> 与 list.ts 对齐，默认定位 `/foo/opencode.db`（OPENCODE_DB + OPENCODE_DATA_DIR）；
+ *   若目录本身名为 `opencode`（如 `/xdg/opencode`），同步设置 XDG_DATA_HOME=<dirname> 以兼容只读 XDG 的子命令。
+ */
+export function opencodeHomeEnv(home?: string): Record<string, string> {
+  if (typeof home !== 'string' || home.trim().length === 0) return {};
+  const resolved = resolve(expandHome(home.trim()));
+  let isDbFile = resolved.endsWith('.db');
+  if (!isDbFile) {
+    try {
+      if (statSync(resolved).isFile()) isDbFile = true;
+    } catch {
+      // ignore
+    }
+  }
+  if (isDbFile) {
+    const dir = dirname(resolved);
+    return {
+      OPENCODE_DB: resolved,
+      OPENCODE_DATA_DIR: dir,
+      ...(basename(dir).toLowerCase() === 'opencode' ? { XDG_DATA_HOME: dirname(dir) } : {}),
+    };
+  }
+  const dbPath = join(resolved, 'opencode.db');
+  return {
+    OPENCODE_DB: dbPath,
+    OPENCODE_DATA_DIR: resolved,
+    ...(basename(resolved).toLowerCase() === 'opencode' ? { XDG_DATA_HOME: dirname(resolved) } : {}),
+  };
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -280,9 +315,52 @@ export function opencodeCliBinary(explicit?: string): string {
   return 'opencode';
 }
 
-export function opencodeSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    return { command: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/c', binary, ...args] };
+const CMD_SHELL_META_RE = /[&|<>^%!\r\n\x00-\x1f]/;
+
+/**
+ * 从 Windows `.cmd` / `.bat` shim 中解析底层 JS 入口或同名 `.exe`，
+ * 以便用 `shell: false` 直接启动进程，彻底避免 `cmd.exe /d /c` 命令注入（CVE-2024-27980 / BatBadBut）。
+ */
+function resolveWindowsCmdUnderlyingTarget(
+  cmdPath: string,
+  args: readonly string[],
+): { command: string; args: string[]; envPatch?: Record<string, string> } | undefined {
+  const siblingExe = cmdPath.replace(/\.(cmd|bat)$/i, '.exe');
+  if (siblingExe !== cmdPath && existsSync(siblingExe)) {
+    return { command: siblingExe, args: [...args] };
+  }
+  try {
+    const raw = readFileSync(cmdPath, 'utf8');
+    const dir = dirname(cmdPath);
+    const match = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+\.(?:m?c?js))"/i.exec(raw);
+    if (match !== null && match[1] !== undefined) {
+      const candidate = resolve(dir, match[1].replace(/\\/g, '/'));
+      if (existsSync(candidate)) {
+        return resolveNodeForScript(candidate, args, { platform: 'win32' });
+      }
+    }
+  } catch {
+    // ignore read error
+  }
+  return undefined;
+}
+
+export function opencodeSpawnTarget(
+  binary: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; envPatch?: Record<string, string> } {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    const resolved = resolveWindowsCmdUnderlyingTarget(binary, args);
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    if (CMD_SHELL_META_RE.test(binary) || args.some((arg) => CMD_SHELL_META_RE.test(arg))) {
+      throw new Error(
+        '拒绝通过 Windows .cmd/.bat 传递包含 shell 元字符的参数（请改用直接二进制或移除非法字符以防命令注入）',
+      );
+    }
+    return { command: binary, args };
   }
   return { command: binary, args };
 }
@@ -322,7 +400,8 @@ export async function detectOpencodeCliVersion(binary: string, env?: Record<stri
   try {
     const invocation = opencodeSpawnTarget(binary, ['--version']);
     const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env, ...invocation.envPatch },
+      shell: false,
       timeout: 5000,
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });

@@ -39,6 +39,7 @@ interface Counters {
   opaqueReasoning: number;
   badToolArgs: number;
   orphanToolResults: number;
+  droppedImages: number;
 }
 
 function emptyCounters(): Counters {
@@ -52,16 +53,25 @@ function emptyCounters(): Counters {
     opaqueReasoning: 0,
     badToolArgs: 0,
     orphanToolResults: 0,
+    droppedImages: 0,
   };
 }
 
-function textFromBlocks(blocks: unknown, allowed: Set<string>): string {
+function textFromBlocks(blocks: unknown, allowed: Set<string>, counters?: Counters): string {
   if (!Array.isArray(blocks)) return '';
   const parts: string[] = [];
   for (const block of blocks) {
     if (!block || typeof block !== 'object') continue;
     const value = block as CodexContentBlock;
-    if (typeof value.type === 'string' && allowed.has(value.type) && typeof value.text === 'string') parts.push(value.text);
+    if (typeof value.type === 'string' && allowed.has(value.type) && typeof value.text === 'string') {
+      parts.push(value.text);
+    } else if (counters !== undefined && typeof value.type === 'string') {
+      if (value.type.includes('image')) {
+        counters.droppedImages += 1;
+      } else {
+        counters.unknownLines.set('content:' + value.type, (counters.unknownLines.get('content:' + value.type) ?? 0) + 1);
+      }
+    }
   }
   return parts.join('');
 }
@@ -274,7 +284,7 @@ export async function readCodexSession(input: string, options: ReadCodexOptions 
       if (itemType === 'message') {
         const role = payload.role;
         if (role === 'user') {
-          const text = textFromBlocks(payload.content, new Set(['input_text', 'text']));
+          const text = textFromBlocks(payload.content, new Set(['input_text', 'text']), counters);
           if (text.length > 0) {
             const synthetic = isCodexInjectedUserText(text);
             const event: IrEventInput = { kind: 'message', at, role: 'user', parts: [{ type: 'text', text }] };
@@ -284,7 +294,7 @@ export async function readCodexSession(input: string, options: ReadCodexOptions 
           continue;
         }
         if (role === 'assistant') {
-          const text = textFromBlocks(payload.content, new Set(['output_text', 'text']));
+          const text = textFromBlocks(payload.content, new Set(['output_text', 'text']), counters);
           if (text.length > 0) push({ kind: 'message', at, role: 'assistant', parts: [{ type: 'text', text }] });
           continue;
         }
@@ -436,6 +446,14 @@ export async function readCodexSession(input: string, options: ReadCodexOptions 
       code: 'codex.orphan-tool-result',
       message: '部分 function_call_output 找不到对应的 function_call，已按原样保留',
       count: counters.orphanToolResults,
+      severity: 'warning',
+    });
+  }
+  if (counters.droppedImages > 0) {
+    notices.push({
+      code: 'codex.image-content-dropped',
+      message: 'Codex 消息中的图片块暂未映射为 IR 图片，已跳过',
+      count: counters.droppedImages,
       severity: 'warning',
     });
   }

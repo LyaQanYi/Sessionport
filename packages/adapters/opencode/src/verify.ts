@@ -9,6 +9,7 @@ import {
   detectOpencodeCliVersion,
   detectOpencodeExportFormat,
   opencodeCliBinary,
+  opencodeHomeEnv,
   opencodeRunArgs,
   opencodeSpawnTarget,
   parseOpencodeExport,
@@ -33,6 +34,8 @@ export interface VerifyOpencodeOptions {
   filePath?: string;
   /** 会话 id（resume 冒烟用） */
   sessionId?: string;
+  /** opencode 自定义数据目录或 .db 文件路径，与 list/read/write 统一 */
+  home?: string;
   env?: Record<string, string>;
   binary?: string;
   cwd?: string;
@@ -156,7 +159,12 @@ export function verifyOpencodeExport(raw: OpencodeExport): VerifyCheck[] {
 export async function verifyOpencodeSession(options: VerifyOpencodeOptions): Promise<VerifyOpencodeReport> {
   if (options.filePath === undefined) {
     if (options.sessionId === undefined) throw new Error('verifyOpencodeSession 需要 filePath 或 sessionId');
-    const raw = await exportOpencodeSession(options.sessionId, { binary: options.binary, env: options.env, cwd: options.cwd });
+    const raw = await exportOpencodeSession(options.sessionId, {
+      binary: options.binary,
+      ...(options.home !== undefined ? { home: options.home } : {}),
+      env: options.env,
+      cwd: options.cwd,
+    });
     const checks = verifyOpencodeExport(raw);
     return { ok: checks.every((check) => check.ok), sessionId: options.sessionId, checks };
   }
@@ -172,6 +180,8 @@ export interface OpencodeResumeSmokeOptions {
   prompt?: string;
   /** 显式指定模型 provider/model（导入会话的源模型在目标端不一定可用） */
   model?: string;
+  /** opencode 自定义数据目录或 .db 文件路径，与 list/read/write 统一 */
+  home?: string;
   env?: Record<string, string>;
   binary?: string;
   cwd?: string;
@@ -196,6 +206,7 @@ function runSmokeAttempt(
   const dir = mkdtempSync(join(tmpdir(), 'sessionport-opencode-run-'));
   const outFile = join(dir, 'stdout.log');
   const errFile = join(dir, 'stderr.log');
+  const mergedEnv = { ...opencodeHomeEnv(options.home), ...options.env };
   return new Promise((resolvePromise) => {
     let timedOut = false;
     const fdOut = openSync(outFile, 'w');
@@ -203,7 +214,8 @@ function runSmokeAttempt(
     const invocation = opencodeSpawnTarget(binary, args);
     const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd ?? process.cwd(),
-      env: { ...process.env, ...options.env },
+      env: { ...process.env, ...mergedEnv, ...invocation.envPatch },
+      shell: false,
       stdio: ['ignore', fdOut, fdErr],
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });
@@ -259,7 +271,8 @@ function runSmokeAttempt(
 export async function resumeSmokeOpencode(options: OpencodeResumeSmokeOptions): Promise<OpencodeResumeSmokeResult> {
   const binary = opencodeCliBinary(options.binary);
   const prompt = options.prompt ?? 'Reply with exactly: RESUME_OK';
-  const version = await detectOpencodeCliVersion(binary, options.env);
+  const mergedEnv = { ...opencodeHomeEnv(options.home), ...options.env };
+  const version = await detectOpencodeCliVersion(binary, mergedEnv);
   const primaryFormat = version?.major !== undefined && version.major < 2 ? 'v1' : 'v2';
   const primary = await runSmokeAttempt(binary, opencodeRunArgs({ sessionId: options.sessionId, prompt, model: options.model }, primaryFormat), options);
   if (version === undefined && !primary.ok && primary.exitCode !== null && /standalone|unknown flag|unknown argument/i.test(primary.stderr)) {

@@ -100,7 +100,9 @@ export function SettingsPage(props: {
       : (result.releaseNotesEn ?? result.releaseNotes)
     : undefined;
   const fallbackKey = result ? fallbackHintKey(result) : null;
-  const hasDownloadAsset = Boolean(result && result.strategy !== 'manual' && (result.primaryAsset || result.fallbackAsset));
+  const hasDownloadAsset = Boolean(
+    result && result.strategy !== 'manual' && result.checksumAsset && (result.primaryAsset || result.fallbackAsset),
+  );
 
   return (
     <div className="flex h-full flex-col">

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 
 import { api, sessionRefOf } from '../api.ts';
-import type { SessionRow } from '../api.ts';
+import type { ReadResult, SessionEventRow, SessionRow } from '../api.ts';
 import { AGENT_META, AgentGlyph, agentLabel } from '../agents.tsx';
 import {
   eventMatchesSearch,
@@ -24,14 +24,17 @@ import {
   MessageBubble,
   pairReaderEvents,
   ReasoningBlock,
+  summarizeToolCall,
   ToolPairCard,
   type BulkToggleSignal,
   type ReaderItem,
+  type ToolSummaryInfo,
 } from '../components/ReaderBlocks.tsx';
 import { useT } from '../i18n/I18nProvider.tsx';
 import { Badge, Button, CopyButton, EmptyState, Spinner, Topbar, cn } from '../ui.tsx';
 
 const PAGE_SIZE = 300;
+const SEARCH_DEBOUNCE_MS = 200;
 
 type EventFilter = 'all' | 'conversation' | 'tools' | 'errors';
 
@@ -46,10 +49,10 @@ function itemMatchesFilter(item: ReaderItem, filter: EventFilter): boolean {
 
 export function ReaderPage(props: { session: SessionRow; onBack: () => void; onMigrate: () => void }) {
   const { t, tError, tNotice, formatTime } = useT();
-  const [limit, setLimit] = useState(PAGE_SIZE);
   const [childId, setChildId] = useState<string | undefined>(undefined);
   const [filter, setFilter] = useState<EventFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [bulkSignal, setBulkSignal] = useState<BulkToggleSignal>({ open: false, seq: 0 });
   const [exportState, setExportState] = useState<
     | { status: 'idle' }
@@ -59,12 +62,24 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
   >({ status: 'idle' });
   const subagentsRef = useRef<HTMLElement>(null);
 
+  // 搜索输入防抖（清空时立即生效）
+  useEffect(() => {
+    if (searchQuery.trim().length === 0) {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
   // 切换会话时回到根会话并重置筛选状态，避免把上一个会话的上下文带过去
   useEffect(() => {
     setChildId(undefined);
-    setLimit(PAGE_SIZE);
     setFilter('all');
     setSearchQuery('');
+    setDebouncedSearchQuery('');
     setBulkSignal({ open: false, seq: 0 });
     setExportState({ status: 'idle' });
   }, [props.session.agent, props.session.nativePath, props.session.sessionId]);
@@ -88,12 +103,59 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
     }
   };
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['session', props.session.agent, props.session.nativePath, props.session.sessionId, limit, childId],
-    queryFn: () => api.readSession(props.session.agent, sessionRefOf(props.session), limit, childId),
+  const {
+    data: pagesData,
+    isLoading,
+    error,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    queryKey: ['session', props.session.agent, props.session.nativePath, props.session.sessionId, childId],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      api.readSession(props.session.agent, sessionRefOf(props.session), PAGE_SIZE, childId, pageParam),
+    getNextPageParam: (lastPage, allPages) => {
+      const loaded = allPages.reduce((sum, page) => sum + page.events.length, 0);
+      if (!lastPage.truncated || lastPage.events.length === 0 || loaded >= lastPage.totalEvents) {
+        return undefined;
+      }
+      return loaded;
+    },
   });
 
+  const data: ReadResult | undefined = useMemo(() => {
+    const pages = pagesData?.pages;
+    if (!pages || pages.length === 0) return undefined;
+    const first = pages[0]!;
+    const last = pages[pages.length - 1]!;
+    const allEvents: SessionEventRow[] = [];
+    for (const page of pages) {
+      for (const ev of page.events) {
+        allEvents.push(ev);
+      }
+    }
+    return {
+      ...first,
+      events: allEvents,
+      truncated: last.truncated,
+      totalEvents: last.totalEvents,
+    };
+  }, [pagesData]);
+
   const pairedItems = useMemo(() => pairReaderEvents(data?.events ?? []), [data?.events]);
+
+  const cwd = data?.cwd ?? props.session.cwd;
+
+  const toolSummaries = useMemo(() => {
+    const map = new Map<string, ToolSummaryInfo>();
+    for (const item of pairedItems) {
+      if (item.kind === 'tool_pair' && item.call) {
+        map.set(item.id, summarizeToolCall(item.call.toolName, item.call.text, cwd));
+      }
+    }
+    return map;
+  }, [pairedItems, cwd]);
 
   const filterCounts = useMemo(() => {
     let conversation = 0;
@@ -108,8 +170,12 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
   }, [pairedItems]);
 
   const visibleItems = useMemo(() => {
-    return pairedItems.filter((item) => itemMatchesFilter(item, filter) && eventMatchesSearch(item, searchQuery));
-  }, [pairedItems, filter, searchQuery]);
+    return pairedItems.filter((item) => {
+      if (!itemMatchesFilter(item, filter)) return false;
+      const summary = item.kind === 'tool_pair' ? toolSummaries.get(item.id) : undefined;
+      return eventMatchesSearch(item, debouncedSearchQuery, summary);
+    });
+  }, [pairedItems, filter, debouncedSearchQuery, toolSummaries]);
 
   const collapsibleCount = useMemo(() => {
     let count = 0;
@@ -121,9 +187,8 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
     return count;
   }, [visibleItems]);
 
-  const cwd = data?.cwd ?? props.session.cwd;
   const sessionId = data?.sessionId ?? props.session.sessionId;
-  const hasActiveFilter = filter !== 'all' || searchQuery.trim().length > 0;
+  const hasActiveFilter = filter !== 'all' || debouncedSearchQuery.trim().length > 0;
 
   const toolLabels = useMemo(
     () => ({
@@ -144,9 +209,9 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
 
   const switchChild = (nextChildId: string | undefined): void => {
     setChildId(nextChildId);
-    setLimit(PAGE_SIZE);
     setFilter('all');
     setSearchQuery('');
+    setDebouncedSearchQuery('');
     setBulkSignal({ open: false, seq: 0 });
   };
 
@@ -335,7 +400,7 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
                 ) : null}
               </div>
 
-              {searchQuery.trim() ? (
+              {debouncedSearchQuery.trim() ? (
                 <span className="shrink-0 text-caption tabular-nums text-fg-2">
                   {t('reader.searchMatches', { count: visibleItems.length })}
                 </span>
@@ -445,6 +510,7 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
                       onClick={() => {
                         setFilter('all');
                         setSearchQuery('');
+                        setDebouncedSearchQuery('');
                       }}
                     >
                       {t('reader.resetFilters')}
@@ -465,8 +531,9 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
                         cwd={cwd}
                         timeLabel={formatTime(timestamp)}
                         labels={toolLabels}
-                        searchQuery={searchQuery}
+                        searchQuery={debouncedSearchQuery}
                         bulkSignal={bulkSignal}
+                        toolInfo={toolSummaries.get(item.id)}
                       />
                     );
                   }
@@ -486,7 +553,7 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
                         collapseLabel={t('common.collapse')}
                         codeFallbackLabel={t('reader.codeFallback')}
                         codeCopyLabel={t('reader.copyCode')}
-                        searchQuery={searchQuery}
+                        searchQuery={debouncedSearchQuery}
                       />
                     );
                   }
@@ -503,7 +570,7 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
                         copiedLabel={t('common.copied')}
                         codeFallbackLabel={t('reader.codeFallback')}
                         codeCopyLabel={t('reader.copyCode')}
-                        searchQuery={searchQuery}
+                        searchQuery={debouncedSearchQuery}
                         bulkSignal={bulkSignal}
                       />
                     );
@@ -518,12 +585,13 @@ export function ReaderPage(props: { session: SessionRow; onBack: () => void; onM
               </div>
             )}
 
-            {data && data.totalEvents > data.events.length ? (
+            {data && hasNextPage ? (
               <div className="mt-6 flex flex-col items-center gap-2">
                 <div className="text-caption text-fg-2">
                   {t('reader.shown', { shown: data.events.length, total: data.totalEvents })}
                 </div>
-                <Button variant="outline" size="sm" onClick={() => setLimit((value) => value + PAGE_SIZE)}>
+                <Button variant="outline" size="sm" disabled={isFetchingNextPage} onClick={() => void fetchNextPage()}>
+                  {isFetchingNextPage ? <Spinner className="h-3.5 w-3.5" /> : null}
                   {t('reader.loadMore')}
                 </Button>
               </div>

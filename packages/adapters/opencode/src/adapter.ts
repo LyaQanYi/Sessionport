@@ -19,7 +19,7 @@ export const opencodeAdapter: AgentAdapter = {
       id,
       dryRun: opts.dryRun === true,
       runCwd: typeof opts.cwd === 'string' ? opts.cwd : undefined,
-      ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+      ...(opencodeHome !== undefined ? { home: opencodeHome } : {}),
     });
     return {
       target: 'opencode',
@@ -35,7 +35,7 @@ export const opencodeAdapter: AgentAdapter = {
       const opencodeHome = typeof opts.home === 'string' ? opts.home : undefined;
       // 目标端不落 JSON 文件（import 后临时文件会清理），通过 export 数消息
       const raw = await exportOpencodeSession(outcome.targetId, {
-        ...(opencodeHome !== undefined ? { env: { XDG_DATA_HOME: opencodeHome } } : {}),
+        ...(opencodeHome !== undefined ? { home: opencodeHome } : {}),
       });
       return countOpencodeTarget(raw);
     } catch {

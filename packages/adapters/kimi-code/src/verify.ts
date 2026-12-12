@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
-import { validateIrBundle } from '@sessionport/core';
+import { isSafePathSegment, validateIrBundle } from '@sessionport/core';
 import type { AdapterWriteOutcome } from '@sessionport/core';
 
 import { readKimiBundle } from './read.ts';
@@ -54,9 +54,14 @@ export async function verifyKimiSession(
 
   const agents = state.agents ?? {};
   const mainId = Object.keys(agents).find((id) => agents[id]?.type === 'main') ?? 'main';
-  const mainWirePath = join(sessionDir, 'agents', mainId, 'wire.jsonl');
-  const wireExists = existsSync(mainWirePath);
-  checks.push({ name: 'main-wire-exists', ok: wireExists, detail: mainWirePath });
+  const mainIdSafe = isSafePathSegment(mainId);
+  const mainWirePath = mainIdSafe ? join(sessionDir, 'agents', mainId, 'wire.jsonl') : '';
+  const wireExists = mainIdSafe && existsSync(mainWirePath);
+  checks.push({
+    name: 'main-wire-exists',
+    ok: wireExists,
+    detail: mainIdSafe ? mainWirePath : '不安全的 agentId: ' + JSON.stringify(mainId),
+  });
 
   let wireLines = 0;
   if (wireExists) {
@@ -78,6 +83,10 @@ export async function verifyKimiSession(
 
   for (const [agentId, info] of Object.entries(agents)) {
     if (agentId === mainId || info?.type !== 'sub') continue;
+    if (!isSafePathSegment(agentId)) {
+      checks.push({ name: 'subagent-wire-' + agentId, ok: false, detail: '不安全的 agentId: ' + JSON.stringify(agentId) });
+      continue;
+    }
     const subWire = join(sessionDir, 'agents', agentId, 'wire.jsonl');
     const subOk = existsSync(subWire);
     checks.push({ name: 'subagent-wire-' + agentId, ok: subOk, detail: subWire });
@@ -125,6 +134,7 @@ export async function countKimiTarget(
     const state = JSON.parse(await readFile(join(sessionDir, 'state.json'), 'utf8')) as KimiState;
     const agents = state.agents ?? {};
     const mainId = Object.keys(agents).find((id) => agents[id]?.type === 'main') ?? 'main';
+    if (!isSafePathSegment(mainId)) return { exists: false, units: 0 };
     const raw = await readFile(join(sessionDir, 'agents', mainId, 'wire.jsonl'), 'utf8');
     return { exists: true, units: parseWireJsonl(raw).lines.length };
   } catch {

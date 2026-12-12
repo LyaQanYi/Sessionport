@@ -223,7 +223,7 @@ pnpm install
 pnpm dev:desktop     # electron-vite 开发（开窗口）
 pnpm build:desktop   # 生产构建 -> apps/desktop/out
 
-# 打包：apps/desktop/release 下的未签名 macOS (.app / dmg / zip) 或 Windows NSIS 安装包 (.exe)
+# 打包：apps/desktop/release 下的 ad-hoc 签名 macOS (.app / dmg / zip) 或未签名 Windows NSIS 安装包 (.exe)
 pnpm dist:desktop
 pnpm dist:desktop:win
 pnpm --dir apps/desktop dist:dir   # 只产出未压缩 .app，更快

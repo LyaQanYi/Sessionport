@@ -10,7 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-import { expandHome } from '@sessionport/core';
+import { assertSafePathSegment, expandHome } from '@sessionport/core';
 
 export interface KimiState {
   id: string;
@@ -143,6 +143,7 @@ export function normalizeKimiSessionId(rawId?: string): string {
   const trimmed = rawId?.trim();
   if (!trimmed) return 'session_' + randomUUID();
   const withoutPrefix = trimmed.startsWith('kimi:') ? trimmed.slice('kimi:'.length) : trimmed;
+  assertSafePathSegment(withoutPrefix, 'sessionId');
   if (withoutPrefix.startsWith('session_') && withoutPrefix.length > 'session_'.length) {
     const rest = withoutPrefix.slice('session_'.length).replace(/[^a-zA-Z0-9._-]+/gu, '-');
     if (rest.length > 0) return 'session_' + rest;
@@ -153,6 +154,7 @@ export function normalizeKimiSessionId(rawId?: string): string {
 
 export function kimiSessionDirPath(cwd: string, sessionId: string, home?: string): string {
   const id = normalizeKimiSessionId(sessionId);
+  assertSafePathSegment(id, 'sessionId');
   return join(kimiHome(home), 'sessions', kimiWorkspaceDirName(cwd), id);
 }
 

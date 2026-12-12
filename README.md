@@ -242,7 +242,7 @@ pnpm install
 pnpm dev:desktop     # electron-vite dev (opens a window)
 pnpm build:desktop   # production bundles -> apps/desktop/out
 
-# distribute: unsigned macOS .app + dmg + zip, or Windows NSIS setup .exe under apps/desktop/release
+# distribute: ad-hoc signed macOS .app + dmg + zip, or unsigned Windows NSIS setup .exe under apps/desktop/release
 pnpm dist:desktop
 pnpm dist:desktop:win
 pnpm --dir apps/desktop dist:dir   # unpacked .app only, faster

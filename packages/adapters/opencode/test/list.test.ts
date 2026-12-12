@@ -66,7 +66,13 @@ test('opencode list: 只读 session 表，按 updatedAt 倒序', async () => {
     });
     db.close();
 
-    const sessions = await listOpencodeSessions({ home });
+    const defaultSessions = await listOpencodeSessions({ home });
+    assert.deepEqual(
+      defaultSessions.map((item) => item.sessionId),
+      ['ses_old0000000000000000000001'],
+    );
+
+    const sessions = await listOpencodeSessions({ home, includeChildren: true });
     assert.equal(sessions.length, 2);
     const [newest, older] = sessions;
     assert.equal(newest!.agent, 'opencode');

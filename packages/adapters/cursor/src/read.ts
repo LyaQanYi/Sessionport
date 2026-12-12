@@ -687,106 +687,7 @@ function loadComposerSession(
   counters.badBubbles += bad.length;
 
   const fallbackAt = msToIso(data.createdAt ?? row.createdAt) ?? new Date(0).toISOString();
-  const events: IrEvent[] = [];
-  const push = (event: IrEventInput): void => {
-    const id = 'cursor:e' + String(events.length + 1).padStart(6, '0');
-    const parentId = events.length === 0 ? null : (events[events.length - 1] as IrEvent).id;
-    events.push({ ...(event as IrEvent), id, parentId });
-  };
-
-  for (const entry of entries) {
-    const bubble = bubbles.get(entry.bubbleId);
-    if (bubble === undefined) continue;
-    const at = eventTime(bubble, entry, fallbackAt);
-    const declaredType = typeof bubble.type === 'number' ? bubble.type : entry.type;
-
-    if (bubble.isDisplayOnly === true) {
-      counters.displayOnly += 1;
-      continue;
-    }
-
-    if (declaredType === BUBBLE_TYPE_HUMAN) {
-      const text = bubbleText(bubble);
-      const parts: IrPart[] = [];
-      if (text.trim().length > 0) parts.push({ type: 'text', text });
-      const images = imageParts(bubble);
-      if (images.length > 0) {
-        parts.push(...images);
-        counters.images += images.length;
-      }
-      if (parts.length === 0) {
-        counters.emptyBubbles += 1;
-        continue;
-      }
-      const event: IrEventInput = { kind: 'message', at, role: 'user', parts };
-      if (bubble.isSimulatedMsg === true) {
-        event.synthetic = true;
-        counters.synthetic += 1;
-      }
-      push(event);
-      counters.attachedContext += attachedContextCount(bubble);
-      continue;
-    }
-
-    if (declaredType === BUBBLE_TYPE_AI) {
-      const thinking = bubbleThinkingText(bubble);
-      if (thinking.trim().length > 0) {
-        counters.reasoning += 1;
-        push({ kind: 'reasoning', at, reasoning: { kind: 'plain', text: thinking } });
-      }
-      const text = bubbleText(bubble);
-      if (text.trim().length > 0) {
-        push({ kind: 'message', at, role: 'assistant', parts: [{ type: 'text', text }] });
-      }
-      const tool = isRecord(bubble.toolFormerData) ? (bubble.toolFormerData as CursorToolFormerData) : undefined;
-      if (tool !== undefined) {
-        const callId =
-          typeof tool.toolCallId === 'string' && tool.toolCallId.length > 0
-            ? tool.toolCallId
-            : 'cursor-tool-' + entry.bubbleId;
-        const extension = toolExtension(tool);
-        const extensionName =
-          extension !== undefined && typeof extension.name === 'string' && extension.name.length > 0
-            ? extension.name
-            : undefined;
-        const name =
-          extensionName ??
-          (typeof tool.name === 'string' && tool.name.length > 0
-            ? tool.name
-            : cursorToolName(typeof tool.tool === 'number' ? tool.tool : -1) ??
-              'cursor_tool_' + String(typeof tool.tool === 'number' ? tool.tool : 'unknown'));
-        counters.toolCalls += 1;
-        push({ kind: 'tool_call', at, callId, name, input: toolCallInput(tool) });
-        const result = toolResultContent(tool);
-        if (result === undefined) {
-          counters.toolResultsMissing += 1;
-        } else {
-          counters.toolResults += 1;
-          push({ kind: 'tool_result', at, callId, content: result.content, isError: result.isError });
-        }
-      }
-      let interpreterCount = 0;
-      if (Array.isArray(bubble.interpreterResults) && bubble.interpreterResults.length > 0) {
-        for (let index = 0; index < bubble.interpreterResults.length; index += 1) {
-          interpreterCount += 1;
-          counters.interpreterResults += 1;
-          push({
-            kind: 'tool_result',
-            at,
-            callId: 'cursor-interp-' + entry.bubbleId + '-' + String(index),
-            content: [{ type: 'json', value: bubble.interpreterResults[index] }],
-          });
-        }
-      }
-      if (thinking.trim().length === 0 && text.trim().length === 0 && tool === undefined && interpreterCount === 0) {
-        counters.emptyBubbles += 1;
-      }
-      continue;
-    }
-
-    const key = 'type:' + String(declaredType);
-    counters.unknownBubbles.set(key, (counters.unknownBubbles.get(key) ?? 0) + 1);
-  }
+  const events = extractBubbleEvents(entries, bubbles, fallbackAt, counters);
 
   appendNotices(notices, counters, header);
   const meta = buildMeta(data, row, header, room, options, events);
@@ -1056,6 +957,116 @@ function appendNotices(notices: IrNotice[], counters: Counters, header: CursorHe
   }
 }
 
+function extractBubbleEvents(
+  entries: CursorConversationHeaderEntry[],
+  bubbles: Map<string, CursorBubble>,
+  fallbackAt: string,
+  counters: Counters,
+): IrEvent[] {
+  const events: IrEvent[] = [];
+  const push = (event: IrEventInput): void => {
+    const id = 'cursor:e' + String(events.length + 1).padStart(6, '0');
+    const parentId = events.length === 0 ? null : (events[events.length - 1] as IrEvent).id;
+    events.push({ ...(event as IrEvent), id, parentId });
+  };
+
+  for (const entry of entries) {
+    const bubble = bubbles.get(entry.bubbleId);
+    if (bubble === undefined) continue;
+    const at = eventTime(bubble, entry, fallbackAt);
+    const declaredType = typeof bubble.type === 'number' ? bubble.type : entry.type;
+
+    if (bubble.isDisplayOnly === true) {
+      counters.displayOnly += 1;
+      continue;
+    }
+
+    if (declaredType === BUBBLE_TYPE_HUMAN) {
+      const text = bubbleText(bubble);
+      const parts: IrPart[] = [];
+      if (text.trim().length > 0) parts.push({ type: 'text', text });
+      const images = imageParts(bubble);
+      if (images.length > 0) {
+        parts.push(...images);
+        counters.images += images.length;
+      }
+      if (parts.length === 0) {
+        counters.emptyBubbles += 1;
+        continue;
+      }
+      const event: IrEventInput = { kind: 'message', at, role: 'user', parts };
+      if (bubble.isSimulatedMsg === true) {
+        event.synthetic = true;
+        counters.synthetic += 1;
+      }
+      push(event);
+      counters.attachedContext += attachedContextCount(bubble);
+      continue;
+    }
+
+    if (declaredType === BUBBLE_TYPE_AI) {
+      const thinking = bubbleThinkingText(bubble);
+      if (thinking.trim().length > 0) {
+        counters.reasoning += 1;
+        push({ kind: 'reasoning', at, reasoning: { kind: 'plain', text: thinking } });
+      }
+      const text = bubbleText(bubble);
+      if (text.trim().length > 0) {
+        push({ kind: 'message', at, role: 'assistant', parts: [{ type: 'text', text }] });
+      }
+      const tool = isRecord(bubble.toolFormerData) ? (bubble.toolFormerData as CursorToolFormerData) : undefined;
+      if (tool !== undefined) {
+        const callId =
+          typeof tool.toolCallId === 'string' && tool.toolCallId.length > 0
+            ? tool.toolCallId
+            : 'cursor-tool-' + entry.bubbleId;
+        const extension = toolExtension(tool);
+        const extensionName =
+          extension !== undefined && typeof extension.name === 'string' && extension.name.length > 0
+            ? extension.name
+            : undefined;
+        const name =
+          extensionName ??
+          (typeof tool.name === 'string' && tool.name.length > 0
+            ? tool.name
+            : cursorToolName(typeof tool.tool === 'number' ? tool.tool : -1) ??
+              'cursor_tool_' + String(typeof tool.tool === 'number' ? tool.tool : 'unknown'));
+        counters.toolCalls += 1;
+        push({ kind: 'tool_call', at, callId, name, input: toolCallInput(tool) });
+        const result = toolResultContent(tool);
+        if (result === undefined) {
+          counters.toolResultsMissing += 1;
+        } else {
+          counters.toolResults += 1;
+          push({ kind: 'tool_result', at, callId, content: result.content, isError: result.isError });
+        }
+      }
+      let interpreterCount = 0;
+      if (Array.isArray(bubble.interpreterResults) && bubble.interpreterResults.length > 0) {
+        for (let index = 0; index < bubble.interpreterResults.length; index += 1) {
+          interpreterCount += 1;
+          counters.interpreterResults += 1;
+          push({
+            kind: 'tool_result',
+            at,
+            callId: 'cursor-interp-' + entry.bubbleId + '-' + String(index),
+            content: [{ type: 'json', value: bubble.interpreterResults[index] }],
+          });
+        }
+      }
+      if (thinking.trim().length === 0 && text.trim().length === 0 && tool === undefined && interpreterCount === 0) {
+        counters.emptyBubbles += 1;
+      }
+      continue;
+    }
+
+    const key = 'type:' + String(declaredType);
+    counters.unknownBubbles.set(key, (counters.unknownBubbles.get(key) ?? 0) + 1);
+  }
+
+  return events;
+}
+
 /** header 缺失时也能读（基于 composerData + bubble 前缀扫描） */
 function loadWithoutHeader(
   db: ReturnType<typeof openCursorDb>,
@@ -1065,43 +1076,15 @@ function loadWithoutHeader(
   options: ReadCursorOptions,
 ): LoadedComposer {
   const data = parseComposerData(db, composerId);
-  const notices: IrNotice[] = [
-    {
-      code: 'cursor.header-missing',
-      message: 'composerHeaders 里没有这一行（可能只存在于旧版 blob），列表里可能不可见',
-      count: 1,
-      severity: 'warning',
-    },
-  ];
+  const notices: IrNotice[] = [];
   const counters = emptyCounters();
   const entries = conversationHeaders(data, db, composerId, counters);
   const ids = entries.map((entry) => entry.bubbleId);
   const { bubbles, missing, bad } = readBubbles(db, composerId, ids);
   counters.missingBubbles += missing.length;
   counters.badBubbles += bad.length;
-  const events: IrEvent[] = [];
-  const push = (event: IrEventInput): void => {
-    const id = 'cursor:e' + String(events.length + 1).padStart(6, '0');
-    const parentId = events.length === 0 ? null : (events[events.length - 1] as IrEvent).id;
-    events.push({ ...(event as IrEvent), id, parentId });
-  };
   const fallbackAt = msToIso(data.createdAt) ?? new Date(0).toISOString();
-  for (const entry of entries) {
-    const bubble = bubbles.get(entry.bubbleId);
-    if (bubble === undefined) continue;
-    const at = eventTime(bubble, entry, fallbackAt);
-    if (bubble.type === BUBBLE_TYPE_HUMAN) {
-      const text = bubbleText(bubble);
-      if (text.trim().length > 0) push({ kind: 'message', at, role: 'user', parts: [{ type: 'text', text }] });
-      continue;
-    }
-    if (bubble.type === BUBBLE_TYPE_AI) {
-      const thinking = bubbleThinkingText(bubble);
-      if (thinking.trim().length > 0) push({ kind: 'reasoning', at, reasoning: { kind: 'plain', text: thinking } });
-      const text = bubbleText(bubble);
-      if (text.trim().length > 0) push({ kind: 'message', at, role: 'assistant', parts: [{ type: 'text', text }] });
-    }
-  }
+  const events = extractBubbleEvents(entries, bubbles, fallbackAt, counters);
   appendNotices(notices, counters, undefined);
   const emptyRow: CursorHeaderRow = {
     composerId,

@@ -1,8 +1,7 @@
-import { readFileSync } from 'node:fs';
-
 import type { AdapterWriteOptions, AdapterWriteOutcome, AgentAdapter } from '@sessionport/core';
 
 import { readCodexSession } from './read.ts';
+import { countCodexTarget } from './verify.ts';
 import { appendCodexDelta, writeCodexSession } from './write.ts';
 
 export const codexAdapter: AgentAdapter = {
@@ -49,11 +48,10 @@ export const codexAdapter: AgentAdapter = {
   },
   async countTarget(outcome, opts) {
     const forcedPath = typeof opts.targetPath === 'string' ? opts.targetPath : undefined;
-    try {
-      const text = readFileSync(forcedPath ?? outcome.paths[0]!, 'utf8');
-      return { exists: true, units: text.split('\n').filter((line) => line.trim().length > 0).length };
-    } catch {
+    const targetPath = forcedPath ?? outcome.paths[0];
+    if (typeof targetPath !== 'string' || targetPath.length === 0) {
       return { exists: false, units: 0 };
     }
+    return countCodexTarget(targetPath);
   },
 };
