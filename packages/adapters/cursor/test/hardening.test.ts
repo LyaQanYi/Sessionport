@@ -258,3 +258,80 @@ test('P1-2: Cursor 覆盖超过 1 MiB 的旧气泡时完整无损备份，且 re
   }
 });
 
+test('P1-1: Cursor 覆盖仅存在于旧会话中的 BLOB (Uint8Array) 气泡时完整备份，还原后字节与 typeof(value) 保持 blob', async () => {
+  const fixture = createCursorFixture({ composers: [] });
+  const cid = '55555555-5555-4555-8555-555555555555';
+  const backupDir = join(fixture.home, 'backups');
+  const blobKey = 'bubbleId:' + cid + ':old-blob-only';
+  const rawBlob = new Uint8Array([0x00, 0xde, 0xad, 0xbe, 0xef, 0x80, 0xff, 0x01]);
+  try {
+    const v1 = makeIrBundle(
+      [
+        userMessage('v1-q', new Date(BASE_MS).toISOString()),
+        assistantMessage('v1-a', new Date(BASE_MS + 1000).toISOString()),
+      ],
+      { cwd: fixture.cwd, title: 'blob-v1' },
+    );
+    await writeCursorSession(v1, { home: fixture.home, composerId: cid, backupDir });
+
+    // 手动写入一个仅存在于旧会话中的非 UTF-8 原始 BLOB 气泡（node:sqlite 读回为普通 Uint8Array）
+    const db = openCursorDb(fixture.dbPath);
+    try {
+      db.prepare('INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)').run(blobKey, rawBlob);
+      const before = db
+        .prepare('SELECT typeof(value) AS t, value FROM cursorDiskKV WHERE key = ?')
+        .get(blobKey) as { t?: string; value?: Uint8Array };
+      assert.equal(before.t, 'blob');
+      assert.ok(before.value instanceof Uint8Array);
+      assert.equal(Buffer.isBuffer(before.value), false, 'node:sqlite 应返回普通 Uint8Array');
+    } finally {
+      closeCursorDb(db);
+    }
+
+    // 覆盖为新会话（新计划中不包含 old-blob-only，前缀删除会移除它）
+    const v2 = makeIrBundle(
+      [userMessage('v2-only', new Date(BASE_MS + 5000).toISOString())],
+      { cwd: fixture.cwd, title: 'blob-v2' },
+    );
+    const overwriteRes = await writeCursorSession(v2, {
+      home: fixture.home,
+      composerId: cid,
+      backupDir,
+      allowOverwrite: true,
+    });
+    assert.ok(overwriteRes.backupPath);
+
+    // 确认覆写阶段旧 BLOB 已被清理，且备份 JSON 中以 blob + base64 无损保存
+    const dbAfterOverwrite = openCursorDb(fixture.dbPath, { readOnly: true });
+    try {
+      const gone = dbAfterOverwrite.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(blobKey);
+      assert.equal(gone, undefined);
+    } finally {
+      closeCursorDb(dbAfterOverwrite);
+    }
+    const backupJson = JSON.parse(readFileSync(overwriteRes.backupPath!, 'utf8')) as {
+      existing: Record<string, { valueType?: string; valueBase64?: string; bytes?: number }>;
+    };
+    assert.equal(backupJson.existing[blobKey]?.valueType, 'blob');
+    assert.equal(backupJson.existing[blobKey]?.bytes, rawBlob.byteLength);
+
+    // 还原备份，断言字节与 SQLite typeof(value) === 'blob' 均完全一致
+    restoreCursorBackup(overwriteRes.backupPath!);
+    const dbAfterRestore = openCursorDb(fixture.dbPath, { readOnly: true });
+    try {
+      const restored = dbAfterRestore
+        .prepare('SELECT typeof(value) AS t, value FROM cursorDiskKV WHERE key = ?')
+        .get(blobKey) as { t?: string; value?: Uint8Array } | undefined;
+      assert.ok(restored, '旧 BLOB 气泡必须被还原');
+      assert.equal(restored.t, 'blob', 'SQLite 存储类型必须保持为 blob');
+      assert.ok(restored.value instanceof Uint8Array);
+      assert.deepEqual(Array.from(restored.value), Array.from(rawBlob));
+    } finally {
+      closeCursorDb(dbAfterRestore);
+    }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+

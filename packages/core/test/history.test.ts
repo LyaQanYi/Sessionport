@@ -403,22 +403,40 @@ test('H-9 history: 非 LIFO 撤销 Op A 不抹除较新的 Op B registry 记录�
       },
       stateHome,
     );
-    hC.finalize({ actualPaths: [fileB], registryDeltas: [mutC.delta] });
+    const recC = hC.finalize({ actualPaths: [fileB], registryDeltas: [mutC.delta] });
 
-    const undoB = await applyUndo(recB, { stateHome });
-    assert.ok(undoB.caveats.some((c) => c.includes('已被较新操作修改')));
-    assert.equal(existsSync(fileB), true, '撤销较旧 Op B 时绝不能删除较新 Op C 写入的 fileB');
+    // 先撤销较旧的 Op B -> 存在冲突，必须整笔拒绝、保留 C 的文件与登记、且不标记 recB.undoneAt
+    await assert.rejects(() => applyUndo(recB, { stateHome }), /存在较新操作冲突/);
+    assert.equal(existsSync(fileB), true, '拒绝撤销 Op B 时绝不能删除较新 Op C 写入的 fileB');
     assert.equal(readFileSync(fileB, 'utf8'), '{"b":2,"from":"C"}\n', 'Op C 写入的文件内容必须保持完好');
-    assert.equal(undoB.deletedFiles.includes(fileB), false);
-    const afterUndoB = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
-    assert.equal(afterUndoB.refs.length, 1);
-    assert.equal(afterUndoB.refs[0]!.targetId, 'tb-v2');
+    assert.equal(loadHistoryRecord(recB.id, stateHome)?.undoneAt, undefined, '被拒绝的 Op B 必须保持未撤销状态');
+    const afterRejectB = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(afterRejectB.refs.length, 1);
+    assert.equal(afterRejectB.refs[0]!.targetId, 'tb-v2');
+
+    // 先撤销较新的 Op C（恢复到 Op B 写入的状态）-> 再撤销 Op B 必须成功并清理 fileB 与 registry
+    const undoC = await applyUndo(recC, { stateHome });
+    assert.equal(undoC.restoredFiles.includes(fileB), true);
+    assert.equal(readFileSync(fileB, 'utf8'), '{"b":1}\n');
+    const regAfterUndoC = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceKey: string; targetId: string }> };
+    assert.equal(regAfterUndoC.refs.length, 1);
+    assert.equal(regAfterUndoC.refs[0]!.targetId, 'tb');
+
+    const freshRecB = loadHistoryRecord(recB.id, stateHome)!;
+    assert.equal(freshRecB.undoneAt, undefined);
+    const undoB = await applyUndo(freshRecB, { stateHome });
+    assert.equal(undoB.deletedFiles.includes(fileB), true);
+    assert.equal(existsSync(fileB), false);
+    assert.equal(undoB.registryRestored, true);
+    assert.equal(undoB.registryDeleted, false);
+    const regAfterUndoB = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: unknown[] };
+    assert.equal(regAfterUndoB.refs.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('P1-1 & P1-5: 并发 mutateRegistryRef 不互相覆盖，且非顺序撤销较旧 Cursor 操作跳过 restoreCursor', async () => {
+test('P1-1 & P1-5 & P2-3: 并发 mutateRegistryRef 不互相覆盖，且较旧 Cursor 冲突撤销先拒绝、撤销新操作后再成功', async () => {
   const dir = makeTempDir('sessionport-p1-1-5-');
   const stateHome = join(dir, 'state');
   const dbPath = join(dir, 'state.vscdb');
@@ -460,7 +478,7 @@ test('P1-1 & P1-5: 并发 mutateRegistryRef 不互相覆盖，且非顺序撤销
     assert.equal(m2.delta.previousEntry, undefined);
     assert.equal(m2.registry.refs.length, 2);
 
-    // P1-1：两次 Cursor 操作修改同一 composer，撤销较旧操作时必须跳过 restoreCursor 回调
+    // P1-1 & P2-3：两次 Cursor 操作修改同一 composer，先撤销较旧操作必须拒绝且不调用 restoreCursor；撤销 C2 后再撤销 C1 应成功
     const c1 = beginBackup({
       stateHome,
       action: 'sync',
@@ -512,21 +530,43 @@ test('P1-1 & P1-5: 并发 mutateRegistryRef 不互相覆盖，且非顺序撤销
       },
       stateHome,
     );
-    c2.finalize({
+    const recC2 = c2.finalize({
       cursor: { dbPath, composerId: 'comp-1', backupPath: backup2 },
       registryDeltas: [mc2.delta],
     });
 
-    let restoredCalled = false;
-    const undoC1 = await applyUndo(recC1, {
+    const restoredPaths: string[] = [];
+    await assert.rejects(
+      () =>
+        applyUndo(recC1, {
+          stateHome,
+          restoreCursor: (p) => {
+            restoredPaths.push(p);
+          },
+        }),
+      /存在较新操作冲突/,
+    );
+    assert.equal(restoredPaths.length, 0, '存在较新 Cursor 操作时撤销旧操作不得调用 restoreCursor');
+    assert.equal(loadHistoryRecord(recC1.id, stateHome)?.undoneAt, undefined);
+
+    // 撤销 C2 后，再次撤销 C1 应成功调用 restoreCursor(backup1)
+    const undoC2 = await applyUndo(recC2, {
       stateHome,
-      restoreCursor: () => {
-        restoredCalled = true;
+      restoreCursor: (p) => {
+        restoredPaths.push(p);
       },
     });
-    assert.equal(restoredCalled, false, '存在较新 Cursor 操作时撤销旧操作不得调用 restoreCursor');
-    assert.equal(undoC1.cursorRestored, false);
-    assert.ok(undoC1.caveats.some((c) => c.includes('Cursor 会话 comp-1 已被较新操作修改')));
+    assert.equal(undoC2.cursorRestored, true);
+    assert.deepEqual(restoredPaths, [backup2]);
+
+    const undoC1 = await applyUndo(loadHistoryRecord(recC1.id, stateHome)!, {
+      stateHome,
+      restoreCursor: (p) => {
+        restoredPaths.push(p);
+      },
+    });
+    assert.equal(undoC1.cursorRestored, true);
+    assert.deepEqual(restoredPaths, [backup2, backup1]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

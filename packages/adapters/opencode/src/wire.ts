@@ -236,14 +236,20 @@ export function opencodeDbPath(explicit?: string): string {
   return join(opencodeDataDir(), 'opencode.db');
 }
 
+export interface OpencodeHomePaths {
+  dbPath: string;
+  dataDir: string;
+  xdgDataHome?: string;
+}
+
 /**
- * 统一 `--home` 语义：
- * - 传入 `.db` 文件路径 -> OPENCODE_DB=<file>, OPENCODE_DATA_DIR=<dirname>
- * - 传入目录 `/foo` -> 与 list.ts 对齐，默认定位 `/foo/opencode.db`（OPENCODE_DB + OPENCODE_DATA_DIR）；
- *   若目录本身名为 `opencode`（如 `/xdg/opencode`），同步设置 XDG_DATA_HOME=<dirname> 以兼容只读 XDG 的子命令。
+ * 统一解析 `--home` 对应的 OpenCode 数据库与数据目录（供 list / read / write / verify 共用）：
+ * - 传入 `.db` 文件或既有常规文件 -> 直接定位该文件；
+ * - 传入目录 `/foo`：若 `/foo/opencode.db` 存在则用直接布局；
+ *   若仅 `/foo/opencode/opencode.db` 存在则兼容 XDG 嵌套布局（`dataDir=/foo/opencode`, `XDG_DATA_HOME=/foo`）；
+ *   若均不存在则默认采用 `/foo/opencode.db`（目录名为 `opencode` 时附带 `XDG_DATA_HOME=<dirname>`）。
  */
-export function opencodeHomeEnv(home?: string): Record<string, string> {
-  if (typeof home !== 'string' || home.trim().length === 0) return {};
+export function resolveOpencodeHomePaths(home: string): OpencodeHomePaths {
   const resolved = resolve(expandHome(home.trim()));
   let isDbFile = resolved.endsWith('.db');
   if (!isDbFile) {
@@ -256,16 +262,45 @@ export function opencodeHomeEnv(home?: string): Record<string, string> {
   if (isDbFile) {
     const dir = dirname(resolved);
     return {
-      OPENCODE_DB: resolved,
-      OPENCODE_DATA_DIR: dir,
-      ...(basename(dir).toLowerCase() === 'opencode' ? { XDG_DATA_HOME: dirname(dir) } : {}),
+      dbPath: resolved,
+      dataDir: dir,
+      ...(basename(dir).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(dir) } : {}),
     };
   }
-  const dbPath = join(resolved, 'opencode.db');
+  const directDb = join(resolved, 'opencode.db');
+  if (existsSync(directDb)) {
+    return {
+      dbPath: directDb,
+      dataDir: resolved,
+      ...(basename(resolved).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(resolved) } : {}),
+    };
+  }
+  const nestedDir = join(resolved, 'opencode');
+  const nestedDb = join(nestedDir, 'opencode.db');
+  if (existsSync(nestedDb)) {
+    return {
+      dbPath: nestedDb,
+      dataDir: nestedDir,
+      xdgDataHome: resolved,
+    };
+  }
   return {
-    OPENCODE_DB: dbPath,
-    OPENCODE_DATA_DIR: resolved,
-    ...(basename(resolved).toLowerCase() === 'opencode' ? { XDG_DATA_HOME: dirname(resolved) } : {}),
+    dbPath: directDb,
+    dataDir: resolved,
+    ...(basename(resolved).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(resolved) } : {}),
+  };
+}
+
+/**
+ * 统一 `--home` 环境变量映射，与 `resolveOpencodeHomePaths` / `list.ts` 保持完全一致。
+ */
+export function opencodeHomeEnv(home?: string): Record<string, string> {
+  if (typeof home !== 'string' || home.trim().length === 0) return {};
+  const paths = resolveOpencodeHomePaths(home);
+  return {
+    OPENCODE_DB: paths.dbPath,
+    OPENCODE_DATA_DIR: paths.dataDir,
+    ...(paths.xdgDataHome !== undefined ? { XDG_DATA_HOME: paths.xdgDataHome } : {}),
   };
 }
 

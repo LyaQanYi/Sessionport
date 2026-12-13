@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  fchmodSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -12,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { mkdir, open as openAsync, rename as renameAsync, unlink as unlinkAsync } from 'node:fs/promises';
+import { mkdir, open as openAsync, rename as renameAsync, stat as statAsync, unlink as unlinkAsync } from 'node:fs/promises';
 import { basename, delimiter, dirname, join } from 'node:path';
 
 import { toAbsolute } from './paths.ts';
@@ -22,6 +23,7 @@ const RENAME_BACKOFF_MS = [10, 20, 40, 80, 120];
 const DEFAULT_READ_HEAD_BYTES = 64 * 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const DEFAULT_LOCK_STALE_MS = 30_000;
+const PRIVATE_FILE_MODE = 0o600;
 
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
@@ -47,18 +49,42 @@ function makeTempFilePath(filePath: string): string {
   return join(dir, '.' + name + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex'));
 }
 
+function existingPosixModeSync(target: string): number | undefined {
+  if (process.platform === 'win32') return undefined;
+  try {
+    return statSync(target).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
+async function existingPosixModeAsync(target: string): Promise<number | undefined> {
+  if (process.platform === 'win32') return undefined;
+  try {
+    return (await statAsync(target)).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * 原子写入文件（同步）：在同目录创建随机临时文件 -> 写入并尽量 fsync -> 重命名覆盖目标。
+ * 原子写入文件（同步）：在同目录以 0600 权限创建随机临时文件 -> 若目标已存在则保留原 POSIX 权限 ->
+ * 写入并尽量 fsync -> 重命名覆盖目标。
  * Windows 下遇到杀软/索引占用导致的 EPERM/EBUSY/EACCES 时短暂退避重试；失败时自动清理临时文件。
  */
 export function writeFileAtomic(filePath: string, data: string | Uint8Array): void {
   const target = toAbsolute(filePath);
   mkdirSync(dirname(target), { recursive: true });
+  const preservedMode = existingPosixModeSync(target);
   const tmpPath = makeTempFilePath(target);
   let fd: number | undefined;
   try {
-    fd = openSync(tmpPath, 'wx');
+    fd = openSync(tmpPath, 'wx', PRIVATE_FILE_MODE);
     writeFileSync(fd, data);
+    if (process.platform !== 'win32') {
+      const desiredMode = preservedMode ?? PRIVATE_FILE_MODE;
+      fchmodSync(fd, desiredMode);
+    }
     try {
       fsyncSync(fd);
     } catch (err) {
@@ -100,15 +126,20 @@ export function writeFileAtomic(filePath: string, data: string | Uint8Array): vo
   }
 }
 
-/** 原子写入文件（异步）：与 writeFileAtomic 语义一致 */
+/** 原子写入文件（异步）：与 writeFileAtomic 语义一致（默认 0600，覆盖时保留既有 POSIX 权限） */
 export async function writeFileAtomicAsync(filePath: string, data: string | Uint8Array): Promise<void> {
   const target = toAbsolute(filePath);
   await mkdir(dirname(target), { recursive: true });
+  const preservedMode = await existingPosixModeAsync(target);
   const tmpPath = makeTempFilePath(target);
   let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
   try {
-    handle = await openAsync(tmpPath, 'wx');
+    handle = await openAsync(tmpPath, 'wx', PRIVATE_FILE_MODE);
     await handle.writeFile(data);
+    if (process.platform !== 'win32') {
+      const desiredMode = preservedMode ?? PRIVATE_FILE_MODE;
+      await handle.chmod(desiredMode);
+    }
     try {
       await handle.sync();
     } catch (err) {
@@ -151,13 +182,32 @@ export async function writeFileAtomicAsync(filePath: string, data: string | Uint
 }
 
 export interface StateLockOptions {
-  /** 获取锁的最大等待毫秒数（默认 10_000） */
+  /** 获取锁的最大等待毫秒数（默认 10_000，可由 SESSIONPORT_LOCK_TIMEOUT_MS 覆盖） */
   timeoutMs?: number;
-  /** 锁文件判定为过期陈旧锁的毫秒数（默认 30_000） */
+  /** 锁文件在无法解析持锁 PID 时判定为陈旧锁的毫秒数（默认 30_000） */
   staleMs?: number;
 }
 
 const heldStateLocks = new Map<string, number>();
+
+interface LockPayload {
+  pid?: unknown;
+  token?: unknown;
+  createdAt?: unknown;
+}
+
+function readLockPayload(lockPath: string): LockPayload | undefined {
+  try {
+    const raw = readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as LockPayload;
+    }
+  } catch {
+    // 锁文件可能正在写入、已被移除或损坏
+  }
+  return undefined;
+}
 
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -179,19 +229,17 @@ function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
     return true;
   }
   const ageMs = Date.now() - stat.mtimeMs;
-  if (ageMs >= staleMs) {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore race
+  const parsed = readLockPayload(lockPath);
+
+  if (parsed !== undefined && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+    // 只要持锁进程仍然存活，即使锁龄超过 staleMs 也绝不强行抢锁，防止双进程同时进入临界区
+    if (isProcessAlive(parsed.pid)) {
+      return false;
     }
-    return true;
-  }
-  if (ageMs >= 50) {
-    try {
-      const raw = readFileSync(lockPath, 'utf8');
-      const parsed = JSON.parse(raw) as { pid?: unknown };
-      if (typeof parsed.pid === 'number' && !isProcessAlive(parsed.pid)) {
+    // 持锁进程已退出（且避开刚创建未写完的极短窗口）：再次校验后安全回收
+    if (ageMs >= 50) {
+      const recheck = readLockPayload(lockPath);
+      if (recheck !== undefined && recheck.pid === parsed.pid && recheck.token === parsed.token) {
         try {
           unlinkSync(lockPath);
         } catch {
@@ -199,15 +247,44 @@ function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
         }
         return true;
       }
-    } catch {
-      // 文件刚创建尚未写完或已被移除，等待下一次轮询
     }
+    return false;
+  }
+
+  // 仅当锁文件内容损坏/不可解析（如异常掉电留下的空文件）且持续超过 staleMs 时才回收
+  if (ageMs >= staleMs) {
+    const recheck = readLockPayload(lockPath);
+    if (
+      recheck !== undefined &&
+      typeof recheck.pid === 'number' &&
+      Number.isInteger(recheck.pid) &&
+      recheck.pid > 0 &&
+      isProcessAlive(recheck.pid)
+    ) {
+      return false;
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore race
+    }
+    return true;
   }
   return false;
 }
 
+function defaultLockTimeoutMs(): number {
+  const raw = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  if (raw !== undefined && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+  }
+  return DEFAULT_LOCK_TIMEOUT_MS;
+}
+
 /**
- * 跨进程状态目录互斥锁（基于 O_EXCL 锁文件，支持同进程可重入与陈旧锁清理）。
+ * 跨进程状态目录互斥锁（基于 O_EXCL 锁文件 + 随机所有权 token，支持同进程可重入、
+ * 仅回收已确认失效持有者的陈旧锁，并在释放时严格校验所有权）。
  */
 export function withStateLock<T>(stateHome: string, fn: () => T, options: StateLockOptions = {}): T {
   const homeDir = toAbsolute(stateHome);
@@ -224,15 +301,16 @@ export function withStateLock<T>(stateHome: string, fn: () => T, options: StateL
     }
   }
 
-  const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+  const timeoutMs = Math.max(0, options.timeoutMs ?? defaultLockTimeoutMs());
   const staleMs = Math.max(100, options.staleMs ?? DEFAULT_LOCK_STALE_MS);
   const deadline = Date.now() + timeoutMs;
+  const ownerToken = randomBytes(12).toString('hex');
 
   while (true) {
     let fd: number | undefined;
     try {
-      fd = openSync(lockPath, 'wx');
-      const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + '\n';
+      fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
+      const payload = JSON.stringify({ pid: process.pid, token: ownerToken, createdAt: Date.now() }) + '\n';
       writeFileSync(fd, payload, 'utf8');
       closeSync(fd);
       fd = undefined;
@@ -260,10 +338,14 @@ export function withStateLock<T>(stateHome: string, fn: () => T, options: StateL
     return fn();
   } finally {
     heldStateLocks.delete(lockPath);
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore if already removed
+    // 释放前核对锁文件所有权（pid + token），绝不误删其他新持有者的锁
+    const current = readLockPayload(lockPath);
+    if (current !== undefined && current.pid === process.pid && current.token === ownerToken) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore if already removed
+      }
     }
   }
 }

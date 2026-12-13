@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { IR_VERSION } from '@sessionport/core';
@@ -9,9 +10,11 @@ import type { IrBundle } from '@sessionport/core';
 
 import {
   exportToBundle,
+  listOpencodeSessions,
   OPENCODE_CAPS,
   opencodeHomeEnv,
   opencodeSpawnTarget,
+  resolveOpencodeHomePaths,
   resumeSmokeOpencode,
   verifyOpencodeSession,
   writeOpencodeSession,
@@ -181,4 +184,49 @@ exit 1
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-4: 仅存在嵌套 <home>/opencode/opencode.db 时 list、opencodeHomeEnv 与 verify 解析同一库路径', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-oc-p2-4-'));
+  try {
+    const nestedDir = join(dir, 'opencode');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedDb = join(nestedDir, 'opencode.db');
+    const db = new DatabaseSync(nestedDb);
+    try {
+      db.exec(`
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY,
+          title TEXT,
+          directory TEXT,
+          time_created INTEGER,
+          time_updated INTEGER,
+          parent_id TEXT,
+          time_archived INTEGER
+        );
+      `);
+      db.prepare(
+        'INSERT INTO session_v2 (id, title, directory, time_created, time_updated, parent_id, time_archived) VALUES (?, ?, ?, ?, ?, NULL, NULL)',
+      ).run('ses_nested000000000000000001', 'Nested DB Session', '/tmp/proj', 1700000000000, 1700000001000);
+    } finally {
+      db.close();
+    }
+
+    const listed = await listOpencodeSessions({ home: dir });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]!.sessionId, 'ses_nested000000000000000001');
+
+    const paths = resolveOpencodeHomePaths(dir);
+    assert.equal(paths.dbPath, nestedDb);
+    assert.equal(paths.dataDir, nestedDir);
+    assert.equal(paths.xdgDataHome, dir);
+
+    const env = opencodeHomeEnv(dir);
+    assert.equal(env.OPENCODE_DB, nestedDb);
+    assert.equal(env.OPENCODE_DATA_DIR, nestedDir);
+    assert.equal(env.XDG_DATA_HOME, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

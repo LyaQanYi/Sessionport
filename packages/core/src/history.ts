@@ -628,17 +628,15 @@ export async function applyUndo(
     }
   }
 
-  // 在触碰任何磁盘文件或 Cursor DB 之前，先检查 registry 与较新未撤销历史记录中的冲突，
-  // 防止非 LIFO 撤销覆盖或删除较新操作写入的会话文件/Cursor 记录。
-  const conflictedPaths = new Set<string>();
-  const conflictedCursors = new Set<string>();
+  // 在触碰任何磁盘文件、registry 或 Cursor DB 之前，统一检查与较新操作的冲突；
+  // 一旦存在冲突，整笔拒绝撤销且不写入 undoneAt，以便用户先撤销较新操作后仍可完整撤销本操作。
+  const conflictDetails: string[] = [];
   const cursorConflictKey = (dbPath: string, composerId: string): string => resolve(dbPath) + '\0' + composerId;
 
   const stateHome = sessionportHome(opts.stateHome);
   const regFile = join(stateHome, 'registry.json');
   if (record.registry !== undefined && Array.isArray(record.registry.deltas)) {
     const liveRegistry = withStateLock(stateHome, () => (existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry()));
-    const singleDeltaRecord = record.registry.deltas.length === 1 && record.batch === undefined;
     for (const delta of record.registry.deltas) {
       const currentEntry = findRef(liveRegistry, delta.sourceKey, delta.target);
       if (
@@ -646,30 +644,11 @@ export async function applyUndo(
         currentEntry !== undefined &&
         JSON.stringify(currentEntry) !== JSON.stringify(delta.newEntry)
       ) {
-        if (currentEntry.targetPath) conflictedPaths.add(resolve(currentEntry.targetPath));
-        if (delta.newEntry.targetPath) conflictedPaths.add(resolve(delta.newEntry.targetPath));
-        if (currentEntry.sourcePath) conflictedPaths.add(resolve(currentEntry.sourcePath));
-        if (delta.newEntry.sourcePath) conflictedPaths.add(resolve(delta.newEntry.sourcePath));
-        if (record.batch !== undefined) {
-          for (const item of record.batch.items) {
-            if (item.sourceKey === delta.sourceKey) {
-              for (const p of item.paths) conflictedPaths.add(resolve(p));
-            }
-          }
-        } else if (singleDeltaRecord) {
-          for (const f of record.files) conflictedPaths.add(resolve(f.path));
-        }
-        if (currentEntry.target === 'cursor' && currentEntry.targetPath) {
-          conflictedCursors.add(cursorConflictKey(currentEntry.targetPath, currentEntry.targetId));
-        }
-        if (delta.newEntry.target === 'cursor' && delta.newEntry.targetPath) {
-          conflictedCursors.add(cursorConflictKey(delta.newEntry.targetPath, delta.newEntry.targetId));
-        }
+        conflictDetails.push(`registry 记录 ${delta.sourceKey} -> ${delta.target} 已被较新操作修改`);
       }
     }
   }
 
-  // 同时检查更晚发生且尚未撤销的历史操作，防止无 registry（如裸 push/import）或共用文件时误删较新数据
   const recordFileSet = new Set(record.files.map((f) => resolve(f.path)));
   const recordCursorEntries =
     record.cursorBackups && record.cursorBackups.length > 0
@@ -686,7 +665,7 @@ export async function applyUndo(
     for (const f of other.files) {
       const abs = resolve(f.path);
       if (recordFileSet.has(abs)) {
-        conflictedPaths.add(abs);
+        conflictDetails.push(`文件 ${f.path} 已被较新操作 ${other.id} 修改`);
       }
     }
     const otherCursors =
@@ -698,9 +677,18 @@ export async function applyUndo(
     for (const c of otherCursors) {
       const key = cursorConflictKey(c.dbPath, c.composerId);
       if (recordCursorKeySet.has(key)) {
-        conflictedCursors.add(key);
+        conflictDetails.push(`Cursor 会话 ${c.composerId} 已被较新操作 ${other.id} 修改`);
       }
     }
+  }
+
+  if (conflictDetails.length > 0) {
+    throw new Error(
+      '撤销操作 ' +
+        record.id +
+        ' 存在较新操作冲突，已中止以保留较新数据并保持本记录可再次撤销（请先撤销较新操作后重试）: ' +
+        dedupeStrings(conflictDetails).join('；'),
+    );
   }
 
   const restoredFiles: string[] = [];
@@ -709,10 +697,6 @@ export async function applyUndo(
 
   for (const file of record.files) {
     if (!file.existed) continue;
-    if (conflictedPaths.has(resolve(file.path))) {
-      caveats.push(`文件 ${file.path} 已被较新操作修改，撤销时跳过恢复以保留较新会话数据`);
-      continue;
-    }
     const backupFile = join(filesDir, file.backupFile!);
     copyFileAtomic(backupFile, file.path);
     restoredFiles.push(file.path);
@@ -720,10 +704,6 @@ export async function applyUndo(
   // 逆序删除新建文件，确保嵌套子文件先删、父空目录可顺利清理
   for (const file of [...record.files].reverse()) {
     if (file.existed) continue;
-    if (conflictedPaths.has(resolve(file.path))) {
-      caveats.push(`文件 ${file.path} 已被较新操作复用或修改，撤销时跳过删除以保留较新会话数据`);
-      continue;
-    }
     if (existsSync(file.path)) {
       unlinkSync(file.path);
       deletedFiles.push(file.path);
@@ -791,22 +771,13 @@ export async function applyUndo(
       typeof entry.backupPath === 'string' && entry.backupPath.length > 0,
   );
   if (cursorBackupEntries.length > 0) {
-    const safeCursorEntries = cursorBackupEntries.filter((entry) => {
-      if (conflictedCursors.has(cursorConflictKey(entry.dbPath, entry.composerId))) {
-        caveats.push(`Cursor 会话 ${entry.composerId} 已被较新操作修改，撤销时跳过回滚以保留较新数据`);
-        return false;
+    if (opts.restoreCursor) {
+      for (const entry of [...cursorBackupEntries].reverse()) {
+        await opts.restoreCursor(entry.backupPath);
       }
-      return true;
-    });
-    if (safeCursorEntries.length > 0) {
-      if (opts.restoreCursor) {
-        for (const entry of [...safeCursorEntries].reverse()) {
-          await opts.restoreCursor(entry.backupPath);
-        }
-        cursorRestored = true;
-      } else {
-        caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + safeCursorEntries.map((e) => e.backupPath).join(', '));
-      }
+      cursorRestored = true;
+    } else {
+      caveats.push('未提供 Cursor 回滚回调，仅记录 backupPath: ' + cursorBackupEntries.map((e) => e.backupPath).join(', '));
     }
   }
 

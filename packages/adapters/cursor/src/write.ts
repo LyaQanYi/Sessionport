@@ -1096,10 +1096,58 @@ function byteLength(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
+interface CursorBackupKvEntry {
+  bytes: number;
+  valueType?: 'text' | 'blob' | 'null';
+  value?: string;
+  valueBase64?: string;
+  truncated?: boolean;
+}
+
 interface ExistingKeys {
   existingKeys: string[];
-  existing: Record<string, { bytes: number; value?: string; truncated?: boolean }>;
+  existing: Record<string, CursorBackupKvEntry>;
   existingHeaderRow?: CursorHeaderRow;
+}
+
+function encodeSqliteKvValueForBackup(key: string, raw: unknown, sqlType: unknown): CursorBackupKvEntry {
+  if (raw === null || sqlType === 'null') {
+    return { bytes: 0, valueType: 'null' };
+  }
+  if (typeof raw === 'string') {
+    return { bytes: byteLength(raw), valueType: 'text', value: raw };
+  }
+  if (raw instanceof Uint8Array) {
+    const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    return {
+      bytes: buf.byteLength,
+      valueType: 'blob',
+      valueBase64: buf.toString('base64'),
+    };
+  }
+  throw new Error(
+    'Cursor 覆盖前备份失败：既有键 ' +
+      key +
+      ' 的 SQLite 值类型不受无损备份支持（typeof=' +
+      String(sqlType ?? typeof raw) +
+      '），已中止写入以避免原数据无法恢复',
+  );
+}
+
+function decodeBackupKvValueForRestore(key: string, entry: CursorBackupKvEntry): string | Buffer | null {
+  if (entry.valueType === 'blob') {
+    if (typeof entry.valueBase64 !== 'string') {
+      throw new Error('Cursor 备份里的 BLOB 旧值缺少 valueBase64，拒绝部分还原: ' + key);
+    }
+    return Buffer.from(entry.valueBase64, 'base64');
+  }
+  if (entry.valueType === 'null') {
+    return null;
+  }
+  if (typeof entry.value === 'string') {
+    return entry.value;
+  }
+  throw new Error('Cursor 备份里的旧值格式无效，拒绝部分还原: ' + key);
 }
 
 function inspectPlannedKeys(dbPath: string, composerId: string, kvKeys: string[]): ExistingKeys {
@@ -1111,32 +1159,39 @@ function inspectPlannedKeys(dbPath: string, composerId: string, kvKeys: string[]
     const headerRow = tableExists(db, HEADER_TABLE) ? readHeaderRow(db, composerId) : undefined;
     if (headerRow !== undefined) {
       existingKeys.push(HEADER_TABLE + ':' + composerId);
-      existing[HEADER_TABLE + ':' + composerId] = { bytes: byteLength(headerRow.value), value: headerRow.value };
+      existing[HEADER_TABLE + ':' + composerId] = {
+        bytes: byteLength(headerRow.value),
+        valueType: 'text',
+        value: headerRow.value,
+      };
       existingHeaderRow = headerRow;
     }
     const seen = new Set<string>();
+    const hasKvTable = tableExists(db, 'cursorDiskKV');
+    const selectOneKv = hasKvTable
+      ? db.prepare('SELECT value, typeof(value) AS valueType FROM cursorDiskKV WHERE key = ?')
+      : undefined;
     for (const key of kvKeys) {
       if (seen.has(key)) continue;
       seen.add(key);
-      const value = readDiskKvValue(db, key);
-      if (value === undefined) continue;
+      if (selectOneKv === undefined) continue;
+      const row = selectOneKv.get(key) as { value?: unknown; valueType?: unknown } | undefined;
+      if (row === undefined) continue;
       existingKeys.push(key);
-      existing[key] = { bytes: byteLength(value), value };
+      existing[key] = encodeSqliteKvValueForBackup(key, row.value, row.valueType);
     }
-    // 同时检查既有 bubbleId:<composerId>:*，以便 allowOverwrite 删除旧气泡时仍可完整备份与回滚
-    if (tableExists(db, 'cursorDiskKV')) {
+    // 同时检查既有 bubbleId:<composerId>:*，以便 allowOverwrite 删除旧气泡时仍可完整备份与回滚（含 BLOB/Uint8Array）
+    if (hasKvTable) {
       const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
       const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
       const staleRows = db
-        .prepare('SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?')
-        .all(bubblePrefix, bubbleUpper) as Array<{ key?: unknown; value?: unknown }>;
+        .prepare('SELECT key, value, typeof(value) AS valueType FROM cursorDiskKV WHERE key >= ? AND key < ?')
+        .all(bubblePrefix, bubbleUpper) as Array<{ key?: unknown; value?: unknown; valueType?: unknown }>;
       for (const row of staleRows) {
         if (typeof row.key !== 'string' || seen.has(row.key)) continue;
         seen.add(row.key);
-        const rawValue = typeof row.value === 'string' ? row.value : Buffer.isBuffer(row.value) ? row.value.toString('utf8') : undefined;
-        if (rawValue === undefined) continue;
         existingKeys.push(row.key);
-        existing[row.key] = { bytes: byteLength(rawValue), value: rawValue };
+        existing[row.key] = encodeSqliteKvValueForBackup(row.key, row.value, row.valueType);
       }
     }
   } finally {
@@ -1154,13 +1209,16 @@ function writeBackup(
     dbPath: string;
     composerId: string;
     rows: WriteCursorRow[];
-    existing: Record<string, { bytes: number; value?: string; truncated?: boolean }>;
+    existing: Record<string, CursorBackupKvEntry>;
     existingHeaderRow?: CursorHeaderRow;
   },
 ): string {
   assertSafePathSegment(input.composerId, 'composerId');
   for (const [key, entry] of Object.entries(input.existing)) {
-    if (entry.truncated === true || entry.bytes > MAX_LOSSLESS_BACKUP_VALUE || entry.value === undefined) {
+    const hasPayload =
+      entry.valueType === 'null' ||
+      (entry.valueType === 'blob' ? typeof entry.valueBase64 === 'string' : typeof entry.value === 'string');
+    if (entry.truncated === true || entry.bytes > MAX_LOSSLESS_BACKUP_VALUE || !hasPayload) {
       throw new Error(
         'Cursor 覆盖前备份失败：既有键 ' +
           key +
@@ -1184,7 +1242,7 @@ function writeBackup(
     createdAt: new Date().toISOString(),
     dbPath: input.dbPath,
     composerId: input.composerId,
-    note: '写入前无损备份：按计划 key 与受影响的既有 bubbleId 记录完整旧值（有则备份，空则撤销时删除）',
+    note: '写入前无损备份：按计划 key 与受影响的既有 bubbleId 记录完整旧值（含 TEXT/BLOB 类型与原始字节）',
     planned: input.rows,
     ...(input.existingHeaderRow !== undefined ? { existingHeaderRow: input.existingHeaderRow } : {}),
     existing: input.existing,
@@ -1223,7 +1281,7 @@ export function restoreCursorBackup(backupPath: string): RestoreCursorBackupResu
     throw new Error('无效的 Cursor 备份文件: ' + absPath);
   }
 
-  const existing = raw.existing as Record<string, { bytes?: number; value?: string; truncated?: boolean }>;
+  const existing = raw.existing as Record<string, CursorBackupKvEntry>;
   for (const [key, entry] of Object.entries(existing)) {
     if (entry?.truncated === true) {
       throw new Error('Cursor 备份里的旧值超过 1MB 被截断，拒绝部分还原: ' + key);
@@ -1277,19 +1335,19 @@ export function restoreCursorBackup(backupPath: string): RestoreCursorBackupResu
         if (handledKeys.has(row.key)) continue;
         handledKeys.add(row.key);
         const prev = existing[row.key];
-        if (prev && typeof prev.value === 'string') {
-          upsertKv.run(row.key, prev.value);
+        if (prev !== undefined) {
+          upsertKv.run(row.key, decodeBackupKvValueForRestore(row.key, prev));
           restoredKeys += 1;
         } else {
           const info = deleteKv.run(row.key);
           deletedKeys += Number((info as { changes?: number | bigint }).changes ?? 0);
         }
       }
-      // 还原覆写前被清理的旧 bubbleId:<composerId>:* 等未出现在 planned 中的已有 KV
+      // 还原覆写前被清理的旧 bubbleId:<composerId>:* 等未出现在 planned 中的已有 KV（含 BLOB）
       for (const [key, prev] of Object.entries(existing)) {
         if (key === headerBackupKey || handledKeys.has(key)) continue;
-        if (prev && typeof prev.value === 'string') {
-          upsertKv.run(key, prev.value);
+        if (prev !== undefined) {
+          upsertKv.run(key, decodeBackupKvValueForRestore(key, prev));
           restoredKeys += 1;
         }
       }

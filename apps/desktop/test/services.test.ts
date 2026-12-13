@@ -1489,3 +1489,109 @@ test('P2-7: 桌面端迁移与合并回写后刷新 sourceHeadHash，后续目�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-2: 目标覆盖成功后 registry 锁超时时保留备份并可完整撤销恢复原内容', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-2-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    const srcSid = '22222222-2222-4222-8222-222222222222';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p12');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    const row1 = JSON.stringify({
+      type: 'user',
+      uuid: 'u1',
+      parentUuid: null,
+      sessionId: srcSid,
+      timestamp: '2026-12-08T00:00:00.000Z',
+      cwd: repoDir,
+      version: '2.1.330',
+      isSidechain: false,
+      userType: 'external',
+      message: { role: 'user', content: 'version-1-prompt' },
+    });
+    const row2 = JSON.stringify({
+      type: 'assistant',
+      uuid: 'a1',
+      parentUuid: 'u1',
+      sessionId: srcSid,
+      timestamp: '2026-12-08T00:00:01.000Z',
+      cwd: repoDir,
+      version: '2.1.330',
+      isSidechain: false,
+      userType: 'external',
+      message: {
+        id: 'm1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'version-1-answer' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    });
+    writeFileSync(srcFile, row1 + '\n' + row2 + '\n', 'utf8');
+
+    // 首次迁移成功，记录初始目标内容
+    const first = await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: codexHome,
+      stateHome,
+    });
+    const targetFile = first.paths[0]!;
+    const originalTargetContent = readFileSync(targetFile, 'utf8');
+    assert.ok(originalTargetContent.includes('version-1-answer'));
+
+    // 源端新增一轮，准备覆盖目标；同时预置活跃进程持有的状态锁 + 短锁超时，模拟写入后登记超时
+    appendFileSync(
+      srcFile,
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u2',
+        parentUuid: 'a1',
+        sessionId: srcSid,
+        timestamp: '2026-12-08T00:02:00.000Z',
+        cwd: repoDir,
+        version: '2.1.330',
+        isSidechain: false,
+        userType: 'external',
+        message: { role: 'user', content: 'version-2-overwrite' },
+      }) + '\n',
+      'utf8',
+    );
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    await assert.rejects(
+      () =>
+        runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+          home: codexHome,
+          stateHome,
+        }),
+      /状态锁超时.*已保留备份/,
+    );
+
+    // 确认目标文件已被覆盖，但备份记录未被 abort 删掉
+    const overwrittenContent = readFileSync(targetFile, 'utf8');
+    assert.ok(overwrittenContent.includes('version-2-overwrite'));
+    const backups = listBackups(stateHome, 10);
+    assert.equal(backups.length, 2, '写入后的备份必须保留在历史记录中');
+    const failedOpBackup = backups[0]!;
+    assert.ok(failedOpBackup.caveats.some((c) => c.includes('目标已写入但后续登记失败')));
+
+    // 释放外部锁后执行 undoBackup，原始目标内容必须完整还原
+    rmSync(lockPath, { force: true });
+    await undoBackup(failedOpBackup.id, { stateHome });
+    assert.equal(readFileSync(targetFile, 'utf8'), originalTargetContent, 'undo 必须完整还原被覆盖前的旧内容');
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

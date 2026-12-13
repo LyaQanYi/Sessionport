@@ -9,14 +9,12 @@
  * 容错：db 文件不存在或两张表都不存在返回 []；表结构缺列时按实际列降级查询。
  */
 import { existsSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { expandHome, finalizeSessionList, hasSqliteTable, openSqliteSafe } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
-import { opencodeDbPath } from './wire.ts';
+import { opencodeDbPath, resolveOpencodeHomePaths } from './wire.ts';
 
 export interface OpencodeListOptions extends ListSessionsOptions {
   /** 直接指定 opencode.db；优先于 home。home 也可以直接传 db 文件路径 */
@@ -90,21 +88,13 @@ export async function listOpencodeSessions(options: OpencodeListOptions = {}): P
   }
 }
 
-/** 解析 db 路径：dbPath > home（文件则直接用，目录则优先 <home>/opencode.db，其次兼容 <home>/opencode/opencode.db）> 默认规则 */
+/** 解析 db 路径：dbPath > home（与 opencodeHomeEnv 共用 resolveOpencodeHomePaths）> 默认规则 */
 async function resolveDbPath(options: OpencodeListOptions): Promise<string | undefined> {
   const explicit = textOf(options.dbPath);
   if (explicit !== undefined) return expandHome(explicit);
   const rawHome = textOf(options.home);
   if (rawHome !== undefined) {
-    const home = expandHome(rawHome);
-    if (home.endsWith('.db')) return home;
-    const info = await stat(home).catch(() => undefined);
-    if (info !== undefined && info.isFile()) return home;
-    const directDb = join(home, 'opencode.db');
-    if (existsSync(directDb)) return directDb;
-    const nestedDb = join(home, 'opencode', 'opencode.db');
-    if (existsSync(nestedDb)) return nestedDb;
-    return directDb;
+    return resolveOpencodeHomePaths(rawHome).dbPath;
   }
   return opencodeDbPath();
 }

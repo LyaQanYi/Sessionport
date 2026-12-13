@@ -21,11 +21,13 @@ export {
   parseOpencodeExport,
   parseOpencodeVersion,
   readOpencodeExportFile,
+  resolveOpencodeHomePaths,
 } from './wire.ts';
 export type {
   OpencodeCliVersion,
   OpencodeExport,
   OpencodeExportFormat,
+  OpencodeHomePaths,
   OpencodeMessage,
   OpencodeMessageInfo,
   OpencodePart,

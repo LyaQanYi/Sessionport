@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import {
   assertSafePathSegment,
@@ -142,23 +144,41 @@ test('primitives: withStateLock 支持可重入、异常释放、陈旧锁恢复
     }, /boom/);
     assert.equal(existsSync(lockPath), false);
 
-    // 过期陈旧锁应被自动清理并获取
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: 1 }), 'utf8');
+    // 超过 staleMs 但持锁进程仍然存活：绝不抢锁，等待超时后报错
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'alive-owner', createdAt: 1 }), 'utf8');
     const past = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, past, past);
+    assert.throws(
+      () => withStateLock(dir, () => 'should-not-steal', { staleMs: 1000, timeoutMs: 60 }),
+      /状态锁超时/,
+    );
+    assert.equal(existsSync(lockPath), true);
+
+    // 损坏/不可解析且超过 staleMs 的陈旧锁应被自动清理并获取
+    writeFileSync(lockPath, '', 'utf8');
     utimesSync(lockPath, past, past);
     const recovered = withStateLock(dir, () => 'stale-recovered', { staleMs: 1000, timeoutMs: 500 });
     assert.equal(recovered, 'stale-recovered');
     assert.equal(existsSync(lockPath), false);
 
     // 不存在的死 PID 锁应被识别并清理
-    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, createdAt: Date.now() - 500 }), 'utf8');
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, token: 'dead-owner', createdAt: Date.now() - 500 }), 'utf8');
     const slightlyOld = new Date(Date.now() - 500);
     utimesSync(lockPath, slightlyOld, slightlyOld);
     const deadPidRecovered = withStateLock(dir, () => 'dead-pid-recovered', { staleMs: 30_000, timeoutMs: 500 });
     assert.equal(deadPidRecovered, 'dead-pid-recovered');
 
+    // 释放锁时若锁文件已被其他所有权 token 替换，不得误删新持有者的锁
+    const replacementPayload = JSON.stringify({ pid: process.pid, token: 'new-holder-token', createdAt: Date.now() }) + '\n';
+    withStateLock(dir, () => {
+      writeFileSync(lockPath, replacementPayload, 'utf8');
+    });
+    assert.equal(existsSync(lockPath), true, '释放时所有权不匹配不得删除他人的锁');
+    assert.equal(readFileSync(lockPath, 'utf8'), replacementPayload);
+    rmSync(lockPath, { force: true });
+
     // 活跃进程持有的新鲜锁在超时后应报错
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'fresh-owner', createdAt: Date.now() }), 'utf8');
     assert.throws(
       () => withStateLock(dir, () => 'never', { staleMs: 30_000, timeoutMs: 60 }),
       /状态锁超时/,
@@ -273,4 +293,89 @@ test('P2-9: resolveNodeForScript 在 Electron 下优先解析真实 node，否�
   assert.deepEqual(electronFallback.args, [script, '--version']);
   assert.deepEqual(electronFallback.envPatch, { ELECTRON_RUN_AS_NODE: '1' });
 });
+
+test('P2-5: withStateLock 在两个并发子进程间严格互斥且无更新丢失', async () => {
+  const dir = makeTempDir('sessionport-lock-2proc-');
+  const counterFile = join(dir, 'counter.txt');
+  const ioModuleUrl = pathToFileURL(join(import.meta.dirname, '..', 'src', 'io.ts')).href;
+  writeFileSync(counterFile, '0', 'utf8');
+  try {
+    const workerScript = `
+      import { readFileSync, writeFileSync } from 'node:fs';
+      import { withStateLock } from ${JSON.stringify(ioModuleUrl)};
+      const dir = process.argv[1];
+      const counterFile = process.argv[2];
+      const rounds = Number(process.argv[3]);
+      const buf = new Int32Array(new SharedArrayBuffer(4));
+      for (let i = 0; i < rounds; i += 1) {
+        withStateLock(dir, () => {
+          const cur = Number(readFileSync(counterFile, 'utf8').trim());
+          Atomics.wait(buf, 0, 0, 10);
+          writeFileSync(counterFile, String(cur + 1), 'utf8');
+        }, { timeoutMs: 10000, staleMs: 5000 });
+      }
+    `;
+    const runChild = (): Promise<{ code: number | null; stderr: string }> =>
+      new Promise((resolvePromise) => {
+        const child = spawn(
+          process.execPath,
+          ['--input-type=module', '-e', workerScript, dir, counterFile, '8'],
+          { stdio: ['ignore', 'ignore', 'pipe'] },
+        );
+        let stderr = '';
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        child.on('close', (code) => resolvePromise({ code, stderr }));
+      });
+
+    const [r1, r2] = await Promise.all([runChild(), runChild()]);
+    assert.equal(r1.code, 0, r1.stderr);
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.equal(Number(readFileSync(counterFile, 'utf8').trim()), 16, '两进程各 8 次自增必须精确等于 16');
+    assert.equal(existsSync(join(dir, '.sessionport.lock')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-6: writeFileAtomic 与 writeFileAtomicAsync 在 POSIX 下默认 0600 并在覆盖时保留原文件权限', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows 不使用 POSIX mode 位');
+    return;
+  }
+  const dir = makeTempDir('sessionport-atomic-mode-');
+  try {
+    // 1. 同步路径：新建文件应为 0600，覆盖既有 0600 保持 0600，覆盖既有 0640 保留 0640
+    const syncNew = join(dir, 'sync-new.jsonl');
+    writeFileAtomic(syncNew, 'secret-1\n');
+    assert.equal(statSync(syncNew).mode & 0o777, 0o600, '同步新建文件必须为 0600');
+
+    writeFileAtomic(syncNew, 'secret-2\n');
+    assert.equal(statSync(syncNew).mode & 0o777, 0o600, '同步覆盖 0600 文件不得放宽为 0644');
+
+    const syncCustom = join(dir, 'sync-custom.jsonl');
+    writeFileSync(syncCustom, 'old\n', 'utf8');
+    chmodSync(syncCustom, 0o640);
+    writeFileAtomic(syncCustom, 'updated\n');
+    assert.equal(statSync(syncCustom).mode & 0o777, 0o640, '同步覆盖应保留原文件 0640 权限');
+
+    // 2. 异步路径：新建文件应为 0600，覆盖既有 0600 保持 0600，覆盖既有 0640 保留 0640
+    const asyncNew = join(dir, 'async-new.jsonl');
+    await writeFileAtomicAsync(asyncNew, 'async-secret-1\n');
+    assert.equal(statSync(asyncNew).mode & 0o777, 0o600, '异步新建文件必须为 0600');
+
+    await writeFileAtomicAsync(asyncNew, 'async-secret-2\n');
+    assert.equal(statSync(asyncNew).mode & 0o777, 0o600, '异步覆盖 0600 文件不得放宽为 0644');
+
+    const asyncCustom = join(dir, 'async-custom.jsonl');
+    writeFileSync(asyncCustom, 'old\n', 'utf8');
+    chmodSync(asyncCustom, 0o640);
+    await writeFileAtomicAsync(asyncCustom, 'updated\n');
+    assert.equal(statSync(asyncCustom).mode & 0o777, 0o640, '异步覆盖应保留原文件 0640 权限');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

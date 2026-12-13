@@ -1003,6 +1003,8 @@ async function executeMigration(
     caveats: backupCaveatsFor(target, options.register),
   });
 
+  let writtenOutcome: AdapterWriteOutcome | undefined;
+  let writtenPathForBackup = '';
   try {
     const writeOpts = buildAdapterWriteOpts(target, prepared.bundle, {
       ...options,
@@ -1014,7 +1016,9 @@ async function executeMigration(
     if (target === 'cursor') writeOpts.backupDir = handle.cursorBackupDir;
 
     const outcome = await writer.write(prepared.bundle, writeOpts);
+    writtenOutcome = outcome;
     const writtenPath = outcome.paths[0] ?? prepared.targetPath ?? '';
+    writtenPathForBackup = writtenPath;
 
     let targetIrEvents: number | undefined;
     let targetIrHead: string | null | undefined;
@@ -1078,8 +1082,33 @@ async function executeMigration(
       ...(handoff !== undefined ? { handoff } : {}),
     };
   } catch (error) {
-    handle.abort();
-    throw error;
+    if (writtenOutcome === undefined) {
+      handle.abort();
+      throw error;
+    }
+    const cursor: CursorUndoInfo | undefined =
+      target === 'cursor'
+        ? {
+            dbPath: writtenPathForBackup,
+            composerId: writtenOutcome.targetId,
+            ...(typeof writtenOutcome.report.backupPath === 'string'
+              ? { backupPath: writtenOutcome.report.backupPath }
+              : {}),
+          }
+        : undefined;
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const preserved = handle.finalize({
+      targetId: writtenOutcome.targetId,
+      actualPaths:
+        target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(writtenOutcome),
+      ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [],
+      caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+    });
+    throw new Error(
+      errMsg + '（目标已写入，已保留备份 ' + preserved.id + ' 供撤销恢复）',
+      { cause: error },
+    );
   }
 }
 
@@ -1358,6 +1387,7 @@ export async function runImportArchive(
   let succeeded = 0;
   let skipped = 0;
   let failed = 0;
+  let anyDiskWritten = false;
   const lossLists: LossEntry[][] = [];
   const results: BatchImportItemResult[] = [];
 
@@ -1371,6 +1401,9 @@ export async function runImportArchive(
         ...(remappedCwd !== undefined ? { cwd: remappedCwd } : {}),
       };
 
+      let itemOutcome: AdapterWriteOutcome | undefined;
+      let itemWrittenPath = '';
+      let itemSourceKey: string | undefined;
       try {
         const prepared = await prepareMigrationFromBundle(
           bundle,
@@ -1378,6 +1411,7 @@ export async function runImportArchive(
           target,
           effectiveOpts,
         );
+        itemSourceKey = prepared.sync.sourceKey;
         lossLists.push(prepared.losses);
 
         if (prepared.sync.decision === 'up-to-date') {
@@ -1441,7 +1475,10 @@ export async function runImportArchive(
         if (target === 'cursor') writeOpts.backupDir = batchHandle.cursorBackupDir;
 
         const outcome = await writer.write(prepared.bundle, writeOpts);
+        itemOutcome = outcome;
+        anyDiskWritten = true;
         const writtenPath = outcome.paths[0] ?? prepared.targetPath ?? '';
+        itemWrittenPath = writtenPath;
 
         let targetIrEvents: number | undefined;
         let targetIrHead: string | null | undefined;
@@ -1511,6 +1548,29 @@ export async function runImportArchive(
           paths: outcome.paths,
         });
       } catch (err) {
+        if (itemOutcome !== undefined) {
+          const cursorInfo: CursorUndoInfo | undefined =
+            target === 'cursor'
+              ? {
+                  dbPath: itemWrittenPath,
+                  composerId: itemOutcome.targetId,
+                  ...(typeof itemOutcome.report.backupPath === 'string'
+                    ? { backupPath: itemOutcome.report.backupPath }
+                    : {}),
+                }
+              : undefined;
+          const actualPaths =
+            target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(itemOutcome);
+          batchHandle.recordItem({
+            sourceKey: itemSourceKey ?? entry.id,
+            sourceAgent: entry.sourceAgent,
+            ...(entry.title !== undefined ? { title: entry.title } : {}),
+            targetId: itemOutcome.targetId,
+            actualPaths,
+            ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+            caveats: ['条目已写入但后续登记失败，已保留备份供撤销恢复: ' + (err instanceof Error ? err.message : String(err))],
+          });
+        }
         failed += 1;
         results.push({
           entryId: entry.id,
@@ -1520,14 +1580,14 @@ export async function runImportArchive(
           ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
           ...(remappedCwd !== undefined ? { remappedCwd } : {}),
           status: 'failed',
-          paths: [],
+          paths: itemOutcome?.paths ?? [],
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
 
     let backupId: string | undefined;
-    if (succeeded > 0) {
+    if (succeeded > 0 || anyDiskWritten) {
       const record = batchHandle.finalize({
         total: selected.length,
         succeeded,
@@ -1808,6 +1868,7 @@ export async function runMergeBack(
     caveats: backupCaveatsFor(prep.sourceAgent, false),
   });
 
+  let writtenOutcome: AdapterWriteOutcome | undefined;
   try {
     const outcome =
       strategy === 'appendDelta'
@@ -1834,6 +1895,7 @@ export async function runMergeBack(
             normalizeTools: false,
             dryRun: false,
           });
+    writtenOutcome = outcome;
 
     const writtenSourcePath = outcome.paths[0] ? resolve(outcome.paths[0]) : prep.sourcePath;
     const updatedSource = await readTargetSessionBundle(
@@ -1900,8 +1962,35 @@ export async function runMergeBack(
       losses: [...built.losses, ...((outcome.report.losses ?? []) as LossEntry[])],
     };
   } catch (error) {
-    handle.abort();
-    throw error;
+    if (writtenOutcome === undefined) {
+      handle.abort();
+      throw error;
+    }
+    const cursor: CursorUndoInfo | undefined =
+      prep.sourceAgent === 'cursor'
+        ? {
+            dbPath: writtenOutcome.paths[0] ?? '',
+            composerId: writtenOutcome.targetId,
+            ...(typeof writtenOutcome.report.backupPath === 'string'
+              ? { backupPath: writtenOutcome.report.backupPath }
+              : {}),
+          }
+        : undefined;
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const preserved = handle.finalize({
+      targetId: writtenOutcome.targetId,
+      actualPaths:
+        prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin'
+          ? []
+          : collectOutcomePaths(writtenOutcome),
+      ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [],
+      caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+    });
+    throw new Error(
+      errMsg + '（合并已写入源会话，已保留备份 ' + preserved.id + ' 供撤销恢复）',
+      { cause: error },
+    );
   }
 }
 

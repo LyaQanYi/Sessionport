@@ -576,8 +576,10 @@ async function writeWithBackup(input: {
     lockedOpts.backupDir = handle.cursorBackupDir;
   }
 
+  let writtenOutcome: AdapterWriteOutcome | undefined;
   try {
     const outcome = await input.adapter.write(input.bundle, lockedOpts);
+    writtenOutcome = outcome;
     const afterResult = input.afterWrite ? await input.afterWrite(outcome) : undefined;
     const cursor: CursorUndoInfo | undefined =
       input.target === 'cursor'
@@ -598,8 +600,35 @@ async function writeWithBackup(input: {
     });
     return { outcome, backupRecord };
   } catch (error) {
-    handle.abort();
-    throw error;
+    if (writtenOutcome === undefined) {
+      handle.abort();
+      throw error;
+    }
+    const cursor: CursorUndoInfo | undefined =
+      input.target === 'cursor'
+        ? {
+            dbPath: writtenOutcome.paths[0] ?? '',
+            composerId: writtenOutcome.targetId,
+            ...(typeof writtenOutcome.report.backupPath === 'string'
+              ? { backupPath: writtenOutcome.report.backupPath }
+              : {}),
+          }
+        : undefined;
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const preserved = handle.finalize({
+      targetId: writtenOutcome.targetId,
+      actualPaths:
+        input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
+          ? []
+          : collectOutcomePaths(writtenOutcome),
+      ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [],
+      caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+    });
+    throw new Error(
+      errMsg + '（目标会话已写入，已保留备份 ' + preserved.id + '，可执行 sessionport undo ' + preserved.id + ' 恢复原内容）',
+      { cause: error },
+    );
   }
 }
 
@@ -1213,6 +1242,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
     caveats: buildBackupCaveats(sourceAgent, {}),
   });
 
+  let writtenOutcome: AdapterWriteOutcome | undefined;
   try {
     const outcome =
       strategy === 'appendDelta'
@@ -1239,6 +1269,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
             normalizeTools: false,
             dryRun: false,
           });
+    writtenOutcome = outcome;
 
     const writtenSourcePath = outcome.paths[0] ? resolve(outcome.paths[0]) : sourcePath;
     const updatedSource = await readTargetBundle(sourceAgent, outcome.targetId, writtenSourcePath, sourceHome);
@@ -1317,8 +1348,35 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
     process.stdout.write('registry    ' + registryFile + '\n');
     process.stdout.write('backup      ' + backupRecord.id + '  (可用 sessionport undo 回滚)\n');
   } catch (error) {
-    handle.abort();
-    throw error;
+    if (writtenOutcome === undefined) {
+      handle.abort();
+      throw error;
+    }
+    const cursor: CursorUndoInfo | undefined =
+      sourceAgent === 'cursor'
+        ? {
+            dbPath: writtenOutcome.paths[0] ?? '',
+            composerId: writtenOutcome.targetId,
+            ...(typeof writtenOutcome.report.backupPath === 'string'
+              ? { backupPath: writtenOutcome.report.backupPath }
+              : {}),
+          }
+        : undefined;
+    const errMsg = error instanceof Error ? error.message : String(error);
+    const preserved = handle.finalize({
+      targetId: writtenOutcome.targetId,
+      actualPaths:
+        sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
+          ? []
+          : collectOutcomePaths(writtenOutcome),
+      ...(cursor !== undefined ? { cursor } : {}),
+      registryDeltas: [],
+      caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+    });
+    throw new Error(
+      errMsg + '（合并已写入源会话，已保留备份 ' + preserved.id + '，可执行 sessionport undo ' + preserved.id + ' 恢复原内容）',
+      { cause: error },
+    );
   }
 }
 
@@ -2462,29 +2520,6 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         }
       }
 
-      const mutated = mutateRegistryRef(
-        {
-          sourceKey,
-          target,
-          targetId: outcome.targetId,
-          targetPath: writtenPath,
-          unit: outcome.unit,
-          targetUnits: outcome.units,
-          sourceEvents: effectiveBundle.root.events.length,
-          sourceHead: effectiveBundle.root.head,
-          ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
-          updatedAt: new Date().toISOString(),
-          sourceAgent: effectiveBundle.root.source.agent,
-          ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
-          ...(targetHome !== undefined ? { targetHome } : {}),
-          ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
-          ...(targetIrHead !== undefined ? { targetIrHead } : {}),
-          ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
-        },
-        stateHome,
-      );
-      registry.refs = mutated.registry.refs;
-
       const cursorInfo: CursorUndoInfo | undefined =
         target === 'cursor'
           ? {
@@ -2495,6 +2530,47 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           : undefined;
       const actualPaths =
         target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome);
+
+      let mutated: ReturnType<typeof mutateRegistryRef>;
+      try {
+        mutated = mutateRegistryRef(
+          {
+            sourceKey,
+            target,
+            targetId: outcome.targetId,
+            targetPath: writtenPath,
+            unit: outcome.unit,
+            targetUnits: outcome.units,
+            sourceEvents: effectiveBundle.root.events.length,
+            sourceHead: effectiveBundle.root.head,
+            ...(sourceHeadHash !== undefined ? { sourceHeadHash } : {}),
+            updatedAt: new Date().toISOString(),
+            sourceAgent: effectiveBundle.root.source.agent,
+            ...(effectiveBundle.root.source.nativePath !== undefined ? { sourcePath: effectiveBundle.root.source.nativePath } : {}),
+            ...(targetHome !== undefined ? { targetHome } : {}),
+            ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
+            ...(targetIrHead !== undefined ? { targetIrHead } : {}),
+            ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+          },
+          stateHome,
+        );
+      } catch (regErr) {
+        batchHandle!.recordItem({
+          sourceKey,
+          sourceAgent: effectiveBundle.root.source.agent,
+          ...(effectiveBundle.root.meta.title !== undefined ? { title: effectiveBundle.root.meta.title } : {}),
+          targetId: outcome.targetId,
+          actualPaths,
+          ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+          caveats: [
+            ...buildBackupCaveats(target, lockedOpts),
+            '条目已写入但后续登记失败，已保留备份供 sessionport undo 恢复: ' + (regErr as Error).message,
+          ],
+        });
+        throw regErr;
+      }
+      registry.refs = mutated.registry.refs;
+
       batchHandle!.recordItem({
         sourceKey,
         sourceAgent: effectiveBundle.root.source.agent,
@@ -2537,7 +2613,12 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
 
   let backupRecord: HistoryRecord | undefined;
   if (batchHandle) {
-    if (succeeded > 0) {
+    if (
+      succeeded > 0 ||
+      batchHandle.record.files.length > 0 ||
+      (batchHandle.record.cursorBackups?.length ?? 0) > 0 ||
+      batchHandle.record.cursor !== undefined
+    ) {
       backupRecord = batchHandle.finalize({
         total: loaded.bundles.length,
         succeeded,
