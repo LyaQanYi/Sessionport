@@ -511,6 +511,10 @@ function OfficialGuidesCard(props: {
   );
 }
 
+function isDatabaseAuditOnly(target: AgentId, succeeded?: number): boolean {
+  return succeeded === 0 && (target === 'devin' || target === 'opencode');
+}
+
 function BackupHistoryCard(props: {
   records: HistoryRecordSummary[];
   loading: boolean;
@@ -646,7 +650,7 @@ function BackupHistoryCard(props: {
                           {t('migrate.history.undoneBadge')}
                         </Badge>
                       </span>
-                    ) : (
+                    ) : isDatabaseAuditOnly(record.target, record.batch?.succeeded) ? null : (
                       <Button
                         size="sm"
                         variant="outline"
@@ -2068,7 +2072,7 @@ export function MigratePage(props: {
                     ))}
                   </div>
                   <UndoActionRow
-                    backupId={activeBatchRun.backupId}
+                    backupId={isDatabaseAuditOnly(activeBatchRun.target, activeBatchRun.succeeded) ? undefined : activeBatchRun.backupId}
                     undoData={undo.data}
                     undoPending={undo.isPending}
                     undoError={undo.error}

@@ -2045,6 +2045,20 @@ test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示�
     assert.ok(caughtErr, '必须抛出锁超时错误');
     assert.match(caughtErr.message, /目标数据库写入已生效.*无法通过撤销自动还原/);
     assert.doesNotMatch(caughtErr.message, /已保留备份.*供撤销恢复/);
+
+    const archive = join(dir, 'sessions.zip');
+    await exportSessionsToArchive([{ agent: 'claude-code', nativePath: srcFile, sessionId: srcSid }], archive);
+    const batch = await runImportArchive(archive, 'devin', { home: join(dir, 'batch-devin'), stateHome });
+    assert.equal(batch.failed, 1);
+    const item = batch.items[0]!;
+    assert.ok(item.targetId);
+    assert.match(item.error ?? '', /目标数据库写入已生效.*状态锁超时.*无法通过撤销自动还原.*手动/);
+    assert.ok(item.error?.includes(item.targetId));
+    const audit = listBackups(stateHome).find((r) => r.id === batch.backupId);
+    assert.ok(audit);
+    assert.ok(audit.caveats.includes(item.error!));
+    assert.equal(audit.batch?.items[0]?.targetId, item.targetId);
+    assert.deepEqual(audit.registry?.deltas, []);
   } finally {
     if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
     else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;

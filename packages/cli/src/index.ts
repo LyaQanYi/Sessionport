@@ -15,12 +15,14 @@ import {
   buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
+  describeBatchRegistrationFailure,
   describeDecision,
   describeMergeBackDecision,
   eventFingerprint,
   eventKindCounts,
   findRef,
   formatDoctorMarkdownReport,
+  isAuditOnlyBatch,
   isLoopbackUrl,
   isZipBuffer,
   latestUndoableRecord,
@@ -1116,7 +1118,7 @@ async function cmdUndo(values: CliValues, positionals: string[]): Promise<void> 
       return;
     }
     for (const r of records) {
-      const stateTag = r.undoneAt ? 'undone' : 'active';
+      const stateTag = r.undoneAt ? 'undone' : isAuditOnlyBatch(r) ? 'audit' : 'active';
       const batchSuffix = r.batch ? '  batch=' + r.batch.succeeded + '/' + r.batch.total : '';
       process.stdout.write(
         r.id + '  [' + stateTag + ']  ' + r.action + '  ' + r.sourceKey + ' -> ' + r.target + ':' + r.targetId +
@@ -2497,6 +2499,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
   let succeeded = 0;
   let skipped = 0;
   let failed = 0;
+  let anyDiskWritten = false;
   const results: Array<{
     entryId: string;
     sourceAgent: AgentId;
@@ -2526,6 +2529,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
     const sourceKey = sourceKeyOf(effectiveBundle.root.source, effectiveBundle.root.id);
     const extRef = findRef(registry, sourceKey, target);
     if (extRef !== undefined) itemOpts.targetPath = extRef.targetPath;
+    let writtenTargetId: string | undefined;
 
     try {
       const targetIdInput = extRef?.targetId ?? (typeof itemOpts.id === 'string' ? itemOpts.id : undefined);
@@ -2618,6 +2622,8 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       batchHandle!.snapshotPaths(plannedPaths);
 
       const outcome = await adapter.write(effectiveBundle, lockedOpts);
+      anyDiskWritten = true;
+      writtenTargetId = outcome.targetId;
       const writtenPath = outcome.paths[0] ? resolve(outcome.paths[0]) : '';
       let targetIrEvents: number | undefined;
       let targetIrHead: string | null | undefined;
@@ -2671,6 +2677,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           stateHome,
         );
       } catch (regErr) {
+        const message = describeBatchRegistrationFailure(target, outcome.targetId, regErr);
         batchHandle!.recordItem({
           sourceKey,
           sourceAgent: effectiveBundle.root.source.agent,
@@ -2679,14 +2686,9 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           actualPaths,
           ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
           registryMutationFailed: true,
-          caveats: [
-            ...buildBackupCaveats(target, lockedOpts),
-            actualPaths.length > 0 || cursorInfo !== undefined
-              ? '条目已写入但后续登记失败，已保留备份供 sessionport undo 恢复: ' + (regErr as Error).message
-              : '条目已写入共用数据库但后续登记失败；' + target + ' 无法通过 undo 自动还原: ' + (regErr as Error).message,
-          ],
+          caveats: [...buildBackupCaveats(target, lockedOpts), message],
         });
-        throw regErr;
+        throw new Error(message, { cause: regErr });
       }
       registry.refs = mutated.registry.refs;
 
@@ -2725,6 +2727,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         ...(remappedCwd !== undefined ? { remappedCwd } : {}),
         status: 'failed',
         decision: 'error',
+        ...(writtenTargetId !== undefined ? { targetId: writtenTargetId } : {}),
         error: (err as Error).message,
       });
     }
@@ -2733,7 +2736,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
   let backupRecord: HistoryRecord | undefined;
   if (batchHandle) {
     if (
-      succeeded > 0 ||
+      anyDiskWritten ||
       batchHandle.record.files.length > 0 ||
       (batchHandle.record.cursorBackups?.length ?? 0) > 0 ||
       batchHandle.record.cursor !== undefined
@@ -2803,8 +2806,13 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       '  [' + item.status + '] ' + item.sourceAgent + '  ' + label + (item.targetId ? ' -> ' + item.targetId : '') + cwdNote + (item.error ? '  error=' + item.error : '') + '\n',
     );
   }
-  if (backupRecord) {
-    process.stdout.write('\nbackup      ' + backupRecord.id + '  (可用 sessionport undo 一键撤销整批)\n');
+  if (backupRecord && isAuditOnlyBatch(backupRecord)) {
+    process.stdout.write('\naudit       ' + backupRecord.id + '  (仅保留审计记录，数据库内容需手动处理)\n');
+  } else if (backupRecord) {
+    const note = target === 'devin' || target === 'opencode'
+      ? '数据库内容需手动处理，sessionport undo 仅能回滚成功的登记'
+      : '可用 sessionport undo 一键撤销整批';
+    process.stdout.write('\nbackup      ' + backupRecord.id + '  (' + note + ')\n');
   }
 }
 

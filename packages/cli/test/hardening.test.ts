@@ -506,3 +506,35 @@ test('Low-6: openTargetApp 非阻塞且缺失可执行文件不抛异常', (t) =
   assert.equal(typeof opened, 'boolean');
   assert.ok(elapsed < 5000, `openTargetApp 不应阻塞，耗时 ${elapsed}ms`);
 });
+
+test('批量写入 Devin 后全部登记超时仍返回目标 ID 并保留审计记录', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-cli-batch-registry-'));
+  try {
+    const state = join(dir, 'state');
+    const source = join(dir, 'archive');
+    writeSampleIr(join(source, 'sample.ir.json'));
+    mkdirSync(state);
+    writeFileSync(join(state, '.sessionport.lock'), JSON.stringify({ pid: process.pid, token: 'held' }));
+    const result = await runCli(
+      ['push', source, '--to', 'devin', '--home', join(dir, 'devin'), '--state', state, '--json'],
+      dir,
+      { SESSIONPORT_LOCK_TIMEOUT_MS: '60' },
+    );
+    assert.equal(result.code, 1, result.stderr);
+    const { backupId, items, failed, succeeded } = JSON.parse(result.stdout);
+    assert.equal(succeeded, 0);
+    assert.equal(failed, 1);
+    assert.ok(items[0].targetId);
+    assert.match(items[0].error, /目标数据库写入已生效.*状态锁超时.*无法通过撤销自动还原.*手动/);
+    assert.ok(items[0].error.includes(items[0].targetId));
+    const record = JSON.parse(readFileSync(join(state, 'history', backupId, 'manifest.json'), 'utf8'));
+    assert.equal(record.batch.items[0].targetId, items[0].targetId);
+    assert.ok(record.caveats.includes(items[0].error));
+    assert.deepEqual(record.registry.deltas, []);
+    const undo = await runCli(['undo', backupId, '--state', state], dir);
+    assert.equal(undo.code, 1);
+    assert.match(undo.stderr, /仅有审计记录.*无法自动撤销/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

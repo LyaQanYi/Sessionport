@@ -17,6 +17,7 @@ import {
   buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
+  describeBatchRegistrationFailure,
   describeDecision,
   describeMergeBackDecision,
   eventFingerprint,
@@ -1611,6 +1612,9 @@ export async function runImportArchive(
           paths: outcome.paths,
         });
       } catch (err) {
+        const message = itemOutcome !== undefined
+          ? describeBatchRegistrationFailure(target, itemOutcome.targetId, err)
+          : err instanceof Error ? err.message : String(err);
         if (itemOutcome !== undefined) {
           const cursorInfo: CursorUndoInfo | undefined =
             target === 'cursor'
@@ -1632,7 +1636,7 @@ export async function runImportArchive(
             actualPaths,
             ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
             registryMutationFailed: true,
-            caveats: ['条目已写入但后续登记失败，已保留备份供撤销恢复: ' + (err instanceof Error ? err.message : String(err))],
+            caveats: [message],
           });
         }
         failed += 1;
@@ -1644,8 +1648,9 @@ export async function runImportArchive(
           ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
           ...(remappedCwd !== undefined ? { remappedCwd } : {}),
           status: 'failed',
+          ...(itemOutcome !== undefined ? { targetId: itemOutcome.targetId } : {}),
           paths: itemOutcome?.paths ?? [],
-          error: err instanceof Error ? err.message : String(err),
+          error: message,
         });
       }
     }
