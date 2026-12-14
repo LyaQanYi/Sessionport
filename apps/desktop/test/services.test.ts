@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1975,7 +1977,7 @@ test('P1-1: 桌面端批量导入覆盖已有会话后若 manifest.json 写入�
   }
 });
 
-test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示明确告知无法通过撤销自动还原', async () => {
+test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示明确告知无法通过撤销自动还原', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p2-4-devin-msg-'));
   const claudeHome = join(dir, 'claude');
   const devinHome = join(dir, 'devin');
@@ -2059,6 +2061,32 @@ test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示�
     assert.ok(audit.caveats.includes(item.error!));
     assert.equal(audit.batch?.items[0]?.targetId, item.targetId);
     assert.deepEqual(audit.registry?.deltas, []);
+
+    const home = join(dir, 'no-manifest');
+    const rename = fs.renameSync;
+    const blocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to).endsWith('manifest.json')) throw new Error('ENOSPC: manifest write failed');
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(runImportArchive(archive, 'devin', { home, stateHome }), (err: Error) => {
+        assert.match(err.message, /manifest\.json.*ENOSPC/);
+        assert.match(err.message, /状态锁超时.*手动/);
+        assert.doesNotMatch(err.message, /快照目录/);
+        const db = new DatabaseSync(join(home, 'sessions.db'), { readOnly: true });
+        try {
+          const id = db.prepare('SELECT id FROM sessions').get()?.id;
+          assert.ok(typeof id === 'string' && id.length > 0 && err.message.includes(id));
+        } finally {
+          db.close();
+        }
+        return true;
+      });
+    } finally {
+      blocked.mock.restore();
+      syncBuiltinESMExports();
+    }
   } finally {
     if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
     else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;

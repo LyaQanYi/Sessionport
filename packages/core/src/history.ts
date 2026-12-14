@@ -88,6 +88,14 @@ export function describeBatchRegistrationFailure(target: AgentId, targetId: stri
   return `目标会话 ${targetId} 已写入，但登记失败（${reason}）。请查看批次备份及撤销说明。`;
 }
 
+export function describeBatchManifestFailure(target: AgentId, backupDir: string, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  const recovery = target === 'devin' || target === 'opencode'
+    ? `无法自动撤销数据库写入，请按目标会话 ID 手动核查 ${target}。`
+    : `已保留原始快照目录供手动恢复: ${backupDir}`;
+  return `批量导入备份清单 manifest.json 写入失败（${reason}）。${recovery}`;
+}
+
 export interface UndoProgress {
   filesRestored?: boolean;
   /** 差量回滚即将落盘。重试时校验登记的前后值，不能据此直接跳过冲突检查。 */
@@ -631,7 +639,7 @@ export function loadHistoryRecord(opId: string, stateHome?: string): HistoryReco
 }
 
 export function latestUndoableRecord(stateHome?: string): HistoryRecord | undefined {
-  return listHistory(stateHome, 0).find((record) => record.undoneAt === undefined);
+  return listHistory(stateHome, 0).find((record) => record.undoneAt === undefined && !isAuditOnlyBatch(record));
 }
 
 export function isAuditOnlyBatch(record: HistoryRecord): boolean {

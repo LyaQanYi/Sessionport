@@ -15,6 +15,7 @@ import {
   buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
+  describeBatchManifestFailure,
   describeBatchRegistrationFailure,
   describeDecision,
   describeMergeBackDecision,
@@ -2734,6 +2735,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
   }
 
   let backupRecord: HistoryRecord | undefined;
+  let manifestError: string | undefined;
   if (batchHandle) {
     if (
       anyDiskWritten ||
@@ -2749,21 +2751,15 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           failed,
         });
       } catch (finalizeErr) {
-        const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
-        throw new Error(
-          '批量导入已改写部分或全部目标会话，但备份清单 manifest.json 写入失败（已保留原始快照目录供手动恢复: ' +
-            batchHandle.dir +
-            '）: ' +
-            finMsg,
-          { cause: finalizeErr },
-        );
+        // 仍需输出逐项结果，尤其是已经写入共享数据库的目标 ID。
+        manifestError = describeBatchManifestFailure(target, batchHandle.dir, finalizeErr);
       }
     } else {
       batchHandle.abort();
     }
   }
 
-  if (failed > 0 && succeeded === 0) process.exitCode = 1;
+  if (manifestError !== undefined || (failed > 0 && succeeded === 0)) process.exitCode = 1;
 
   if (values.json === true) {
     process.stdout.write(
@@ -2776,6 +2772,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           skipped,
           failed,
           ...(backupRecord !== undefined ? { backupId: backupRecord.id } : {}),
+          ...(manifestError !== undefined ? { manifestError } : {}),
           ...(versionDrift !== undefined ? { versionDrift } : {}),
           items: results,
         },
@@ -2806,7 +2803,9 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       '  [' + item.status + '] ' + item.sourceAgent + '  ' + label + (item.targetId ? ' -> ' + item.targetId : '') + cwdNote + (item.error ? '  error=' + item.error : '') + '\n',
     );
   }
-  if (backupRecord && isAuditOnlyBatch(backupRecord)) {
+  if (manifestError !== undefined) {
+    process.stderr.write('错误: ' + manifestError + '\n');
+  } else if (backupRecord && isAuditOnlyBatch(backupRecord)) {
     process.stdout.write('\naudit       ' + backupRecord.id + '  (仅保留审计记录，数据库内容需手动处理)\n');
   } else if (backupRecord) {
     const note = target === 'devin' || target === 'opencode'

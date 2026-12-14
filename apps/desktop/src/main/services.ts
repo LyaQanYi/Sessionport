@@ -17,6 +17,7 @@ import {
   buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
+  describeBatchManifestFailure,
   describeBatchRegistrationFailure,
   describeDecision,
   describeMergeBackDecision,
@@ -1684,14 +1685,11 @@ export async function runImportArchive(
       batchHandle.abort();
       throw err;
     }
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      '批量导入已改写部分或全部目标会话，但备份清单 manifest.json 写入失败（已保留原始快照目录供手动恢复: ' +
-        batchHandle.dir +
-        '）: ' +
-        errMsg,
-      { cause: err },
-    );
+    const message = describeBatchManifestFailure(target, batchHandle.dir, err);
+    const details = results
+      .filter((item) => item.targetId !== undefined && (item.status === 'written' || item.status === 'failed'))
+      .map((item) => item.error ?? `已写入的目标会话 ID: ${item.targetId}`);
+    throw new Error([message, ...details].join('\n'), { cause: err });
   }
 }
 

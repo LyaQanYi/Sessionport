@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { isZipBuffer, parseSessionArchive } from '@sessionport/core';
+import { beginBackup, isZipBuffer, parseSessionArchive } from '@sessionport/core';
 
 import { openTargetApp } from '../src/official.ts';
 
@@ -513,7 +513,13 @@ test('批量写入 Devin 后全部登记超时仍返回目标 ID 并保留审计
     const state = join(dir, 'state');
     const source = join(dir, 'archive');
     writeSampleIr(join(source, 'sample.ir.json'));
-    mkdirSync(state);
+    const file = join(dir, 'previous.jsonl');
+    const previous = beginBackup({
+      stateHome: state, action: 'push', sourceKey: 'dsh:previous', target: 'codex',
+      targetId: 'previous', plannedPaths: [file], includeRegistry: false,
+    });
+    writeFileSync(file, '{}\n');
+    previous.finalize({ actualPaths: [file] });
     writeFileSync(join(state, '.sessionport.lock'), JSON.stringify({ pid: process.pid, token: 'held' }));
     const result = await runCli(
       ['push', source, '--to', 'devin', '--home', join(dir, 'devin'), '--state', state, '--json'],
@@ -534,6 +540,70 @@ test('批量写入 Devin 后全部登记超时仍返回目标 ID 并保留审计
     const undo = await runCli(['undo', backupId, '--state', state], dir);
     assert.equal(undo.code, 1);
     assert.match(undo.stderr, /仅有审计记录.*无法自动撤销/);
+    rmSync(join(state, '.sessionport.lock'));
+    const preview = await runCli(['undo', '--dry-run', '--json', '--state', state], dir);
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).opId, previous.id);
+    assert.ok(existsSync(file));
+    const applied = await runCli(['undo', '--json', '--state', state], dir);
+    assert.equal(applied.code, 0, applied.stderr);
+    assert.equal(JSON.parse(applied.stdout).opId, previous.id);
+    assert.equal(existsSync(file), false);
+    const empty = await runCli(['undo', '--state', state], dir);
+    assert.match(empty.stderr, /没有可撤销的操作记录/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('批量登记和清单均失败时，文本及 JSON 仍能定位已写入数据库的会话', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-cli-batch-manifest-'));
+  try {
+    const source = join(dir, 'archive');
+    const state = join(dir, 'state');
+    writeSampleIr(join(source, 'sample.ir.json'));
+    mkdirSync(state);
+    writeFileSync(join(state, '.sessionport.lock'), JSON.stringify({ pid: process.pid, token: 'held' }));
+    // 只在 CLI 子进程中阻止原子替换清单，保留真实的 SQLite 写入和登记超时。
+    const fault = join(dir, 'fail-manifest.mjs');
+    writeFileSync(fault, `
+      import fs from 'node:fs';
+      import { basename } from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (basename(to) === 'manifest.json') throw new Error('ENOSPC: manifest write failed');
+        return rename(from, to);
+      };
+      syncBuiltinESMExports();
+    `);
+    for (const json of [true, false]) {
+      const home = join(dir, json ? 'json' : 'text');
+      const result = await runCli(
+        ['push', source, '--to', 'devin', '--home', home, '--state', state, ...(json ? ['--json'] : [])],
+        dir,
+        { SESSIONPORT_LOCK_TIMEOUT_MS: '60', NODE_OPTIONS: '--import=' + pathToFileURL(fault).href },
+      );
+      assert.equal(result.code, 1);
+      const db = new DatabaseSync(join(home, 'sessions.db'), { readOnly: true });
+      try {
+        const id = db.prepare('SELECT id FROM sessions').get()?.id;
+        assert.ok(typeof id === 'string' && id.length > 0);
+        assert.ok(result.stdout.includes(id), result.stdout + result.stderr);
+        assert.match(result.stdout, /状态锁超时.*手动/);
+        assert.doesNotMatch(result.stdout + result.stderr, /快照目录|一键撤销/);
+        if (json) {
+          const report = JSON.parse(result.stdout);
+          assert.equal(report.items[0].targetId, id);
+          assert.equal(report.backupId, undefined);
+          assert.match(report.manifestError, /manifest\.json.*ENOSPC/);
+        } else {
+          assert.match(result.stderr, /manifest\.json.*ENOSPC/);
+        }
+      } finally {
+        db.close();
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
