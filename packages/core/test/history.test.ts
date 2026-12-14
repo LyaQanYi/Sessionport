@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import {
   applyUndo,
@@ -567,6 +569,254 @@ test('P1-1 & P1-5 & P2-3: 并发 mutateRegistryRef 不互相覆盖，且较旧 C
     });
     assert.equal(undoC1.cursorRestored, true);
     assert.deepEqual(restoredPaths, [backup2, backup1]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-3: beginBatchBackup 显式跟踪差量且全部登记失败时保存空 deltas，撤销不误删他进程新增的无关记录', async () => {
+  const dir = makeTempDir('sessionport-hist-p1-3-');
+  const stateHome = join(dir, 'state');
+  const batchFile = join(dir, 'batch-item-1.jsonl');
+  try {
+    const batch = beginBatchBackup({
+      stateHome,
+      target: 'codex',
+      includeRegistry: true,
+      explicitRegistryDeltas: true,
+    });
+
+    // 本批目标文件落盘，但所有 registry 登记均失败（成功登记数为 0）
+    batch.snapshotPaths([batchFile]);
+    writeFileSync(batchFile, '{"item":1}\n', 'utf8');
+    batch.recordItem({
+      sourceKey: 'claude-code:batch-failed-1',
+      targetId: 't-batch-1',
+      actualPaths: [batchFile],
+      registryMutationFailed: true,
+      caveats: ['登记超时'],
+    });
+
+    // 与此同时，另一个进程成功登记了一条与本批完全无关的会话记录
+    const otherMut = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:unrelated-other-proc',
+        target: 'codex',
+        targetId: 't-other',
+        targetPath: join(dir, 'other.jsonl'),
+        unit: 'rows',
+        targetUnits: 3,
+        sourceEvents: 3,
+        sourceHead: 'eo3',
+        updatedAt: '2026-12-09T00:00:00.000Z',
+      },
+      stateHome,
+    );
+
+    const rec = batch.finalize({ total: 1, succeeded: 0, skipped: 0, failed: 1 });
+    assert.deepEqual(rec.registry?.deltas, [], '显式跟踪差量且 0 条登记成功时必须保存空数组 []，绝不整表 diff');
+
+    // 撤销该批次：删除本批文件，绝不能误删他进程新增的无关记录
+    const undone = await applyUndo(rec, { stateHome });
+    assert.equal(undone.deletedFiles.includes(batchFile), true);
+    assert.equal(existsSync(batchFile), false);
+    assert.equal(undone.registryDeleted, false);
+
+    const liveReg = JSON.parse(readFileSync(otherMut.path, 'utf8')) as {
+      refs: Array<{ sourceKey: string; targetId: string }>;
+    };
+    assert.equal(liveReg.refs.length, 1);
+    assert.equal(liveReg.refs[0]!.sourceKey, 'claude-code:unrelated-other-proc');
+    assert.equal(liveReg.refs[0]!.targetId, 't-other');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-5: applyUndo 全程持状态锁串行化并发更新，且遭遇冲突时不写入 undoneAt 保持可重试', async () => {
+  const dir = makeTempDir('sessionport-hist-p2-5-');
+  const stateHome = join(dir, 'state');
+  const fileA = join(dir, 'a.jsonl');
+  const fileB = join(dir, 'b.jsonl');
+  const dummyCursorBackup = join(dir, 'cursor.bak.json');
+  writeFileSync(dummyCursorBackup, '{}', 'utf8');
+  const registryModuleUrl = pathToFileURL(join(import.meta.dirname, '..', 'src', 'registry.ts')).href;
+  try {
+    // 场景 1：applyUndo 持锁执行期间，子进程并发调用 mutateRegistryRef 更新同一 key 必须等待撤销释放锁
+    const hA = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:p25-a',
+      target: 'cursor',
+      targetId: 'comp-a',
+      plannedPaths: [fileA],
+      includeRegistry: true,
+    });
+    writeFileSync(fileA, '{"v":1}\n', 'utf8');
+    const mutA = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:p25-a',
+        target: 'cursor',
+        targetId: 'comp-a',
+        targetPath: fileA,
+        unit: 'rows',
+        targetUnits: 1,
+        sourceEvents: 1,
+        sourceHead: 'ea1',
+        updatedAt: '2026-12-09T00:00:00.000Z',
+      },
+      stateHome,
+    );
+    const recA = hA.finalize({
+      actualPaths: [fileA],
+      cursor: { dbPath: join(dir, 'state.vscdb'), composerId: 'comp-a', backupPath: dummyCursorBackup },
+      registryDeltas: [mutA.delta],
+    });
+
+    const childScript = `
+      import { mutateRegistryRef } from ${JSON.stringify(registryModuleUrl)};
+      const [stateHome, targetPath] = process.argv.slice(1);
+      mutateRegistryRef({
+        sourceKey: 'claude-code:p25-a',
+        target: 'cursor',
+        targetId: 'comp-a-after-undo',
+        targetPath,
+        unit: 'rows',
+        targetUnits: 9,
+        sourceEvents: 9,
+        sourceHead: 'ea9',
+        updatedAt: '2026-12-09T00:05:00.000Z',
+      }, stateHome);
+    `;
+
+    let childExitPromise: Promise<{ code: number | null; stderr: string; finishedAt: number }> | undefined;
+    let undoCallbackEndedAt = 0;
+    const undoA = await applyUndo(recA, {
+      stateHome,
+      restoreCursor: async () => {
+        // 在 applyUndo 受保护的临界区内启动子进程竞争同一状态锁
+        const child = spawn(
+          process.execPath,
+          ['--input-type=module', '-e', childScript, stateHome, fileA],
+          { stdio: ['ignore', 'ignore', 'pipe'] },
+        );
+        let stderr = '';
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        childExitPromise = new Promise((resolveDone) => {
+          child.on('close', (code) => resolveDone({ code, stderr, finishedAt: Date.now() }));
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        undoCallbackEndedAt = Date.now();
+      },
+    });
+    assert.equal(undoA.cursorRestored, true);
+    assert.equal(existsSync(fileA), false);
+    assert.ok(childExitPromise);
+    const childRes = await childExitPromise!;
+    assert.equal(childRes.code, 0, childRes.stderr);
+    assert.ok(
+      childRes.finishedAt >= undoCallbackEndedAt - 5,
+      '子进程 mutateRegistryRef 必须等待 applyUndo 释放状态锁后才能完成写入',
+    );
+    // 撤销先完成、子进程后写入：最终 registry 应精确保留子进程的 comp-a-after-undo
+    const regAfterConcurrent = JSON.parse(readFileSync(mutA.path, 'utf8')) as {
+      refs: Array<{ sourceKey: string; targetId: string }>;
+    };
+    assert.equal(regAfterConcurrent.refs.find((r) => r.sourceKey === 'claude-code:p25-a')?.targetId, 'comp-a-after-undo');
+
+    // 场景 2：在 applyUndo 取锁前同键已被更新为新值 -> 拒绝撤销、不改文件、不写 undoneAt，恢复后仍可重试成功
+    const hB = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:p25-b',
+      target: 'codex',
+      targetId: 'tb-v1',
+      plannedPaths: [fileB],
+      includeRegistry: true,
+    });
+    writeFileSync(fileB, '{"b":1}\n', 'utf8');
+    const mutB1 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:p25-b',
+        target: 'codex',
+        targetId: 'tb-v1',
+        targetPath: fileB,
+        unit: 'rows',
+        targetUnits: 1,
+        sourceEvents: 1,
+        sourceHead: 'eb1',
+        updatedAt: '2026-12-09T01:00:00.000Z',
+      },
+      stateHome,
+    );
+    const recB = hB.finalize({ actualPaths: [fileB], registryDeltas: [mutB1.delta] });
+
+    // 外部更新同键到 v2
+    mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:p25-b',
+        target: 'codex',
+        targetId: 'tb-v2',
+        targetPath: fileB,
+        unit: 'rows',
+        targetUnits: 2,
+        sourceEvents: 2,
+        sourceHead: 'eb2',
+        updatedAt: '2026-12-09T01:01:00.000Z',
+      },
+      stateHome,
+    );
+
+    await assert.rejects(() => applyUndo(recB, { stateHome }), /存在较新操作冲突/);
+    assert.equal(existsSync(fileB), true, '冲突拒绝时不得删除文件');
+    assert.equal(loadHistoryRecord(recB.id, stateHome)?.undoneAt, undefined, '冲突拒绝时不得写入 undoneAt');
+
+    // 恢复同键回 v1 后再次重试撤销必须成功
+    mutateRegistryRef(mutB1.delta.newEntry!, stateHome);
+    const retryUndoB = await applyUndo(loadHistoryRecord(recB.id, stateHome)!, { stateHome });
+    assert.equal(retryUndoB.deletedFiles.includes(fileB), true);
+    assert.equal(existsSync(fileB), false);
+    assert.ok(loadHistoryRecord(recB.id, stateHome)?.undoneAt);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-6: manifest.json 写入失败时 finalize 不标记 closed，重试不会误返回不可读的内存记录', () => {
+  const dir = makeTempDir('sessionport-hist-p2-6-');
+  const stateHome = join(dir, 'state');
+  const targetFile = join(dir, 'target.jsonl');
+  try {
+    const handle = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:p26',
+      target: 'codex',
+      targetId: 't-p26',
+      plannedPaths: [targetFile],
+      includeRegistry: true,
+    });
+    writeFileSync(targetFile, '{"ok":true}\n', 'utf8');
+
+    // 在 manifest.json 路径放置同名目录，跨平台稳定触发写入失败
+    const blockingDir = join(handle.dir, 'manifest.json');
+    mkdirSync(blockingDir, { recursive: true });
+
+    assert.throws(() => handle.finalize({ actualPaths: [targetFile], registryDeltas: [] }));
+    // 再次调用 finalize 绝不能因 closed 已被提前置 true 而静默返回内存对象
+    assert.throws(() => handle.finalize({ actualPaths: [targetFile], registryDeltas: [] }));
+    assert.equal(loadHistoryRecord(handle.id, stateHome), undefined);
+    assert.equal(listHistory(stateHome, 10).length, 0);
+
+    // 移除阻塞目录后重试 finalize 应成功持久化并可按 ID 读出
+    rmSync(blockingDir, { recursive: true, force: true });
+    const finalized = handle.finalize({ actualPaths: [targetFile], registryDeltas: [] });
+    const loaded = loadHistoryRecord(finalized.id, stateHome);
+    assert.ok(loaded, 'manifest.json 持久化成功后必须可按 ID 读回');
+    assert.equal(loaded.id, handle.id);
+    assert.equal(loaded.files.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

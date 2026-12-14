@@ -1595,3 +1595,232 @@ test('P1-2: 目标覆盖成功后 registry 锁超时时保留备份并可完整�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-1: 两个 Devin 父会话下的同名子代理独立同步后拥有各自登记键与目标文件，互不覆盖', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-1-devin-sub-'));
+  const devinHome = join(dir, 'devin');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(devinHome, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const dbPath = join(devinHome, 'sessions.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          working_directory TEXT,
+          backend_type TEXT,
+          model TEXT,
+          agent_mode TEXT,
+          created_at INTEGER,
+          last_activity_at INTEGER,
+          title TEXT,
+          main_chain_id INTEGER,
+          hidden INTEGER DEFAULT 0
+        );
+        CREATE TABLE message_nodes (
+          row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          node_id INTEGER NOT NULL,
+          parent_node_id INTEGER,
+          chat_message TEXT NOT NULL,
+          created_at INTEGER,
+          metadata TEXT,
+          UNIQUE (session_id, node_id)
+        );
+        CREATE TABLE subagent_heads (
+          session_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          chain_node_id INTEGER NOT NULL,
+          updated_at INTEGER,
+          PRIMARY KEY (session_id, agent_id)
+        );
+      `);
+      const now = Math.floor(Date.now() / 1000);
+      const iso = new Date(now * 1000).toISOString();
+      const insSession = db.prepare(
+        'INSERT INTO sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)',
+      );
+      const insNode = db.prepare(
+        'INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      const insSub = db.prepare(
+        'INSERT INTO subagent_heads (session_id, agent_id, chain_node_id, updated_at) VALUES (?, ?, ?, ?)',
+      );
+
+      for (const [sid, tag] of [
+        ['parent-alpha', 'ALPHA-UNIQUE-BODY'],
+        ['parent-beta', 'BETA-UNIQUE-BODY'],
+      ] as const) {
+        insSession.run(sid, repoDir, 'windsurf', 'claude-sonnet-4', 'accept-edits', now, now, 'Parent ' + sid, 1);
+        insNode.run(
+          sid,
+          1,
+          null,
+          JSON.stringify({ message_id: 'm_root', role: 'user', content: 'root-' + sid, metadata: { is_user_input: true, created_at: iso } }),
+          now,
+          null,
+        );
+        insNode.run(
+          sid,
+          2,
+          null,
+          JSON.stringify({ message_id: 'm_sub_u', role: 'user', content: 'task for ' + tag, metadata: { is_user_input: true, created_at: iso } }),
+          now + 1,
+          null,
+        );
+        insNode.run(
+          sid,
+          3,
+          2,
+          JSON.stringify({ message_id: 'm_sub_a', role: 'assistant', content: 'reply ' + tag, metadata: { created_at: iso } }),
+          now + 2,
+          null,
+        );
+        // 两个父会话都使用同名 agent_id = 'worker-1'
+        insSub.run(sid, 'worker-1', 3, now + 2);
+      }
+    } finally {
+      db.close();
+    }
+
+    const resA = await runMigration(
+      'devin',
+      { nativePath: dbPath, sessionId: 'parent-alpha#sub:worker-1' },
+      'codex',
+      { home: codexHome, stateHome },
+    );
+    const resB = await runMigration(
+      'devin',
+      { nativePath: dbPath, sessionId: 'parent-beta#sub:worker-1' },
+      'codex',
+      { home: codexHome, stateHome },
+    );
+
+    assert.equal(resA.sync.sourceKey, 'devin:parent-alpha#sub:worker-1');
+    assert.equal(resB.sync.sourceKey, 'devin:parent-beta#sub:worker-1');
+    assert.notEqual(resA.sessionId, resB.sessionId, '两个父会话下的同名子代理必须生成各自独立的目标会话');
+    assert.notEqual(resA.paths[0], resB.paths[0]);
+    assert.ok(readFileSync(resA.paths[0]!, 'utf8').includes('ALPHA-UNIQUE-BODY'));
+    assert.ok(readFileSync(resB.paths[0]!, 'utf8').includes('BETA-UNIQUE-BODY'));
+
+    const reg = JSON.parse(readFileSync(join(stateHome, 'registry.json'), 'utf8')) as {
+      refs: Array<{ sourceKey: string; targetId: string }>;
+    };
+    assert.equal(reg.refs.length, 2, 'registry 必须保存两条独立的子代理登记');
+    assert.ok(reg.refs.some((r) => r.sourceKey === 'devin:parent-alpha#sub:worker-1' && r.targetId === resA.sessionId));
+    assert.ok(reg.refs.some((r) => r.sourceKey === 'devin:parent-beta#sub:worker-1' && r.targetId === resB.sessionId));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-4: DSH 启用 register 写入已有工作区且后续 registry 锁超时时，撤销恢复原 workspace.json 并保留其他会话', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-4-dsh-ws-'));
+  const claudeHome = join(dir, 'claude');
+  const dshHome = join(dir, 'dsh');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    // 预置一个已有其他会话的共享 DSH storages/workspace.json
+    const wsPath = join(dshHome, 'storages', 'workspace.json');
+    mkdirSync(dirname(wsPath), { recursive: true });
+    const initialWorkspace = {
+      workspaces: [
+        {
+          id: 'ws-existing-1',
+          title: 'repo',
+          cwd: repoDir,
+          sessions: [{ id: 'session-existing-other', title: 'Other Existing Session' }],
+        },
+      ],
+    };
+    const originalWsJson = JSON.stringify(initialWorkspace, null, 2) + '\n';
+    writeFileSync(wsPath, originalWsJson, 'utf8');
+
+    const srcSid = '44444444-4444-4444-8444-444444444444';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p14');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-09T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'dsh workspace index test' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-09T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'dsh workspace reply' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 预置外部持锁 + 短超时，模拟 DSH 写入并注册 workspace.json 后 registry 登记超时
+    mkdirSync(stateHome, { recursive: true });
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    await assert.rejects(
+      () =>
+        runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'dsh', {
+          home: dshHome,
+          stateHome,
+          register: true,
+        }),
+      /状态锁超时.*已保留备份/,
+    );
+
+    // 确认备份记录保留且把已存在的 workspace.json 快照为 existed: true（绝不误记为新建文件）
+    const backups = listBackups(stateHome, 10);
+    assert.equal(backups.length, 1);
+    const failedBackup = backups[0]!;
+    const wsSnap = failedBackup.files.find((f) => f.path === wsPath);
+    assert.ok(wsSnap, '备份记录必须包含 storages/workspace.json');
+    assert.equal(wsSnap.existed, true, '已存在的共享 workspace.json 必须记作 existed: true');
+
+    // 释放锁并撤销：新写入的 DSH 会话被清理，共享 workspace.json 完整还原且保留原有其他会话
+    rmSync(lockPath, { force: true });
+    await undoBackup(failedBackup.id, { stateHome });
+    assert.equal(existsSync(wsPath), true, '撤销后共享 storages/workspace.json 必须仍然存在');
+    const restoredWsText = readFileSync(wsPath, 'utf8');
+    assert.equal(restoredWsText, originalWsJson);
+    assert.ok(restoredWsText.includes('session-existing-other'));
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

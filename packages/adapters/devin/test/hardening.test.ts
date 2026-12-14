@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
-import { IR_VERSION, validateIrBundle } from '@sessionport/core';
+import { IR_VERSION, sourceKeyOf, validateIrBundle } from '@sessionport/core';
 import type { IrBundle, IrEvent, IrEventDraft } from '@sessionport/core';
 
 import {
@@ -77,7 +77,7 @@ test('H-12: readDevinSession 支持 #sub:<agentId> 返回子代理会话而非�
 
     const subBundle = await readDevinSession(written.dbPath + '#' + subSummary.sessionId);
     assert.deepEqual(validateIrBundle(subBundle), []);
-    assert.equal(subBundle.root.source.nativeSessionId, 'worker-1');
+    assert.equal(subBundle.root.source.nativeSessionId, 'sess-parent#sub:worker-1');
     assert.equal(subBundle.children.length, 0);
     assert.ok(
       subBundle.root.events.some(
@@ -244,6 +244,72 @@ test('H-11 + H-12: readDevinSession 记录图片与非活跃分支丢弃 notice�
       allowOverwrite: true,
     });
     assert.equal(rewritten.nodeCount, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: 不同父会话下同名 Devin 子代理保留复合标识且拒绝直接向子代理回写/覆写', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-devin-p1-1-sub-'));
+  try {
+    const makeParent = (label: string, replyText: string): IrBundle =>
+      makeBundle(
+        chain([
+          { kind: 'message', id: 'r1', at: '2026-12-09T01:00:00.000Z', role: 'user', parts: [{ type: 'text', text: 'root-' + label }] },
+        ]),
+        {
+          cwd: dir,
+          children: [
+            {
+              session: {
+                id: 'claude-code:' + label + '#sub:worker-1',
+                source: { agent: 'claude-code', nativeSessionId: 'worker-1' },
+                meta: { cwd: dir, title: 'Worker ' + label },
+                events: chain([
+                  { kind: 'message', id: 's1', at: '2026-12-09T01:00:01.000Z', role: 'user', parts: [{ type: 'text', text: 'task-' + label }] },
+                  { kind: 'message', id: 's2', at: '2026-12-09T01:00:02.000Z', role: 'assistant', parts: [{ type: 'text', text: replyText }] },
+                ]),
+                head: 's2',
+                notices: [],
+              },
+              parentSessionId: 'claude-code:' + label,
+              label: 'worker',
+            },
+          ],
+        },
+      );
+
+    const wA = await writeDevinSession(makeParent('A', 'reply-from-A'), { home: dir, id: 'sess-a', includeChildren: true });
+    await writeDevinSession(makeParent('B', 'reply-from-B'), { home: dir, id: 'sess-b', includeChildren: true });
+
+    const subA = await readDevinSession(wA.dbPath + '#sess-a#sub:worker-1');
+    const subB = await readDevinSession(wA.dbPath + '#sess-b#sub:worker-1');
+    assert.equal(subA.root.source.nativeSessionId, 'sess-a#sub:worker-1');
+    assert.equal(subB.root.source.nativeSessionId, 'sess-b#sub:worker-1');
+    assert.equal(sourceKeyOf(subA.root.source, subA.root.id), 'devin:sess-a#sub:worker-1');
+    assert.equal(sourceKeyOf(subB.root.source, subB.root.id), 'devin:sess-b#sub:worker-1');
+
+    // 在支持写回子链前，必须拒绝向子代理执行增量回写或直接覆写
+    const delta = makeBundle(
+      chain([{ kind: 'message', id: 'd1', at: '2026-12-09T02:00:00.000Z', role: 'user', parts: [{ type: 'text', text: 'follow-up' }] }]),
+      { cwd: dir },
+    );
+    await assert.rejects(
+      () => appendDevinDelta(wA.dbPath + '#sess-a#sub:worker-1', delta),
+      /暂不支持直接向 Devin 子代理会话/,
+    );
+    await assert.rejects(
+      () => appendDevinDelta(wA.dbPath, delta, { id: 'sess-a#sub:worker-1' }),
+      /暂不支持直接向 Devin 子代理会话/,
+    );
+    await assert.rejects(
+      () => writeDevinSession(delta, { targetPath: wA.dbPath + '#sess-a#sub:worker-1', allowOverwrite: true }),
+      /暂不支持直接向 Devin 子代理会话/,
+    );
+    await assert.rejects(
+      () => writeDevinSession(delta, { home: dir, id: 'sess-a#sub:worker-1', allowOverwrite: true }),
+      /暂不支持直接向 Devin 子代理会话/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

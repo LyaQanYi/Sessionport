@@ -979,26 +979,24 @@ export async function writeCursorSession(
   ];
 
   const plannedKeys = [composerDataKey(composerId), ...bubbleRows.map((row) => row.key)];
-  const backupInfo = inspectPlannedKeys(dbPath, composerId, plannedKeys);
   let backupPath: string | undefined;
-  if (!dryRun) {
-    backupPath = writeBackup(options.backupDir, {
-      dbPath,
-      composerId,
-      rows,
-      existing: backupInfo.existing,
-      ...(backupInfo.existingHeaderRow !== undefined ? { existingHeaderRow: backupInfo.existingHeaderRow } : {}),
-    });
-  }
-  if (!options.allowOverwrite && backupInfo.existingKeys.length > 0) {
-    throw new Error(
-      '目标 key 已存在，拒绝覆盖已有 Cursor 会话: ' +
-        backupInfo.existingKeys.slice(0, 5).join(', ') +
-        (backupInfo.existingKeys.length > 5 ? ' …' : ''),
-    );
-  }
 
-  if (!dryRun) {
+  if (dryRun) {
+    const dryDb = openCursorDb(dbPath, { readOnly: true });
+    let backupInfo: ExistingKeys;
+    try {
+      backupInfo = inspectPlannedKeysOnDb(dryDb, composerId, plannedKeys);
+    } finally {
+      closeCursorDb(dryDb);
+    }
+    if (!options.allowOverwrite && backupInfo.existingKeys.length > 0) {
+      throw new Error(
+        '目标 key 已存在，拒绝覆盖已有 Cursor 会话: ' +
+          backupInfo.existingKeys.slice(0, 5).join(', ') +
+          (backupInfo.existingKeys.length > 5 ? ' …' : ''),
+      );
+    }
+  } else {
     const db = openCursorDb(dbPath);
     try {
       ensureCursorSchema(db);
@@ -1006,26 +1004,31 @@ export async function writeCursorSession(
       db.exec('PRAGMA synchronous = NORMAL;');
       db.exec('BEGIN IMMEDIATE;');
       try {
-        // 事务内再查一次：避免 inspectPlannedKeys 与 BEGIN 之间的竞态让 INSERT 覆盖旧 key
-        // （cursorDiskKV.key 是 UNIQUE ON CONFLICT REPLACE，冲突会静默替换而不是报错）。
-        if (options.allowOverwrite !== true) {
-          const headerExists = db.prepare('SELECT 1 AS present FROM composerHeaders WHERE composerId = ?').get(composerId);
-          if (headerExists !== undefined) {
-            throw new Error('目标 key 已存在，拒绝覆盖已有 Cursor 会话: ' + HEADER_TABLE + ':' + composerId);
-          }
-          const kvExists = db.prepare('SELECT 1 AS present FROM cursorDiskKV WHERE key = ?');
-          for (const key of plannedKeys) {
-            if (kvExists.get(key) !== undefined) {
-              throw new Error('目标 key 已存在，拒绝覆盖已有 Cursor 会话: ' + key);
-            }
-          }
+        // 在同一个 BEGIN IMMEDIATE 写事务内完成旧键读取、无损备份与覆盖写入：
+        // 避免备份后、开事务前 Cursor 并发写入的新气泡被前缀删除却未收入备份。
+        const backupInfo = inspectPlannedKeysOnDb(db, composerId, plannedKeys);
+        if (options.allowOverwrite !== true && backupInfo.existingKeys.length > 0) {
+          throw new Error(
+            '目标 key 已存在，拒绝覆盖已有 Cursor 会话: ' +
+              backupInfo.existingKeys.slice(0, 5).join(', ') +
+              (backupInfo.existingKeys.length > 5 ? ' …' : ''),
+          );
         }
+        backupPath = writeBackup(options.backupDir, {
+          dbPath,
+          composerId,
+          rows,
+          existing: backupInfo.existing,
+          ...(backupInfo.existingHeaderRow !== undefined ? { existingHeaderRow: backupInfo.existingHeaderRow } : {}),
+        });
+
         const replace = options.allowOverwrite === true;
-        if (replace) {
-          // 覆写已有会话时先清理旧 bubbleId:<composerId>:*，避免残留旧气泡导致 countCursorTarget 膨胀
-          const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
-          const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
-          db.prepare('DELETE FROM cursorDiskKV WHERE key >= ? AND key < ?').run(bubblePrefix, bubbleUpper);
+        if (replace && backupInfo.staleBubbleKeys.length > 0) {
+          // 仅删除已写入备份的旧气泡键，避免任何未备份气泡被范围删除误伤
+          const deleteStaleBubble = db.prepare('DELETE FROM cursorDiskKV WHERE key = ?');
+          for (const staleKey of backupInfo.staleBubbleKeys) {
+            deleteStaleBubble.run(staleKey);
+          }
         }
         const insertHeader = db.prepare(
           'INSERT' +
@@ -1106,6 +1109,7 @@ interface CursorBackupKvEntry {
 
 interface ExistingKeys {
   existingKeys: string[];
+  staleBubbleKeys: string[];
   existing: Record<string, CursorBackupKvEntry>;
   existingHeaderRow?: CursorHeaderRow;
 }
@@ -1150,54 +1154,57 @@ function decodeBackupKvValueForRestore(key: string, entry: CursorBackupKvEntry):
   throw new Error('Cursor 备份里的旧值格式无效，拒绝部分还原: ' + key);
 }
 
-function inspectPlannedKeys(dbPath: string, composerId: string, kvKeys: string[]): ExistingKeys {
+function inspectPlannedKeysOnDb(
+  db: ReturnType<typeof openCursorDb>,
+  composerId: string,
+  kvKeys: string[],
+): ExistingKeys {
   const existingKeys: string[] = [];
+  const staleBubbleKeys: string[] = [];
   const existing: ExistingKeys['existing'] = {};
   let existingHeaderRow: CursorHeaderRow | undefined;
-  const db = openCursorDb(dbPath, { readOnly: true });
-  try {
-    const headerRow = tableExists(db, HEADER_TABLE) ? readHeaderRow(db, composerId) : undefined;
-    if (headerRow !== undefined) {
-      existingKeys.push(HEADER_TABLE + ':' + composerId);
-      existing[HEADER_TABLE + ':' + composerId] = {
-        bytes: byteLength(headerRow.value),
-        valueType: 'text',
-        value: headerRow.value,
-      };
-      existingHeaderRow = headerRow;
-    }
-    const seen = new Set<string>();
-    const hasKvTable = tableExists(db, 'cursorDiskKV');
-    const selectOneKv = hasKvTable
-      ? db.prepare('SELECT value, typeof(value) AS valueType FROM cursorDiskKV WHERE key = ?')
-      : undefined;
-    for (const key of kvKeys) {
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (selectOneKv === undefined) continue;
-      const row = selectOneKv.get(key) as { value?: unknown; valueType?: unknown } | undefined;
-      if (row === undefined) continue;
-      existingKeys.push(key);
-      existing[key] = encodeSqliteKvValueForBackup(key, row.value, row.valueType);
-    }
-    // 同时检查既有 bubbleId:<composerId>:*，以便 allowOverwrite 删除旧气泡时仍可完整备份与回滚（含 BLOB/Uint8Array）
-    if (hasKvTable) {
-      const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
-      const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
-      const staleRows = db
-        .prepare('SELECT key, value, typeof(value) AS valueType FROM cursorDiskKV WHERE key >= ? AND key < ?')
-        .all(bubblePrefix, bubbleUpper) as Array<{ key?: unknown; value?: unknown; valueType?: unknown }>;
-      for (const row of staleRows) {
-        if (typeof row.key !== 'string' || seen.has(row.key)) continue;
-        seen.add(row.key);
-        existingKeys.push(row.key);
-        existing[row.key] = encodeSqliteKvValueForBackup(row.key, row.value, row.valueType);
-      }
-    }
-  } finally {
-    closeCursorDb(db);
+
+  const headerRow = tableExists(db, HEADER_TABLE) ? readHeaderRow(db, composerId) : undefined;
+  if (headerRow !== undefined) {
+    existingKeys.push(HEADER_TABLE + ':' + composerId);
+    existing[HEADER_TABLE + ':' + composerId] = {
+      bytes: byteLength(headerRow.value),
+      valueType: 'text',
+      value: headerRow.value,
+    };
+    existingHeaderRow = headerRow;
   }
-  return { existingKeys, existing, existingHeaderRow };
+  const seen = new Set<string>();
+  const hasKvTable = tableExists(db, 'cursorDiskKV');
+  const selectOneKv = hasKvTable
+    ? db.prepare('SELECT value, typeof(value) AS valueType FROM cursorDiskKV WHERE key = ?')
+    : undefined;
+  for (const key of kvKeys) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (selectOneKv === undefined) continue;
+    const row = selectOneKv.get(key) as { value?: unknown; valueType?: unknown } | undefined;
+    if (row === undefined) continue;
+    existingKeys.push(key);
+    existing[key] = encodeSqliteKvValueForBackup(key, row.value, row.valueType);
+  }
+  // 同时检查既有 bubbleId:<composerId>:*，以便 allowOverwrite 删除旧气泡时仍可完整备份与回滚（含 BLOB/Uint8Array）
+  if (hasKvTable) {
+    const bubblePrefix = BUBBLE_KEY_PREFIX + ':' + composerId + ':';
+    const bubbleUpper = BUBBLE_KEY_PREFIX + ':' + composerId + ';';
+    const staleRows = db
+      .prepare('SELECT key, value, typeof(value) AS valueType FROM cursorDiskKV WHERE key >= ? AND key < ?')
+      .all(bubblePrefix, bubbleUpper) as Array<{ key?: unknown; value?: unknown; valueType?: unknown }>;
+    for (const row of staleRows) {
+      if (typeof row.key !== 'string') continue;
+      staleBubbleKeys.push(row.key);
+      if (seen.has(row.key)) continue;
+      seen.add(row.key);
+      existingKeys.push(row.key);
+      existing[row.key] = encodeSqliteKvValueForBackup(row.key, row.value, row.valueType);
+    }
+  }
+  return { existingKeys, staleBubbleKeys, existing, existingHeaderRow };
 }
 
 /** 单条 Cursor 旧值无损备份上限（64 MiB）；超出时拒绝执行无法安全回滚的覆盖写入，绝不截断后删除原键 */

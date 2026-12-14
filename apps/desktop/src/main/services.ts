@@ -585,6 +585,8 @@ function buildAdapterWriteOpts(
   options: MigrationOptions & { dryRun: boolean; id?: string; targetPath?: string; allowOverwrite?: boolean },
 ): AdapterWriteOptions {
   const register = options.register === true && !options.dryRun;
+  // DSH dryRun 不会写盘，仅在 plannedPaths 中声明 storages/workspace.json 供备份提前快照既有共享索引
+  const registerWorkspace = target === 'dsh' ? options.register === true : register;
   return {
     dryRun: options.dryRun,
     id: options.id,
@@ -595,7 +597,7 @@ function buildAdapterWriteOpts(
     cwd: options.cwd ?? bundle.root.meta.cwd,
     includeChildren: options.includeChildren === true,
     register,
-    registerWorkspace: register,
+    registerWorkspace,
     normalizeTools: options.normalizeTools ?? true,
     targetPath: options.targetPath,
     slim: options.slim === true,
@@ -1005,6 +1007,7 @@ async function executeMigration(
 
   let writtenOutcome: AdapterWriteOutcome | undefined;
   let writtenPathForBackup = '';
+  let finalizingManifest = false;
   try {
     const writeOpts = buildAdapterWriteOpts(target, prepared.bundle, {
       ...options,
@@ -1063,6 +1066,7 @@ async function executeMigration(
             ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
           }
         : undefined;
+    finalizingManifest = true;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
       actualPaths: target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(outcome),
@@ -1086,6 +1090,18 @@ async function executeMigration(
       handle.abort();
       throw error;
     }
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (finalizingManifest) {
+      throw new Error(
+        '目标已写入且登记已完成，但备份清单 manifest.json 写入失败（无法通过撤销 ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '）: ' +
+          errMsg,
+        { cause: error },
+      );
+    }
     const cursor: CursorUndoInfo | undefined =
       target === 'cursor'
         ? {
@@ -1096,15 +1112,30 @@ async function executeMigration(
               : {}),
           }
         : undefined;
-    const errMsg = error instanceof Error ? error.message : String(error);
-    const preserved = handle.finalize({
-      targetId: writtenOutcome.targetId,
-      actualPaths:
-        target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(writtenOutcome),
-      ...(cursor !== undefined ? { cursor } : {}),
-      registryDeltas: [],
-      caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
-    });
+    let preserved: HistoryRecord;
+    try {
+      preserved = handle.finalize({
+        targetId: writtenOutcome.targetId,
+        actualPaths:
+          target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(writtenOutcome),
+        ...(cursor !== undefined ? { cursor } : {}),
+        registryDeltas: [],
+        caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+      });
+    } catch (finalizeErr) {
+      const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
+      throw new Error(
+        errMsg +
+          '（目标已写入，但备份清单 manifest.json 持久化也失败，无法通过撤销 ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '；清单错误: ' +
+          finMsg +
+          '）',
+        { cause: error },
+      );
+    }
     throw new Error(
       errMsg + '（目标已写入，已保留备份 ' + preserved.id + ' 供撤销恢复）',
       { cause: error },
@@ -1380,6 +1411,7 @@ export async function runImportArchive(
     target,
     targetHome: options.home,
     includeRegistry: true,
+    explicitRegistryDeltas: true,
     caveats: backupCaveatsFor(target, options.register),
     archivePath: parsed.abs,
   });
@@ -1568,6 +1600,7 @@ export async function runImportArchive(
             targetId: itemOutcome.targetId,
             actualPaths,
             ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+            registryMutationFailed: true,
             caveats: ['条目已写入但后续登记失败，已保留备份供撤销恢复: ' + (err instanceof Error ? err.message : String(err))],
           });
         }
@@ -1869,6 +1902,7 @@ export async function runMergeBack(
   });
 
   let writtenOutcome: AdapterWriteOutcome | undefined;
+  let finalizingManifest = false;
   try {
     const outcome =
       strategy === 'appendDelta'
@@ -1946,6 +1980,7 @@ export async function runMergeBack(
             ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
           }
         : undefined;
+    finalizingManifest = true;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
       actualPaths: prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin' ? [] : collectOutcomePaths(outcome),
@@ -1966,6 +2001,18 @@ export async function runMergeBack(
       handle.abort();
       throw error;
     }
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (finalizingManifest) {
+      throw new Error(
+        '合并已写入源会话且登记已完成，但备份清单 manifest.json 写入失败（无法通过撤销 ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '）: ' +
+          errMsg,
+        { cause: error },
+      );
+    }
     const cursor: CursorUndoInfo | undefined =
       prep.sourceAgent === 'cursor'
         ? {
@@ -1976,17 +2023,32 @@ export async function runMergeBack(
               : {}),
           }
         : undefined;
-    const errMsg = error instanceof Error ? error.message : String(error);
-    const preserved = handle.finalize({
-      targetId: writtenOutcome.targetId,
-      actualPaths:
-        prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin'
-          ? []
-          : collectOutcomePaths(writtenOutcome),
-      ...(cursor !== undefined ? { cursor } : {}),
-      registryDeltas: [],
-      caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
-    });
+    let preserved: HistoryRecord;
+    try {
+      preserved = handle.finalize({
+        targetId: writtenOutcome.targetId,
+        actualPaths:
+          prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin'
+            ? []
+            : collectOutcomePaths(writtenOutcome),
+        ...(cursor !== undefined ? { cursor } : {}),
+        registryDeltas: [],
+        caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+      });
+    } catch (finalizeErr) {
+      const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
+      throw new Error(
+        errMsg +
+          '（合并已写入源会话，但备份清单 manifest.json 持久化也失败，无法通过撤销 ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '；清单错误: ' +
+          finMsg +
+          '）',
+        { cause: error },
+      );
+    }
     throw new Error(
       errMsg + '（合并已写入源会话，已保留备份 ' + preserved.id + ' 供撤销恢复）',
       { cause: error },

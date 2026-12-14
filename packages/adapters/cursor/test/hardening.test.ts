@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -328,6 +329,114 @@ test('P1-1: Cursor 覆盖仅存在于旧会话中的 BLOB (Uint8Array) 气泡时
       assert.deepEqual(Array.from(restored.value), Array.from(rawBlob));
     } finally {
       closeCursorDb(dbAfterRestore);
+    }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('P1-2: Cursor 在单一 BEGIN IMMEDIATE 事务内读取、备份并覆盖，第二 SQLite 连接并发插入的新气泡不会静默丢失', async () => {
+  const fixture = createCursorFixture({ composers: [] });
+  const cid = '66666666-6666-4666-8666-666666666666';
+  const backupDir = join(fixture.home, 'backups');
+  const lateKey1 = 'bubbleId:' + cid + ':concurrent-after-preview';
+  const lateVal1 = JSON.stringify({ _v: 3, type: 2, bubbleId: 'concurrent-after-preview', text: 'late-bubble-1' });
+  const lateKey2 = 'bubbleId:' + cid + ':concurrent-in-flight';
+  const lateVal2 = JSON.stringify({ _v: 3, type: 2, bubbleId: 'concurrent-in-flight', text: 'late-bubble-2' });
+  try {
+    const v1 = makeIrBundle(
+      [
+        userMessage('v1-q', new Date(BASE_MS).toISOString()),
+        assistantMessage('v1-a', new Date(BASE_MS + 1000).toISOString()),
+      ],
+      { cwd: fixture.cwd, title: 'p12-v1' },
+    );
+    await writeCursorSession(v1, { home: fixture.home, composerId: cid, backupDir });
+
+    const v2 = makeIrBundle(
+      [userMessage('v2-overwrite', new Date(BASE_MS + 5000).toISOString())],
+      { cwd: fixture.cwd, title: 'p12-v2' },
+    );
+
+    // 1. 预览结束后、实际写入前，第二个 SQLite 连接插入一个新气泡
+    await writeCursorSession(v2, { home: fixture.home, composerId: cid, backupDir, allowOverwrite: true, dryRun: true });
+    const secondConn = openCursorDb(fixture.dbPath);
+    try {
+      secondConn.prepare('INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)').run(lateKey1, lateVal1);
+    } finally {
+      closeCursorDb(secondConn);
+    }
+
+    // 2. 启动第二个子进程持 BEGIN IMMEDIATE 事务插入另一条新气泡并短暂持锁后提交；
+    //    主进程并发调用 writeCursorSession，必须在取得 BEGIN IMMEDIATE 后再读取并备份，
+    //    确保两条新增气泡都收入同一份无损备份，绝不被范围删除静默丢失。
+    const writerScript = `
+      import { DatabaseSync } from 'node:sqlite';
+      const [dbPath, key, val] = process.argv.slice(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('BEGIN IMMEDIATE;');
+      process.stdout.write('LOCKED\\n');
+      const buf = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(buf, 0, 0, 120);
+      db.prepare('INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)').run(key, val);
+      db.exec('COMMIT;');
+      db.close();
+    `;
+    const child = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', writerScript, fixture.dbPath, lateKey2, lateVal2],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let childStderr = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      childStderr += chunk.toString();
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString();
+        if (stdout.includes('LOCKED')) resolveReady();
+      });
+      child.on('error', rejectReady);
+      child.on('close', (code) => {
+        if (!stdout.includes('LOCKED')) {
+          rejectReady(new Error('child exited before locking: code=' + String(code) + ' stderr=' + childStderr));
+        }
+      });
+    });
+
+    const childDone = new Promise<number | null>((resolveDone) => {
+      child.on('close', (code) => resolveDone(code));
+    });
+
+    const overwriteRes = await writeCursorSession(v2, {
+      home: fixture.home,
+      composerId: cid,
+      backupDir,
+      allowOverwrite: true,
+    });
+    const childCode = await childDone;
+    assert.equal(childCode, 0, childStderr);
+    assert.ok(overwriteRes.backupPath);
+
+    // 确认备份文件完整记录了第二连接写入的两条新气泡
+    const backupJson = JSON.parse(readFileSync(overwriteRes.backupPath!, 'utf8')) as {
+      existing: Record<string, { value?: string }>;
+    };
+    assert.equal(backupJson.existing[lateKey1]?.value, lateVal1);
+    assert.equal(backupJson.existing[lateKey2]?.value, lateVal2);
+
+    // 回滚备份后两条气泡都必须完整恢复
+    restoreCursorBackup(overwriteRes.backupPath!);
+    const checkDb = openCursorDb(fixture.dbPath, { readOnly: true });
+    try {
+      const r1 = checkDb.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(lateKey1) as { value?: string } | undefined;
+      const r2 = checkDb.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(lateKey2) as { value?: string } | undefined;
+      assert.equal(r1?.value, lateVal1);
+      assert.equal(r2?.value, lateVal2);
+    } finally {
+      closeCursorDb(checkDb);
     }
   } finally {
     fixture.cleanup();

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
@@ -188,7 +189,8 @@ export interface StateLockOptions {
   staleMs?: number;
 }
 
-const heldStateLocks = new Map<string, number>();
+const lockOwnershipContext = new AsyncLocalStorage<Map<string, number>>();
+const activeInProcessLocks = new Set<string>();
 
 interface LockPayload {
   pid?: unknown;
@@ -282,8 +284,45 @@ function defaultLockTimeoutMs(): number {
   return DEFAULT_LOCK_TIMEOUT_MS;
 }
 
+function tryCreateLockFile(lockPath: string, ownerToken: string): boolean {
+  if (activeInProcessLocks.has(lockPath)) return false;
+  let fd: number | undefined;
+  try {
+    fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
+    const payload = JSON.stringify({ pid: process.pid, token: ownerToken, createdAt: Date.now() }) + '\n';
+    writeFileSync(fd, payload, 'utf8');
+    closeSync(fd);
+    fd = undefined;
+    return true;
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EEXIST') throw err;
+    return false;
+  }
+}
+
+function releaseLockFile(lockPath: string, ownerToken: string): void {
+  activeInProcessLocks.delete(lockPath);
+  // 释放前核对锁文件所有权（pid + token），绝不误删其他新持有者的锁
+  const current = readLockPayload(lockPath);
+  if (current !== undefined && current.pid === process.pid && current.token === ownerToken) {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore if already removed
+    }
+  }
+}
+
 /**
- * 跨进程状态目录互斥锁（基于 O_EXCL 锁文件 + 随机所有权 token，支持同进程可重入、
+ * 跨进程状态目录互斥锁（基于 O_EXCL 锁文件 + 随机所有权 token，支持同执行上下文可重入、
  * 仅回收已确认失效持有者的陈旧锁，并在释放时严格校验所有权）。
  */
 export function withStateLock<T>(stateHome: string, fn: () => T, options: StateLockOptions = {}): T {
@@ -291,13 +330,14 @@ export function withStateLock<T>(stateHome: string, fn: () => T, options: StateL
   mkdirSync(homeDir, { recursive: true });
   const lockPath = join(homeDir, '.sessionport.lock');
 
-  const depth = heldStateLocks.get(lockPath) ?? 0;
-  if (depth > 0) {
-    heldStateLocks.set(lockPath, depth + 1);
+  const ctxMap = lockOwnershipContext.getStore();
+  const depth = ctxMap?.get(lockPath) ?? 0;
+  if (ctxMap !== undefined && depth > 0) {
+    ctxMap.set(lockPath, depth + 1);
     try {
       return fn();
     } finally {
-      heldStateLocks.set(lockPath, depth);
+      ctxMap.set(lockPath, depth);
     }
   }
 
@@ -307,46 +347,69 @@ export function withStateLock<T>(stateHome: string, fn: () => T, options: StateL
   const ownerToken = randomBytes(12).toString('hex');
 
   while (true) {
-    let fd: number | undefined;
+    if (tryCreateLockFile(lockPath, ownerToken)) break;
+    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error('获取 Sessionport 状态锁超时（' + timeoutMs + 'ms）: ' + lockPath);
+    }
+    sleepSync(20);
+  }
+
+  activeInProcessLocks.add(lockPath);
+  const nextCtx = new Map(ctxMap ?? []);
+  nextCtx.set(lockPath, 1);
+  try {
+    return lockOwnershipContext.run(nextCtx, fn);
+  } finally {
+    releaseLockFile(lockPath, ownerToken);
+  }
+}
+
+/**
+ * 异步跨进程状态目录互斥锁：持锁期间允许 await 且同异步上下文内的 withStateLock 可安全重入，
+ * 同进程并行异步调用与跨进程调用均严格串行。
+ */
+export async function withStateLockAsync<T>(
+  stateHome: string,
+  fn: () => Promise<T> | T,
+  options: StateLockOptions = {},
+): Promise<T> {
+  const homeDir = toAbsolute(stateHome);
+  mkdirSync(homeDir, { recursive: true });
+  const lockPath = join(homeDir, '.sessionport.lock');
+
+  const ctxMap = lockOwnershipContext.getStore();
+  const depth = ctxMap?.get(lockPath) ?? 0;
+  if (ctxMap !== undefined && depth > 0) {
+    ctxMap.set(lockPath, depth + 1);
     try {
-      fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
-      const payload = JSON.stringify({ pid: process.pid, token: ownerToken, createdAt: Date.now() }) + '\n';
-      writeFileSync(fd, payload, 'utf8');
-      closeSync(fd);
-      fd = undefined;
-      break;
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // ignore
-        }
-      }
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== 'EEXIST') throw err;
-      if (tryBreakStaleLock(lockPath, staleMs)) continue;
-      if (Date.now() >= deadline) {
-        throw new Error('获取 Sessionport 状态锁超时（' + timeoutMs + 'ms）: ' + lockPath);
-      }
-      sleepSync(20);
+      return await fn();
+    } finally {
+      ctxMap.set(lockPath, depth);
     }
   }
 
-  heldStateLocks.set(lockPath, 1);
-  try {
-    return fn();
-  } finally {
-    heldStateLocks.delete(lockPath);
-    // 释放前核对锁文件所有权（pid + token），绝不误删其他新持有者的锁
-    const current = readLockPayload(lockPath);
-    if (current !== undefined && current.pid === process.pid && current.token === ownerToken) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // ignore if already removed
-      }
+  const timeoutMs = Math.max(0, options.timeoutMs ?? defaultLockTimeoutMs());
+  const staleMs = Math.max(100, options.staleMs ?? DEFAULT_LOCK_STALE_MS);
+  const deadline = Date.now() + timeoutMs;
+  const ownerToken = randomBytes(12).toString('hex');
+
+  while (true) {
+    if (tryCreateLockFile(lockPath, ownerToken)) break;
+    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error('获取 Sessionport 状态锁超时（' + timeoutMs + 'ms）: ' + lockPath);
     }
+    await sleepAsync(20);
+  }
+
+  activeInProcessLocks.add(lockPath);
+  const nextCtx = new Map(ctxMap ?? []);
+  nextCtx.set(lockPath, 1);
+  try {
+    return await lockOwnershipContext.run(nextCtx, () => fn());
+  } finally {
+    releaseLockFile(lockPath, ownerToken);
   }
 }
 

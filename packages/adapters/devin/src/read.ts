@@ -356,12 +356,13 @@ export async function readDevinSession(input: string, options: ReadDevinOptions 
         const refInfo = subRefs.get(sub.agent_id);
         const label = refInfo?.profile ? refInfo.profile + ' (' + sub.agent_id + ')' : sub.agent_id;
         const childTitle = firstRealUserPrompt(subChain.events) ?? label;
+        const subNativeId = session.id + '#sub:' + sub.agent_id;
         const subSession: IrSession = {
           id: childId,
           source: {
             agent: DEVIN_AGENT,
             formatVersion: DEVIN_FORMAT_VERSION,
-            nativeSessionId: sub.agent_id,
+            nativeSessionId: subNativeId,
             nativePath: parsed.dbPath,
           },
           meta: {
@@ -398,7 +399,8 @@ export async function readDevinSession(input: string, options: ReadDevinOptions 
     }
 
     if (parsed.subagentId !== undefined) {
-      const matched = children.find((child) => child.session.source.nativeSessionId === parsed.subagentId);
+      const expectedNativeId = session.id + '#sub:' + parsed.subagentId;
+      const matched = children.find((child) => child.session.source.nativeSessionId === expectedNativeId);
       if (matched === undefined) {
         throw new Error(
           '找不到 Devin 子代理会话 ' + parsed.sessionId + '#sub:' + parsed.subagentId + '（库：' + parsed.dbPath + '）',

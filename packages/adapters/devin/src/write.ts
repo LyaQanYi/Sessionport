@@ -464,7 +464,10 @@ function buildDevinNodes(
 }
 
 function sanitizeSubagentId(child: IrChildSession, index: number, used: Set<string>): string {
-  const raw = child.session.source.nativeSessionId ?? child.session.id.split('#sub:').pop() ?? 'subagent_' + (index + 1);
+  const rawSource = child.session.source.nativeSessionId ?? child.session.id;
+  const raw = rawSource.includes('#sub:')
+    ? rawSource.slice(rawSource.lastIndexOf('#sub:') + 5) || 'subagent_' + (index + 1)
+    : rawSource || 'subagent_' + (index + 1);
   let candidate = raw.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 32) || 'subagent-' + (index + 1);
   if (used.has(candidate)) {
     candidate = candidate.slice(0, 24) + '-' + (index + 1);
@@ -473,11 +476,23 @@ function sanitizeSubagentId(child: IrChildSession, index: number, used: Set<stri
   return candidate;
 }
 
+function assertNotDevinSubagentTarget(spec: string | undefined, action: string): void {
+  if (spec !== undefined && spec.includes('#sub:')) {
+    throw new Error('暂不支持直接向 Devin 子代理会话执行' + action + ': ' + spec);
+  }
+}
+
 function resolveWriteDbAndId(options: WriteDevinOptions): { dbPath: string; sessionId: string } {
+  assertNotDevinSubagentTarget(options.id, '写入/回写');
   if (options.targetPath !== undefined && options.targetPath.trim().length > 0) {
     const raw = options.targetPath.trim();
     if (raw.includes('#')) {
       const parsed = parseDevinInput(raw, options.home);
+      if (parsed.subagentId !== undefined) {
+        throw new Error(
+          '暂不支持直接向 Devin 子代理会话执行写入/回写: ' + parsed.sessionId + '#sub:' + parsed.subagentId,
+        );
+      }
       return {
         dbPath: parsed.dbPath,
         sessionId: options.id ?? parsed.sessionId,
@@ -747,16 +762,23 @@ export async function appendDevinDelta(
   deltaBundle: IrBundle,
   options: AppendDevinDeltaOptions = {},
 ): Promise<AppendDevinDeltaReport> {
+  assertNotDevinSubagentTarget(options.id, '增量回写');
   let dbPath: string;
   let sessionId = options.id;
   if (targetPath.includes('#')) {
     const parsed = parseDevinInput(targetPath, options.home);
+    if (parsed.subagentId !== undefined) {
+      throw new Error(
+        '暂不支持直接向 Devin 子代理会话执行增量回写: ' + parsed.sessionId + '#sub:' + parsed.subagentId,
+      );
+    }
     dbPath = parsed.dbPath;
     sessionId = sessionId ?? parsed.sessionId;
   } else {
     const lower = targetPath.toLowerCase();
     dbPath = lower.endsWith('.db') || lower.endsWith('.sqlite') ? resolve(targetPath) : devinDbPath(options.home ?? targetPath);
   }
+  assertNotDevinSubagentTarget(sessionId, '增量回写');
   if (sessionId === undefined || sessionId.trim().length === 0) {
     throw new Error('appendDevinDelta 需要指定 sessionId（在 options.id 或 <dbPath>#<id> 中传入）');
   }

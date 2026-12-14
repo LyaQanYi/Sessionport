@@ -1181,13 +1181,20 @@ export async function writeDshSession(bundle: IrBundle, options: WriteDshOptions
   }
 
   let workspaceRegistered = false;
-  if (options.registerWorkspace === true && !dryRun) {
-    try {
-      await writeWorkspaceRegistration(home, cwd, sessionId);
-      workspaceRegistered = true;
-      paths.push(join(home, 'storages', 'workspace.json'));
-    } catch (error) {
-      losses.add('dsh.workspace-register-failed', 'workspace.json 注册失败（不影响会话文件）: ' + String(error), { count: 1, severity: 'warning' });
+  if (options.registerWorkspace === true) {
+    const workspaceFile = join(home, 'storages', 'workspace.json');
+    if (dryRun) {
+      // 预览阶段就声明共享索引路径，使外层备份提前快照已有 workspace.json，
+      // 避免实写后被误判为新建文件而在撤销时删除整个工作区索引。
+      paths.push(workspaceFile);
+    } else {
+      try {
+        await writeWorkspaceRegistration(home, cwd, sessionId);
+        workspaceRegistered = true;
+        paths.push(workspaceFile);
+      } catch (error) {
+        losses.add('dsh.workspace-register-failed', 'workspace.json 注册失败（不影响会话文件）: ' + String(error), { count: 1, severity: 'warning' });
+      }
     }
   }
 

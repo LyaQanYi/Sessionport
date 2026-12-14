@@ -577,6 +577,7 @@ async function writeWithBackup(input: {
   }
 
   let writtenOutcome: AdapterWriteOutcome | undefined;
+  let finalizingManifest = false;
   try {
     const outcome = await input.adapter.write(input.bundle, lockedOpts);
     writtenOutcome = outcome;
@@ -589,6 +590,7 @@ async function writeWithBackup(input: {
             ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
           }
         : undefined;
+    finalizingManifest = true;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
       actualPaths:
@@ -604,6 +606,18 @@ async function writeWithBackup(input: {
       handle.abort();
       throw error;
     }
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (finalizingManifest) {
+      throw new Error(
+        '目标会话已写入且登记已完成，但备份清单 manifest.json 写入失败（无法通过 undo ' +
+          handle.id +
+          ' 自动撤销；原始快照目录: ' +
+          handle.dir +
+          '）: ' +
+          errMsg,
+        { cause: error },
+      );
+    }
     const cursor: CursorUndoInfo | undefined =
       input.target === 'cursor'
         ? {
@@ -614,17 +628,32 @@ async function writeWithBackup(input: {
               : {}),
           }
         : undefined;
-    const errMsg = error instanceof Error ? error.message : String(error);
-    const preserved = handle.finalize({
-      targetId: writtenOutcome.targetId,
-      actualPaths:
-        input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
-          ? []
-          : collectOutcomePaths(writtenOutcome),
-      ...(cursor !== undefined ? { cursor } : {}),
-      registryDeltas: [],
-      caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
-    });
+    let preserved: HistoryRecord;
+    try {
+      preserved = handle.finalize({
+        targetId: writtenOutcome.targetId,
+        actualPaths:
+          input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
+            ? []
+            : collectOutcomePaths(writtenOutcome),
+        ...(cursor !== undefined ? { cursor } : {}),
+        registryDeltas: [],
+        caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+      });
+    } catch (finalizeErr) {
+      const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
+      throw new Error(
+        errMsg +
+          '（目标会话已写入，但备份清单 manifest.json 持久化也失败，无法通过 undo ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '；清单错误: ' +
+          finMsg +
+          '）',
+        { cause: error },
+      );
+    }
     throw new Error(
       errMsg + '（目标会话已写入，已保留备份 ' + preserved.id + '，可执行 sessionport undo ' + preserved.id + ' 恢复原内容）',
       { cause: error },
@@ -1243,6 +1272,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
   });
 
   let writtenOutcome: AdapterWriteOutcome | undefined;
+  let finalizingManifest = false;
   try {
     const outcome =
       strategy === 'appendDelta'
@@ -1313,6 +1343,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
             ...(typeof outcome.report.backupPath === 'string' ? { backupPath: outcome.report.backupPath } : {}),
           }
         : undefined;
+    finalizingManifest = true;
     const backupRecord = handle.finalize({
       targetId: outcome.targetId,
       actualPaths:
@@ -1352,6 +1383,18 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
       handle.abort();
       throw error;
     }
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (finalizingManifest) {
+      throw new Error(
+        '合并已写入源会话且登记已完成，但备份清单 manifest.json 写入失败（无法通过 undo ' +
+          handle.id +
+          ' 自动撤销；原始快照目录: ' +
+          handle.dir +
+          '）: ' +
+          errMsg,
+        { cause: error },
+      );
+    }
     const cursor: CursorUndoInfo | undefined =
       sourceAgent === 'cursor'
         ? {
@@ -1362,17 +1405,32 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
               : {}),
           }
         : undefined;
-    const errMsg = error instanceof Error ? error.message : String(error);
-    const preserved = handle.finalize({
-      targetId: writtenOutcome.targetId,
-      actualPaths:
-        sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
-          ? []
-          : collectOutcomePaths(writtenOutcome),
-      ...(cursor !== undefined ? { cursor } : {}),
-      registryDeltas: [],
-      caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
-    });
+    let preserved: HistoryRecord;
+    try {
+      preserved = handle.finalize({
+        targetId: writtenOutcome.targetId,
+        actualPaths:
+          sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
+            ? []
+            : collectOutcomePaths(writtenOutcome),
+        ...(cursor !== undefined ? { cursor } : {}),
+        registryDeltas: [],
+        caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+      });
+    } catch (finalizeErr) {
+      const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
+      throw new Error(
+        errMsg +
+          '（合并已写入源会话，但备份清单 manifest.json 持久化也失败，无法通过 undo ' +
+          handle.id +
+          ' 自动恢复；原始快照目录: ' +
+          handle.dir +
+          '；清单错误: ' +
+          finMsg +
+          '）',
+        { cause: error },
+      );
+    }
     throw new Error(
       errMsg + '（合并已写入源会话，已保留备份 ' + preserved.id + '，可执行 sessionport undo ' + preserved.id + ' 恢复原内容）',
       { cause: error },
@@ -2377,6 +2435,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
         target,
         targetHome,
         includeRegistry: true,
+        explicitRegistryDeltas: true,
         caveats: buildBackupCaveats(target, optsBase),
         archivePath: resolve(source),
       });
@@ -2562,6 +2621,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           targetId: outcome.targetId,
           actualPaths,
           ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
+          registryMutationFailed: true,
           caveats: [
             ...buildBackupCaveats(target, lockedOpts),
             '条目已写入但后续登记失败，已保留备份供 sessionport undo 恢复: ' + (regErr as Error).message,
