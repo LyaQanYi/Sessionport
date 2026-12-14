@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +17,7 @@ import {
   latestUndoableRecord,
   listHistory,
   loadHistoryRecord,
+  loadRegistry,
   mutateRegistryRef,
   planUndo,
   pruneHistory,
@@ -819,6 +822,60 @@ test('P2-6: manifest.json 写入失败时 finalize 不标记 closed，重试不�
     assert.equal(loaded.files.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('history: 登记落盘前或最终清单写入失败后可安全重试，仍拒绝外部改写', async (t) => {
+  const stateHome = makeTempDir('sessionport-undo-retry-');
+  const original = {
+    sourceKey: 'claude-code:undo-retry', target: 'cursor', targetId: 'composer',
+    targetPath: join(stateHome, 'state.vscdb'), unit: 'rows', targetUnits: 1, sourceEvents: 1,
+    sourceHead: 'v1', updatedAt: '2026-12-10T00:00:00Z',
+  } as const;
+  try {
+    const { path } = mutateRegistryRef(original, stateHome);
+    const handle = beginBackup({
+      stateHome, action: 'sync', sourceKey: original.sourceKey, target: original.target,
+      targetId: original.targetId, plannedPaths: [], includeRegistry: true,
+    });
+    const { delta } = mutateRegistryRef({ ...original, sourceHead: 'v2' }, stateHome);
+    const record = handle.finalize({ registryDeltas: [delta] });
+    const manifest = join(handle.dir, 'manifest.json');
+    const rename = fs.renameSync;
+    let failRegistry = true;
+    const blocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === path && failRegistry) throw new Error('registry write failed');
+      if (to === manifest && JSON.parse(readFileSync(from, 'utf8')).undoneAt) {
+        throw new Error('final manifest failed');
+      }
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(applyUndo(record, { stateHome }), /registry write failed/);
+      assert.equal(loadRegistry(stateHome).refs[0]?.sourceHead, 'v2');
+      failRegistry = false;
+      await assert.rejects(applyUndo(record, { stateHome }), /final manifest failed/);
+      assert.equal(loadHistoryRecord(record.id, stateHome)?.undoneAt, undefined);
+      assert.deepEqual(loadRegistry(stateHome).refs, [original]);
+    } finally {
+      blocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    mutateRegistryRef({ ...original, sourceHead: 'v3' }, stateHome);
+    await assert.rejects(applyUndo(record, { stateHome }), /冲突/);
+    assert.equal(loadRegistry(stateHome).refs[0]?.sourceHead, 'v3');
+    mutateRegistryRef(original, stateHome);
+    mutateRegistryRef({ ...original, sourceKey: 'claude-code:unrelated' }, stateHome);
+    const result = await applyUndo(record, { stateHome });
+    assert.equal(result.registryRestored, true);
+    assert.equal(loadRegistry(stateHome).refs.length, 2);
+    const done = loadHistoryRecord(record.id, stateHome)!;
+    assert.ok(done.undoneAt);
+    assert.equal(done.undoProgress, undefined);
+  } finally {
+    rmSync(stateHome, { recursive: true, force: true });
   }
 });
 

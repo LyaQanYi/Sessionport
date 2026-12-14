@@ -17,6 +17,8 @@ import {
   buildSessionArchive,
   bundleEventCount,
   collectOutcomePaths,
+  describeBatchManifestFailure,
+  describeBatchRegistrationFailure,
   describeDecision,
   describeMergeBackDecision,
   eventFingerprint,
@@ -1611,6 +1613,9 @@ export async function runImportArchive(
           paths: outcome.paths,
         });
       } catch (err) {
+        const message = itemOutcome !== undefined
+          ? describeBatchRegistrationFailure(target, itemOutcome.targetId, err)
+          : err instanceof Error ? err.message : String(err);
         if (itemOutcome !== undefined) {
           const cursorInfo: CursorUndoInfo | undefined =
             target === 'cursor'
@@ -1632,7 +1637,7 @@ export async function runImportArchive(
             actualPaths,
             ...(cursorInfo !== undefined ? { cursor: cursorInfo } : {}),
             registryMutationFailed: true,
-            caveats: ['条目已写入但后续登记失败，已保留备份供撤销恢复: ' + (err instanceof Error ? err.message : String(err))],
+            caveats: [message],
           });
         }
         failed += 1;
@@ -1644,8 +1649,9 @@ export async function runImportArchive(
           ...(entry.cwd !== undefined ? { originalCwd: entry.cwd } : {}),
           ...(remappedCwd !== undefined ? { remappedCwd } : {}),
           status: 'failed',
+          ...(itemOutcome !== undefined ? { targetId: itemOutcome.targetId } : {}),
           paths: itemOutcome?.paths ?? [],
-          error: err instanceof Error ? err.message : String(err),
+          error: message,
         });
       }
     }
@@ -1679,14 +1685,11 @@ export async function runImportArchive(
       batchHandle.abort();
       throw err;
     }
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      '批量导入已改写部分或全部目标会话，但备份清单 manifest.json 写入失败（已保留原始快照目录供手动恢复: ' +
-        batchHandle.dir +
-        '）: ' +
-        errMsg,
-      { cause: err },
-    );
+    const message = describeBatchManifestFailure(target, batchHandle.dir, err);
+    const details = results
+      .filter((item) => item.targetId !== undefined && (item.status === 'written' || item.status === 'failed'))
+      .map((item) => item.error ?? `已写入的目标会话 ID: ${item.targetId}`);
+    throw new Error([message, ...details].join('\n'), { cause: err });
   }
 }
 

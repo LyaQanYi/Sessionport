@@ -79,8 +79,27 @@ export interface BatchHistorySummary {
   items: BatchHistoryItem[];
 }
 
+/** 数据库写入不在批量撤销范围内，失败项和历史记录应给出同一条可定位的提示。 */
+export function describeBatchRegistrationFailure(target: AgentId, targetId: string, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (target === 'devin' || target === 'opencode') {
+    return `目标数据库写入已生效，但登记失败（${reason}）。无法通过撤销自动还原，请手动核查或清理 ${target} 会话 ${targetId}。`;
+  }
+  return `目标会话 ${targetId} 已写入，但登记失败（${reason}）。请查看批次备份及撤销说明。`;
+}
+
+export function describeBatchManifestFailure(target: AgentId, backupDir: string, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  const recovery = target === 'devin' || target === 'opencode'
+    ? `无法自动撤销数据库写入，请按目标会话 ID 手动核查 ${target}。`
+    : `已保留原始快照目录供手动恢复: ${backupDir}`;
+  return `批量导入备份清单 manifest.json 写入失败（${reason}）。${recovery}`;
+}
+
 export interface UndoProgress {
   filesRestored?: boolean;
+  /** 差量回滚即将落盘。重试时校验登记的前后值，不能据此直接跳过冲突检查。 */
+  registryRollbackStarted?: boolean;
   registryRestored?: boolean;
   cursorBackupsRestored?: string[];
 }
@@ -620,7 +639,12 @@ export function loadHistoryRecord(opId: string, stateHome?: string): HistoryReco
 }
 
 export function latestUndoableRecord(stateHome?: string): HistoryRecord | undefined {
-  return listHistory(stateHome, 0).find((record) => record.undoneAt === undefined);
+  return listHistory(stateHome, 0).find((record) => record.undoneAt === undefined && !isAuditOnlyBatch(record));
+}
+
+export function isAuditOnlyBatch(record: HistoryRecord): boolean {
+  return record.batch?.succeeded === 0 && (record.target === 'opencode' || record.target === 'devin') &&
+    record.files.length === 0 && record.registry?.deltas?.length === 0;
 }
 
 export function planUndo(record: HistoryRecord): UndoPlan {
@@ -653,6 +677,9 @@ export async function applyUndo(
   if (record.undoneAt !== undefined) {
     throw new Error('操作 ' + record.id + ' 已经撤销过（' + record.undoneAt + '）');
   }
+  if (isAuditOnlyBatch(record)) {
+    throw new Error('批次 ' + record.id + ' 仅有审计记录，无法自动撤销。请手动核查目标数据库中的会话。');
+  }
 
   const plan = planUndo(record);
   const caveats = [...plan.caveats];
@@ -683,6 +710,7 @@ export async function applyUndo(
     const baseRecord = persisted ?? record;
     const progress: UndoProgress = {
       filesRestored: baseRecord.undoProgress?.filesRestored === true,
+      registryRollbackStarted: baseRecord.undoProgress?.registryRollbackStarted === true,
       registryRestored: baseRecord.undoProgress?.registryRestored === true,
       cursorBackupsRestored: [...(baseRecord.undoProgress?.cursorBackupsRestored ?? [])],
     };
@@ -693,6 +721,7 @@ export async function applyUndo(
         caveats: dedupeStrings(caveats),
         undoProgress: {
           ...(progress.filesRestored ? { filesRestored: true } : {}),
+          ...(progress.registryRollbackStarted ? { registryRollbackStarted: true } : {}),
           ...(progress.registryRestored ? { registryRestored: true } : {}),
           ...(completedCursorSet.size > 0 ? { cursorBackupsRestored: [...completedCursorSet] } : {}),
         },
@@ -723,16 +752,22 @@ export async function applyUndo(
     const cursorConflictKey = (dbPath: string, composerId: string): string => resolve(dbPath) + '\0' + composerId;
 
     const regFile = join(stateHome, 'registry.json');
+    // registry.json 以整表原子替换。只在已记录回滚意图且所有受影响键都已回到旧值时跳过写入。
+    const conflictsWithDelta = (current: ExternalRef | undefined, delta: RegistryDeltaEntry): boolean =>
+      (progress.registryRollbackStarted === true || (delta.newEntry !== undefined && current !== undefined)) &&
+      JSON.stringify(current) !== JSON.stringify(delta.newEntry);
     if (!progress.registryRestored && record.registry !== undefined && Array.isArray(record.registry.deltas)) {
       const liveRegistry = existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry();
-      for (const delta of record.registry.deltas) {
-        const currentEntry = findRef(liveRegistry, delta.sourceKey, delta.target);
-        if (
-          delta.newEntry !== undefined &&
-          currentEntry !== undefined &&
-          JSON.stringify(currentEntry) !== JSON.stringify(delta.newEntry)
-        ) {
-          conflictDetails.push(`registry 记录 ${delta.sourceKey} -> ${delta.target} 已被较新操作修改`);
+      const deltas = record.registry.deltas;
+      progress.registryRestored = progress.registryRollbackStarted === true && deltas.length > 0 &&
+        deltas.every((delta) =>
+          JSON.stringify(findRef(liveRegistry, delta.sourceKey, delta.target)) === JSON.stringify(delta.previousEntry),
+        );
+      if (!progress.registryRestored) {
+        for (const delta of deltas) {
+          if (conflictsWithDelta(findRef(liveRegistry, delta.sourceKey, delta.target), delta)) {
+            conflictDetails.push(`registry 记录 ${delta.sourceKey} -> ${delta.target} 已被较新操作修改`);
+          }
         }
       }
     }
@@ -845,8 +880,8 @@ export async function applyUndo(
     }
 
     // 3. 回滚 registry 差量
-    let registryRestored = progress.registryRestored === true;
-    let registryDeleted = false;
+    let registryRestored = progress.registryRestored === true && existsSync(regFile);
+    let registryDeleted = progress.registryRestored === true && !registryRestored;
     if (record.registry !== undefined && !progress.registryRestored) {
       if (Array.isArray(record.registry.deltas)) {
         const current = existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry();
@@ -854,11 +889,7 @@ export async function applyUndo(
         let changed = false;
         for (const delta of record.registry.deltas) {
           const currentEntry = findRef(current, delta.sourceKey, delta.target);
-          if (
-            delta.newEntry !== undefined &&
-            currentEntry !== undefined &&
-            JSON.stringify(currentEntry) !== JSON.stringify(delta.newEntry)
-          ) {
+          if (conflictsWithDelta(currentEntry, delta)) {
             lateConflicts.push(`registry 记录 ${delta.sourceKey} -> ${delta.target} 在撤销期间被外部修改`);
             continue;
           }
@@ -877,6 +908,10 @@ export async function applyUndo(
               ' 存在较新操作冲突，已保留未撤销状态以便重试: ' +
               dedupeStrings(lateConflicts).join('；'),
           );
+        }
+        if (changed && !progress.registryRollbackStarted) {
+          progress.registryRollbackStarted = true;
+          persistProgress();
         }
         if (record.registry.existed === false && current.refs.length === 0) {
           if (existsSync(regFile)) {

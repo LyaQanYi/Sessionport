@@ -222,13 +222,22 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function tryRemoveLock(lockPath: string): boolean {
+  try {
+    unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    // 只有其他进程先移除了锁时才可立即重试。占用或权限错误也要退避。
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
 function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
   let stat: ReturnType<typeof statSync>;
   try {
     stat = statSync(lockPath);
-  } catch {
-    // 锁已被其他进程释放
-    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
   }
   const ageMs = Date.now() - stat.mtimeMs;
   const parsed = readLockPayload(lockPath);
@@ -242,12 +251,7 @@ function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
     if (ageMs >= 50) {
       const recheck = readLockPayload(lockPath);
       if (recheck !== undefined && recheck.pid === parsed.pid && recheck.token === parsed.token) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // ignore race
-        }
-        return true;
+        return tryRemoveLock(lockPath);
       }
     }
     return false;
@@ -265,12 +269,7 @@ function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
     ) {
       return false;
     }
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore race
-    }
-    return true;
+    return tryRemoveLock(lockPath);
   }
   return false;
 }
@@ -348,10 +347,10 @@ export function withStateLock<T>(stateHome: string, fn: () => T, options: StateL
 
   while (true) {
     if (tryCreateLockFile(lockPath, ownerToken)) break;
-    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
     if (Date.now() >= deadline) {
       throw new Error('获取 Sessionport 状态锁超时（' + timeoutMs + 'ms）: ' + lockPath);
     }
+    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
     sleepSync(20);
   }
 
@@ -396,10 +395,10 @@ export async function withStateLockAsync<T>(
 
   while (true) {
     if (tryCreateLockFile(lockPath, ownerToken)) break;
-    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
     if (Date.now() >= deadline) {
       throw new Error('获取 Sessionport 状态锁超时（' + timeoutMs + 'ms）: ' + lockPath);
     }
+    if (!activeInProcessLocks.has(lockPath) && tryBreakStaleLock(lockPath, staleMs)) continue;
     await sleepAsync(20);
   }
 

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +18,7 @@ import {
   resolveNodeForScript,
   runSqliteTransaction,
   withStateLock,
+  withStateLockAsync,
   writeFileAtomic,
   writeFileAtomicAsync,
 } from '../src/index.ts';
@@ -184,6 +187,38 @@ test('primitives: withStateLock 支持可重入、异常释放、陈旧锁恢复
       /状态锁超时/,
     );
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('primitives: 陈旧锁删除失败时同步和异步获取均退避并超时', async (t) => {
+  const dir = makeTempDir('sessionport-lock-busy-');
+  const path = join(dir, '.sessionport.lock');
+  const unlink = fs.unlinkSync;
+  let attempts = 0;
+  const blocked = t.mock.method(fs, 'unlinkSync', (file: fs.PathLike) => {
+    // 设置上限，避免忙等回归导致测试进程永久挂起。
+    if (file === path && ++attempts < 100) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    unlink(file);
+  });
+  syncBuiltinESMExports();
+  try {
+    const options = { staleMs: 100, timeoutMs: 60 };
+    for (const contents of ['', JSON.stringify({ pid: 999_999_999, token: 'dead' })]) {
+      writeFileSync(path, contents);
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(path, old, old);
+      attempts = 0;
+      assert.throws(() => withStateLock(dir, () => 'unexpected', options), /状态锁超时/);
+      assert.ok(attempts > 0 && attempts < 10);
+      attempts = 0;
+      await assert.rejects(withStateLockAsync(dir, () => 'unexpected', options), /状态锁超时/);
+      assert.ok(attempts > 0 && attempts < 10);
+      assert.equal(readFileSync(path, 'utf8'), contents);
+    }
+  } finally {
+    blocked.mock.restore();
+    syncBuiltinESMExports();
     rmSync(dir, { recursive: true, force: true });
   }
 });
