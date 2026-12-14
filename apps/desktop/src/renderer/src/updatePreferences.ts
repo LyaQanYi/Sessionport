@@ -160,12 +160,8 @@ export function useAppUpdater(locale: 'zh-CN' | 'en-US'): AppUpdaterState {
     setProgress({ phase: 'fetching', assetName: result.primaryAsset?.name });
     try {
       const outcome = await api.downloadAndInstallUpdate({
-        version: result.latestVersion,
         tag: result.latestTag,
-        releaseUrl: result.releaseUrl,
-        primaryAsset: result.primaryAsset,
-        fallbackAsset: result.fallbackAsset,
-        checksumAsset: result.checksumAsset,
+        version: result.latestVersion,
       });
       setInstallResult(outcome);
       setProgress(null);

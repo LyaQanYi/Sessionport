@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowDown,
@@ -690,6 +690,7 @@ export function MigratePage(props: {
   sourceIntent?: { mode: 'local' | 'file'; seq: number };
 }) {
   const { locale, t, tError, tDecision, tSyncDescription } = useT();
+  const queryClient = useQueryClient();
   const sessionsQuery = useQuery({ queryKey: ['sessions'], queryFn: api.listSessions });
   const capsQuery = useQuery({ queryKey: ['capabilities'], queryFn: api.capabilities });
   const backupsQuery = useQuery({ queryKey: ['backups'], queryFn: () => api.listBackups({ limit: 15 }) });
@@ -712,7 +713,7 @@ export function MigratePage(props: {
   const [normalizeTools, setNormalizeTools] = useState(true);
   const [dshMode, setDshMode] = useState<'full' | 'slim' | 'compact'>('compact');
   const [summaryEngine, setSummaryEngine] = useState<'off' | 'claude' | 'codex'>('off');
-  const [agHandoffOnly, setAgHandoffOnly] = useState(false);
+  const [agHandoffOnly, setAgHandoffOnly] = useState(true);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [mode, setMode] = useState<DivergedMode>('auto');
   const [guidesOpen, setGuidesOpen] = useState(false);
@@ -803,10 +804,23 @@ export function MigratePage(props: {
     }
   }, [target, targets]);
 
+  const optionsSignature = useMemo(
+    () =>
+      JSON.stringify({
+        register,
+        includeChildren,
+        normalizeTools,
+        ...(target === 'dsh' ? { dshMode, summaryEngine } : {}),
+        ...(target === 'antigravity' ? { agHandoffOnly } : {}),
+      }),
+    [register, includeChildren, normalizeTools, target, dshMode, summaryEngine, agHandoffOnly],
+  );
+
   const selectionVersionRef = useRef(0);
-  const prevSelectionRef = useRef<{ sourceKey: string | null; target: AgentId | null }>({
+  const prevSelectionRef = useRef<{ sourceKey: string | null; target: AgentId | null; optionsSignature: string }>({
     sourceKey: effectiveSourceKey,
     target,
+    optionsSignature,
   });
   const previewActiveRef = useRef(false);
   const batchPreviewActiveRef = useRef(false);
@@ -870,12 +884,12 @@ export function MigratePage(props: {
       ? {
           slim: dshMode === 'slim',
           compact: dshMode === 'compact',
-          ...(summaryEngine === 'off'
-            ? {}
-            : { summaryCommand: summaryEngine === 'claude' ? 'claude -p' : 'codex exec -' }),
+          ...(summaryEngine === 'off' ? {} : { summaryEngine }),
         }
       : {}),
-    ...(forTarget === 'antigravity' ? { handoffOnly: agHandoffOnly } : {}),
+    ...(forTarget === 'antigravity'
+      ? { handoffOnly: agHandoffOnly, createConversation: !agHandoffOnly }
+      : {}),
   });
 
   const preview = useMutation({
@@ -919,6 +933,7 @@ export function MigratePage(props: {
           cwdRemap: sourceMode === 'file' ? effectiveCwdRemap : undefined,
         });
       }
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] });
       void backupsQuery.refetch();
     },
   });
@@ -944,6 +959,7 @@ export function MigratePage(props: {
           sourceKey: ctx.sourceKey,
           version: ctx.version,
         });
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] });
         void backupsQuery.refetch();
       }
     },
@@ -981,6 +997,7 @@ export function MigratePage(props: {
           version: ctx.version,
           cwdRemap: ctx.cwdRemap,
         });
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] });
         void backupsQuery.refetch();
       }
     },
@@ -1003,6 +1020,7 @@ export function MigratePage(props: {
       if (ctx.version !== selectionVersionRef.current) return;
       if (result.succeeded > 0) {
         batchPreview.mutate(ctx);
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] });
         void backupsQuery.refetch();
       }
     },
@@ -1021,13 +1039,23 @@ export function MigratePage(props: {
     setMode('auto');
   };
 
+  const resetPreviewForOptionsChangeRef = useRef<() => void>(() => {});
+  resetPreviewForOptionsChangeRef.current = () => {
+    selectionVersionRef.current += 1;
+    preview.reset();
+    batchPreview.reset();
+  };
+
   useEffect(() => {
     const prev = prevSelectionRef.current;
     if (prev.sourceKey !== effectiveSourceKey || prev.target !== target) {
-      prevSelectionRef.current = { sourceKey: effectiveSourceKey, target };
+      prevSelectionRef.current = { sourceKey: effectiveSourceKey, target, optionsSignature };
       resetForSelectionChangeRef.current();
+    } else if (prev.optionsSignature !== optionsSignature) {
+      prevSelectionRef.current = { sourceKey: effectiveSourceKey, target, optionsSignature };
+      resetPreviewForOptionsChangeRef.current();
     }
-  }, [effectiveSourceKey, target]);
+  }, [effectiveSourceKey, target, optionsSignature]);
 
   const matchesCurrentSelection = (ctx?: SelectionCtx | BatchActionCtx): boolean =>
     ctx !== undefined &&

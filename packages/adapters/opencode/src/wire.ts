@@ -10,8 +10,10 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+
+import { expandHome, resolveNodeForScript } from '@sessionport/core';
 
 const execFileAsync = promisify(execFile);
 
@@ -207,11 +209,11 @@ export function detectOpencodeExportFormat(raw: OpencodeExport): OpencodeExportF
 
 /** opencode 数据目录（XDG_DATA_HOME/opencode，Windows 兼容 APPDATA / LOCALAPPDATA 探测，默认 ~/.local/share/opencode） */
 export function opencodeDataDir(explicit?: string): string {
-  if (explicit) return explicit;
+  if (explicit) return expandHome(explicit);
   const fromEnv = process.env.OPENCODE_DATA_DIR;
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return expandHome(fromEnv);
   const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return join(xdg, 'opencode');
+  if (xdg) return join(expandHome(xdg), 'opencode');
   if (process.platform === 'win32') {
     const candidates = [
       join(homedir(), '.local', 'share', 'opencode'),
@@ -229,9 +231,77 @@ export function opencodeDataDir(explicit?: string): string {
 
 /** 默认数据库路径：$OPENCODE_DB 或 <dataDir>/opencode.db */
 export function opencodeDbPath(explicit?: string): string {
-  if (explicit) return explicit;
-  if (process.env.OPENCODE_DB) return process.env.OPENCODE_DB;
+  if (explicit) return expandHome(explicit);
+  if (process.env.OPENCODE_DB) return expandHome(process.env.OPENCODE_DB);
   return join(opencodeDataDir(), 'opencode.db');
+}
+
+export interface OpencodeHomePaths {
+  dbPath: string;
+  dataDir: string;
+  xdgDataHome?: string;
+}
+
+/**
+ * 统一解析 `--home` 对应的 OpenCode 数据库与数据目录（供 list / read / write / verify 共用）：
+ * - 传入 `.db` 文件或既有常规文件 -> 直接定位该文件；
+ * - 传入目录 `/foo`：若 `/foo/opencode.db` 存在则用直接布局；
+ *   若仅 `/foo/opencode/opencode.db` 存在则兼容 XDG 嵌套布局（`dataDir=/foo/opencode`, `XDG_DATA_HOME=/foo`）；
+ *   若均不存在则默认采用 `/foo/opencode.db`（目录名为 `opencode` 时附带 `XDG_DATA_HOME=<dirname>`）。
+ */
+export function resolveOpencodeHomePaths(home: string): OpencodeHomePaths {
+  const resolved = resolve(expandHome(home.trim()));
+  let isDbFile = resolved.endsWith('.db');
+  if (!isDbFile) {
+    try {
+      if (statSync(resolved).isFile()) isDbFile = true;
+    } catch {
+      // ignore
+    }
+  }
+  if (isDbFile) {
+    const dir = dirname(resolved);
+    return {
+      dbPath: resolved,
+      dataDir: dir,
+      ...(basename(dir).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(dir) } : {}),
+    };
+  }
+  const directDb = join(resolved, 'opencode.db');
+  if (existsSync(directDb)) {
+    return {
+      dbPath: directDb,
+      dataDir: resolved,
+      ...(basename(resolved).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(resolved) } : {}),
+    };
+  }
+  const nestedDir = join(resolved, 'opencode');
+  const nestedDb = join(nestedDir, 'opencode.db');
+  if (existsSync(nestedDb)) {
+    return {
+      dbPath: nestedDb,
+      dataDir: nestedDir,
+      xdgDataHome: resolved,
+    };
+  }
+  return {
+    dbPath: directDb,
+    dataDir: resolved,
+    ...(basename(resolved).toLowerCase() === 'opencode' ? { xdgDataHome: dirname(resolved) } : {}),
+  };
+}
+
+/**
+ * 统一 `--home` 环境变量映射，与 `resolveOpencodeHomePaths` / `list.ts` 保持完全一致。
+ */
+export function opencodeHomeEnv(home?: string): Record<string, string> {
+  if (typeof home !== 'string' || home.trim().length === 0) return {};
+  const paths = resolveOpencodeHomePaths(home);
+  return {
+    OPENCODE_DB: paths.dbPath,
+    OPENCODE_DATA_DIR: paths.dataDir,
+    ...(paths.xdgDataHome !== undefined ? { XDG_DATA_HOME: paths.xdgDataHome } : {}),
+  };
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -280,9 +350,94 @@ export function opencodeCliBinary(explicit?: string): string {
   return 'opencode';
 }
 
-export function opencodeSpawnTarget(binary: string, args: string[]): { command: string; args: string[] } {
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    return { command: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/c', binary, ...args] };
+const CMD_SHELL_META_RE = /[&|<>^%!\r\n\x00-\x1f]/;
+
+/**
+ * 从 Windows `.cmd` / `.bat` shim 中解析底层 JS/Node 入口或 `.exe`，
+ * 以便用 `shell: false` 直接启动进程，彻底避免 `cmd.exe /d /c` 命令注入（CVE-2024-27980 / BatBadBut）
+ * 以及 Node 24 下直接以 `shell: false` 启动 `.cmd` 触发的 `EINVAL`。
+ */
+function resolveWindowsCmdUnderlyingTarget(
+  cmdPath: string,
+  args: readonly string[],
+): { command: string; args: string[]; envPatch?: Record<string, string> } | undefined {
+  const siblingExe = cmdPath.replace(/\.(cmd|bat)$/i, '.exe');
+  if (siblingExe !== cmdPath && existsSync(siblingExe)) {
+    return { command: siblingExe, args: [...args] };
+  }
+  try {
+    const raw = readFileSync(cmdPath, 'utf8');
+    const dir = dirname(cmdPath);
+
+    // 1. 优先匹配显式 JS/MJS/CJS 入口（如 "%dp0%\node_modules\...\cli.mjs"）
+    const jsMatch = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+\.(?:m?c?js))"/i.exec(raw);
+    if (jsMatch !== null && jsMatch[1] !== undefined) {
+      const candidate = resolve(dir, jsMatch[1].replace(/\\/g, '/'));
+      if (existsSync(candidate)) {
+        return resolveNodeForScript(candidate, args, { platform: 'win32' });
+      }
+    }
+
+    // 2. 支持 npm/pnpm/yarn 包装脚本指向的无扩展名 Node 入口（如 "%_prog%" "%dp0%\node_modules\opencode-ai\bin\opencode" %*）
+    const nodeInvokedRe =
+      /(?:^|[\s&|])"?(?:node(?:\.exe)?|%_prog%)"?\s+(?:(?:--?[A-Za-z0-9_-]+(?:=[^\s"]+)?|"[^"\r\n]+")\s+)*"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+)"/gim;
+    let nodeMatch: RegExpExecArray | null;
+    while ((nodeMatch = nodeInvokedRe.exec(raw)) !== null) {
+      const rel = nodeMatch[1];
+      if (!rel) continue;
+      const candidate = resolve(dir, rel.replace(/\\/g, '/'));
+      if (!existsSync(candidate)) continue;
+      if (/\.(?:exe|cmd|bat|com)$/i.test(candidate)) continue;
+      if (statSync(candidate).isFile()) {
+        return resolveNodeForScript(candidate, args, { platform: 'win32' });
+      }
+    }
+
+    // 3. 兜底匹配包装脚本中引用的嵌套 .exe 或带 node shebang 的无扩展名脚本
+    const anyTargetRe = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+)"/gi;
+    let targetMatch: RegExpExecArray | null;
+    while ((targetMatch = anyTargetRe.exec(raw)) !== null) {
+      const rel = targetMatch[1];
+      if (!rel) continue;
+      const candidate = resolve(dir, rel.replace(/\\/g, '/'));
+      if (!existsSync(candidate)) continue;
+      if (/[/\\]node\.exe$/i.test(candidate)) continue;
+      if (/\.exe$/i.test(candidate) && statSync(candidate).isFile()) {
+        return { command: candidate, args: [...args] };
+      }
+      if (!/\.(?:cmd|bat|com)$/i.test(candidate) && statSync(candidate).isFile()) {
+        const head = readFileSync(candidate, 'utf8').slice(0, 128);
+        if (/^#!.*\bnode\b/i.test(head)) {
+          return resolveNodeForScript(candidate, args, { platform: 'win32' });
+        }
+      }
+    }
+  } catch {
+    // ignore read error
+  }
+  return undefined;
+}
+
+export function opencodeSpawnTarget(
+  binary: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; envPatch?: Record<string, string> } {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    const resolved = resolveWindowsCmdUnderlyingTarget(binary, args);
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    if (CMD_SHELL_META_RE.test(binary) || args.some((arg) => CMD_SHELL_META_RE.test(arg))) {
+      throw new Error(
+        '拒绝通过 Windows .cmd/.bat 传递包含 shell 元字符的参数（请改用直接二进制或移除非法字符以防命令注入）',
+      );
+    }
+    throw new Error(
+      '无法解析 Windows .cmd/.bat 包装脚本的底层可执行入口（Node 24 在 shell:false 下无法直接启动批处理文件）: ' +
+        binary +
+        '（请通过 OPENCODE_BIN 指定 opencode.exe 或 JS 入口路径）',
+    );
   }
   return { command: binary, args };
 }
@@ -322,7 +477,8 @@ export async function detectOpencodeCliVersion(binary: string, env?: Record<stri
   try {
     const invocation = opencodeSpawnTarget(binary, ['--version']);
     const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env, ...invocation.envPatch },
+      shell: false,
       timeout: 5000,
       ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     });

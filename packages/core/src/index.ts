@@ -12,3 +12,6 @@ export * from './history.ts';
 export * from './merge.ts';
 export * from './doctor.ts';
 export * from './archive.ts';
+export * from './io.ts';
+export * from './sqlite.ts';
+

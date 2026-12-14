@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
-import { expandHome, pathBaseName } from '@sessionport/core';
+import { expandHome, isSafePathSegment, pathBaseName } from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 export type QoderVariant = 'qoder' | 'qoder-cn';
@@ -277,6 +277,7 @@ export function listQoderSessionFiles(home: string): QoderSessionFile[] {
 }
 
 export function findQoderSessionFile(home: string, sessionId: string): string | undefined {
+  if (!isSafePathSegment(sessionId)) return undefined;
   const projects = qoderProjectsDir(home);
   if (!existsSync(projects)) return undefined;
   for (const entry of readdirSync(projects, { withFileTypes: true })) {

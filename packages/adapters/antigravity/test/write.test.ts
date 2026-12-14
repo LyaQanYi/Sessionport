@@ -265,6 +265,7 @@ test('配置 lsAddress + csrfToken 时自动查询 projectId 并调用 Conversat
     const outcome = await writeAntigravitySession(bundle, {
       home: dir,
       cwd: repoDir,
+      createConversation: true,
       lsAddress: `127.0.0.1:${port}`,
       csrfToken: 'csrf-secret-xyz',
       model: 'gemini-4-neon',
@@ -314,6 +315,7 @@ test('CreateConversation 返回 HTTP 错误时抛出清晰错误而不是静默�
       () =>
         writeAntigravitySession(bundle, {
           home: dir,
+          createConversation: true,
           lsAddress: `127.0.0.1:${port}`,
           csrfToken: 'bad-token',
         }),

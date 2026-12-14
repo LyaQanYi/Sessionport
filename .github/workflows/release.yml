@@ -9,8 +9,73 @@ permissions:
   contents: write
 
 jobs:
+  preflight:
+    name: release preflight checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck (workspace)
+        run: pnpm typecheck
+      - name: Typecheck (desktop)
+        run: pnpm --dir apps/desktop typecheck
+      - name: Run core / adapter / CLI tests
+        run: pnpm test
+      - name: Run desktop tests
+        run: pnpm test:desktop
+      - name: Pack check (sesport CLI bundle)
+        run: pnpm pack:check
+      - name: Verify package.json version consistency & tag match
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const files = ["package.json", "packages/cli/package.json", "apps/desktop/package.json"];
+            const versions = files.map((f) => [f, JSON.parse(readFileSync(f, "utf8")).version]);
+            const unique = new Set(versions.map(([, v]) => v));
+            if (unique.size !== 1) {
+              console.error("Version mismatch across package.json files:", Object.fromEntries(versions));
+              process.exit(1);
+            }
+            const pkgVersion = versions[0][1];
+            const ref = process.env.GITHUB_REF || "";
+            const refName = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("refs/tags/")) {
+              const expectedTag = "v" + pkgVersion;
+              if (refName !== expectedTag) {
+                console.error(`Tag ${refName} does not match package.json version ${pkgVersion} (expected ${expectedTag})`);
+                process.exit(1);
+              }
+            }
+            console.log("Version consistency OK:", pkgVersion);
+          '
+      - name: Verify bilingual changelog entries (strict)
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          TAG=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$(node --input-type=module -e 'import { readFileSync } from "node:fs"; console.log(JSON.parse(readFileSync("package.json", "utf8")).version)')"
+          fi
+          node scripts/extract-changelog.mjs --strict "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+
   publish-npm:
     name: publish CLI to npm
+    needs: [preflight]
     runs-on: ubuntu-latest
     env:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -35,6 +100,7 @@ jobs:
 
   desktop-dmg:
     name: build macOS dmg/zip
+    needs: [preflight]
     # workflow_dispatch 只用来补发 npm，避免手动触发时创建一个名为 "main" 的 Release
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
@@ -58,6 +124,7 @@ jobs:
 
   desktop-win:
     name: build Windows setup exe
+    needs: [preflight]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest
     steps:
@@ -81,7 +148,7 @@ jobs:
   github-release:
     name: publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [desktop-dmg, desktop-win]
+    needs: [preflight, desktop-dmg, desktop-win]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +170,7 @@ jobs:
           mv SHA256SUMS.txt.tmp SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Extract release notes from CHANGELOG.md
-        run: node scripts/extract-changelog.mjs "${{ github.ref_name }}" --repo "${{ github.repository }}" --out release-notes.md
+        run: node scripts/extract-changelog.mjs --strict "${{ github.ref_name }}" --repo "${{ github.repository }}" --out release-notes.md
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}

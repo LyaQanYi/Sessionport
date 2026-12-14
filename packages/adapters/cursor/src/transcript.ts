@@ -7,7 +7,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { IR_VERSION } from '@sessionport/core';
+import { IR_VERSION, readFileHead } from '@sessionport/core';
 import type { AgentId, IrBundle, IrChildSession, IrContent, IrEvent, IrEventInput, IrNotice, IrPart, IrSession } from '@sessionport/core';
 
 import { listCursorTranscriptSubagents } from './paths.ts';
@@ -80,8 +80,7 @@ function lineHasConversation(obj: Record<string, unknown>): boolean {
 export function inspectCursorTranscript(filePath: string): CursorTranscriptInspection {
   let head = '';
   try {
-    const raw = readFileSync(filePath, 'utf8');
-    head = raw.length > 64 * 1024 ? raw.slice(0, 64 * 1024) : raw;
+    head = readFileHead(filePath, 64 * 1024);
   } catch {
     return { hasConversation: false };
   }

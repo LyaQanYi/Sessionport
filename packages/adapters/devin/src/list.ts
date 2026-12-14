@@ -4,9 +4,9 @@
  * 读取 ~/.local/share/devin/cli/sessions.db 的 sessions 表（与 Devin Desktop 共用）。
  */
 import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 
-import { finalizeSessionList } from '@sessionport/core';
+import { finalizeSessionList, openSqliteSafe } from '@sessionport/core';
 import type { ListSessionsOptions, SessionSummary } from '@sessionport/core';
 
 import { DEVIN_AGENT, devinDbPath, epochToIso, hasSqliteTable } from './wire.ts';
@@ -42,7 +42,7 @@ export async function listDevinSessions(options: ListSessionsOptions = {}): Prom
 
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openSqliteSafe(dbPath, { readonly: true });
   } catch {
     return [];
   }

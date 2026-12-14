@@ -1,8 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { LossCollector, classifyTool, contentToText } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  classifyTool,
+  contentToText,
+  isLoopbackUrl,
+  LossCollector,
+  writeFileAtomic,
+} from '@sessionport/core';
 import type {
   AdapterWriteOptions,
   AdapterWriteOutcome,
@@ -30,6 +37,8 @@ export interface WriteAntigravityOptions {
   model?: string;
   includeChildren?: boolean;
   dryRun?: boolean;
+  /** 显式 opt-in：必须传 true（且 handoffOnly !== true）才会调用本机回环 CreateConversation API */
+  createConversation?: boolean;
   handoffOnly?: boolean;
   lsAddress?: string;
   csrfToken?: string;
@@ -270,6 +279,16 @@ function resolveOptionNumber(opts: AdapterWriteOptions, key: string): number | u
   return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
 }
 
+function normalizeLoopbackLsAddress(lsAddress: string): string {
+  const baseUrl = /^https?:\/\//iu.test(lsAddress)
+    ? lsAddress.replace(/\/+$/u, '')
+    : 'http://' + lsAddress.replace(/\/+$/u, '');
+  if (!isLoopbackUrl(baseUrl)) {
+    throw new Error('拒绝向非本机回环地址发起 Antigravity API 请求（仅允许 localhost / 127.0.0.1 / ::1）: ' + lsAddress);
+  }
+  return baseUrl;
+}
+
 async function callCreateConversation(params: {
   lsAddress: string;
   csrfToken: string;
@@ -279,9 +298,7 @@ async function callCreateConversation(params: {
   model?: string;
   promptText: string;
 }): Promise<{ conversationId: string; raw: unknown }> {
-  const baseUrl = /^https?:\/\//iu.test(params.lsAddress)
-    ? params.lsAddress.replace(/\/+$/u, '')
-    : 'http://' + params.lsAddress.replace(/\/+$/u, '');
+  const baseUrl = normalizeLoopbackLsAddress(params.lsAddress);
   const url = baseUrl + '/product.v1.ConversationService/CreateConversation';
 
   const body: Record<string, unknown> = {
@@ -341,17 +358,22 @@ export async function writeAntigravitySession(
   const model = resolveOptionString(opts, 'model');
   const includeChildren = opts.includeChildren === true;
   const dryRun = opts.dryRun === true;
+  const createConversation = opts.createConversation === true;
   const handoffOnly = opts.handoffOnly === true;
   const maxChars = resolveOptionNumber(opts, 'maxChars');
 
   const handoffDir = resolveOptionString(opts, 'handoffDir') ?? join(home, 'scratch', 'sessionport-handoffs');
-  const baseId = resolveOptionString(opts, 'id') ?? randomUUID();
+  const baseId = assertSafePathSegment(resolveOptionString(opts, 'id') ?? randomUUID(), 'antigravity sessionId');
   const mdPath = resolve(join(handoffDir, baseId + '.md'));
   const irPath = resolve(join(handoffDir, baseId + '.ir.json'));
 
   const lsAddress = resolveOptionString(opts, 'lsAddress') ?? textOf(process.env.ANTIGRAVITY_LS_ADDRESS);
   const csrfToken = resolveOptionString(opts, 'csrfToken') ?? textOf(process.env.ANTIGRAVITY_CSRF_TOKEN);
-  const useApi = !handoffOnly && lsAddress !== undefined && csrfToken !== undefined;
+  const useApi = createConversation && !handoffOnly && lsAddress !== undefined && csrfToken !== undefined;
+  if (useApi && lsAddress !== undefined) {
+    // 即使在 dryRun / 落盘前也先拦截非回环地址
+    normalizeLoopbackLsAddress(lsAddress);
+  }
 
   const built = buildAntigravityHandoff(bundle, {
     mdPath,
@@ -377,8 +399,16 @@ export async function writeAntigravitySession(
   } else {
     losses.add(
       'antigravity.handoff-file-only',
-      '未配置 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN（或开启了 --handoff-only），仅生成本地交接文件，需手动复制提示词打开 Antigravity 续聊',
+      '未显式开启 createConversation 或未配置 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN（或开启了 --handoff-only），仅生成本地交接文件，需手动复制提示词打开 Antigravity 续聊',
       { count: 1, severity: 'info' },
+    );
+  }
+  const opaqueReasoningCount = root.events.filter((e) => e.kind === 'reasoning' && e.reasoning.kind !== 'plain').length;
+  if (opaqueReasoningCount > 0) {
+    losses.add(
+      'antigravity.reasoning-opaque-dropped',
+      'opaque/加密 reasoning 无法写入交接 Markdown，已跳过（完整数据仍保留在 .ir.json）',
+      { count: opaqueReasoningCount, severity: 'warning' },
     );
   }
   if (built.omittedEvents > 0) {
@@ -413,9 +443,8 @@ export async function writeAntigravitySession(
   let imported = false;
 
   if (!dryRun) {
-    mkdirSync(handoffDir, { recursive: true });
-    writeFileSync(mdPath, built.markdown, 'utf8');
-    writeFileSync(irPath, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+    writeFileAtomic(mdPath, built.markdown);
+    writeFileAtomic(irPath, JSON.stringify(bundle, null, 2) + '\n');
 
     if (useApi) {
       const apiResult = await callCreateConversation({
@@ -448,7 +477,7 @@ export async function writeAntigravitySession(
     messages: root.events.filter((e) => e.kind === 'message').length,
     toolCalls: root.events.filter((e) => e.kind === 'tool_call').length,
     toolResults: root.events.filter((e) => e.kind === 'tool_result').length,
-    reasoning: root.events.filter((e) => e.kind === 'reasoning').length,
+    reasoning: root.events.filter((e) => e.kind === 'reasoning' && e.reasoning.kind === 'plain' && e.reasoning.text.trim().length > 0).length,
   };
 
   return {

@@ -103,6 +103,7 @@ interface Counters {
   results: Set<string>;
   orphanResults: number;
   imageParts: number;
+  base64ImagesDropped: number;
   redactedThinking: number;
 }
 
@@ -123,6 +124,7 @@ function emptyCounters(): Counters {
     results: new Set(),
     orphanResults: 0,
     imageParts: 0,
+    base64ImagesDropped: 0,
     redactedThinking: 0,
   };
 }
@@ -298,6 +300,9 @@ export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOpt
           if (block.type === 'image') {
             counters.imageParts += 1;
             const image = block as { source?: { url?: string; data?: string }; url?: string };
+            if (typeof image.source?.data === 'string' && image.source.data.length > 0) {
+              counters.base64ImagesDropped += 1;
+            }
             textParts.push({ type: 'image', ref: String(image.source?.url ?? image.url ?? 'image') });
             continue;
           }
@@ -439,6 +444,14 @@ export function qoderLinesToSession(lines: QoderLine[], options: ConvertQoderOpt
   }
   if (counters.imageParts > 0) {
     notices.push({ code: 'qoder.image-part', message: '图片 block 只保留了引用，没有内联图片数据', count: counters.imageParts, severity: 'warning' });
+  }
+  if (counters.base64ImagesDropped > 0) {
+    notices.push({
+      code: 'qoder.image-base64-dropped',
+      message: '图片 block 的内联 base64 内容已丢弃，仅保留占位引用',
+      count: counters.base64ImagesDropped,
+      severity: 'warning',
+    });
   }
   if (counters.redactedThinking > 0) {
     notices.push({ code: 'qoder.redacted-thinking', message: 'redacted_thinking 以 opaque reasoning 保留', count: counters.redactedThinking, severity: 'info' });

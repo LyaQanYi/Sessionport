@@ -283,3 +283,126 @@ test('cwd remapping: 最长前缀优先、目录边界隔离、Windows<->POSIX �
   assert.equal(applied.bundle.children[0]!.session.meta.cwd, '/home/new/ws/proj');
   assert.equal(original.root.meta.cwd, '/Users/old/ws/proj');
 });
+
+test('H-2 / M-4 / Low-4: manifest 放大 DoS、重复 ZIP 条目、. 路径段、ZIP32 溢出与 UNC/裸盘符映射', () => {
+  // H-2: 单个 ~60KB 会话被 manifest 重复引用 200 次（ZIP 解压体积 < 200KB 但清单放大 200 倍 -> ~12MB），必须被拦截
+  const bigBundle = makeBundle('amp', 'claude-code', '/tmp/amp', 'A'.repeat(30_000));
+  const sessionJson = JSON.stringify(bigBundle);
+  const dupManifest = {
+    format: 'sessionport-archive',
+    archiveVersion: '1',
+    createdAt: '2026-12-03T00:00:00.000Z',
+    exportedCount: 200,
+    sessions: Array.from({ length: 200 }, (_, i) => ({
+      id: 'dup-' + i,
+      path: 'sessions/one.ir.json',
+      sourceAgent: 'claude-code',
+      sessionId: 'amp',
+      events: 2,
+      totalEvents: 3,
+      children: 1,
+    })),
+  };
+  const ampZip = createZipBuffer([
+    { name: 'manifest.json', data: JSON.stringify(dupManifest) },
+    { name: 'sessions/one.ir.json', data: sessionJson },
+  ]);
+  assert.throws(
+    () => parseSessionArchive(ampZip, { maxEntries: 5, maxTotalBytes: 200_000 }),
+    /会话条目数超出限制/,
+  );
+
+  // 即使条数 <= maxEntries，重复引用同一路径也必须被拒绝
+  const smallDupManifest = {
+    ...dupManifest,
+    exportedCount: 2,
+    sessions: dupManifest.sessions.slice(0, 2),
+  };
+  const smallDupZip = createZipBuffer([
+    { name: 'manifest.json', data: JSON.stringify(smallDupManifest) },
+    { name: 'sessions/one.ir.json', data: sessionJson },
+  ]);
+  assert.throws(
+    () => parseSessionArchive(smallDupZip, { maxEntries: 5, maxTotalBytes: 500_000 }),
+    /重复会话路径/,
+  );
+
+  // Low-4: 读侧拒绝含 '.' 路径段
+  const dotZip = buildRawZipForSecurityTest('./sessions/a.json', Buffer.from('{}'));
+  assert.throws(() => readZipEntries(dotZip), /Zip-Slip/);
+
+  // M-4: 读侧拒绝中央目录重复条目名
+  const rawName = Buffer.from('dup.txt', 'utf8');
+  const payload = Buffer.from('abc', 'utf8');
+  const crc = crc32(payload);
+  const local = Buffer.allocUnsafe(30 + rawName.length);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(0x0800, 6);
+  local.writeUInt16LE(0, 8);
+  local.writeUInt16LE(0, 10);
+  local.writeUInt16LE(0, 12);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(payload.length, 18);
+  local.writeUInt32LE(payload.length, 22);
+  local.writeUInt16LE(rawName.length, 26);
+  local.writeUInt16LE(0, 28);
+  rawName.copy(local, 30);
+  const cdEntry = Buffer.allocUnsafe(46 + rawName.length);
+  cdEntry.writeUInt32LE(0x02014b50, 0);
+  cdEntry.writeUInt16LE(20, 4);
+  cdEntry.writeUInt16LE(20, 6);
+  cdEntry.writeUInt16LE(0x0800, 8);
+  cdEntry.writeUInt16LE(0, 10);
+  cdEntry.writeUInt16LE(0, 12);
+  cdEntry.writeUInt16LE(0, 14);
+  cdEntry.writeUInt32LE(crc, 16);
+  cdEntry.writeUInt32LE(payload.length, 20);
+  cdEntry.writeUInt32LE(payload.length, 24);
+  cdEntry.writeUInt16LE(rawName.length, 28);
+  cdEntry.writeUInt16LE(0, 30);
+  cdEntry.writeUInt16LE(0, 32);
+  cdEntry.writeUInt16LE(0, 34);
+  cdEntry.writeUInt16LE(0, 36);
+  cdEntry.writeUInt32LE(0, 38);
+  cdEntry.writeUInt32LE(0, 42);
+  rawName.copy(cdEntry, 46);
+  const cdBuf = Buffer.concat([cdEntry, cdEntry]);
+  const eocd = Buffer.allocUnsafe(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(2, 8);
+  eocd.writeUInt16LE(2, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(local.length + payload.length, 16);
+  eocd.writeUInt16LE(0, 20);
+  const dupEntryZip = Buffer.concat([local, payload, cdBuf, eocd]);
+  assert.throws(() => readZipEntries(dupEntryZip), /重复的 ZIP 条目名/);
+
+  // M-4: ZIP32 UInt16LE 条目数上限保护（>= 0xffff）
+  const tooManyEntries = Array.from({ length: 0xffff }, (_, i) => ({ name: `f${i}.txt`, data: '' }));
+  assert.throws(() => createZipBuffer(tooManyEntries), /ZIP32 上限/);
+
+  // M-4: Windows UNC 目标路径不可坍缩为单反斜杠
+  assert.equal(
+    remapCwdPath('/Users/alice/work/app', {
+      rules: [{ from: '/Users/alice/work', to: '\\\\nas\\share\\proj' }],
+    }),
+    '\\\\nas\\share\\proj\\app',
+  );
+  assert.equal(
+    remapCwdPath('\\\\nas\\share\\proj\\sub', {
+      rules: [{ from: '\\\\nas\\share\\proj', to: '/mnt/proj' }],
+    }),
+    '/mnt/proj/sub',
+  );
+
+  // Low-4: 裸 Windows 盘符 { from: 'C:', to: 'D:' } 输出反斜杠
+  assert.equal(
+    remapCwdPath('C:\\Users\\Alice\\repo', {
+      rules: [{ from: 'C:', to: 'D:' }],
+    }),
+    'D:\\Users\\Alice\\repo',
+  );
+});

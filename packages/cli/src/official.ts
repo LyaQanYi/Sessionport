@@ -31,16 +31,35 @@ export function openTargetApp(target: LaunchableAppTarget): boolean {
   }
   if (process.platform === 'win32') {
     if (launch.windowsExePath) {
-      const child = spawn(launch.windowsExePath, [], { detached: true, stdio: 'ignore' });
-      child.unref();
-      return true;
+      try {
+        const child = spawn(launch.windowsExePath, [], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+        return typeof child.pid === 'number' && child.pid > 0;
+      } catch {
+        return false;
+      }
     }
+    // 仅当目标命令可被 where.exe 解析时才触发 start，避免在无头/未安装环境弹出 Windows 找不到文件模态弹窗导致阻塞
+    const probe = spawnSync('where.exe', [launch.windowsCommand], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    if (probe.status !== 0) return false;
     const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'start', '', launch.windowsCommand], {
       stdio: 'ignore',
       windowsHide: true,
+      timeout: 5000,
     });
     return result.status === 0;
   }
-  const result = spawnSync(launch.linuxCommand, [], { stdio: 'ignore' });
-  return result.status === 0;
+  try {
+    const child = spawn(launch.linuxCommand, [], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+    return typeof child.pid === 'number' && child.pid > 0;
+  } catch {
+    return false;
+  }
 }

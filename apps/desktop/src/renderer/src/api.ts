@@ -48,6 +48,7 @@ export interface ReadResult {
   events: SessionEventRow[];
   notices: Array<{ code: string; message: string; count?: number; severity: string }>;
   truncated: boolean;
+  offset?: number;
   totalEvents: number;
   /** 当前是子代理会话时，父会话 IR id */
   parentSessionId?: string;
@@ -190,7 +191,6 @@ export interface UndoResult {
 export interface MergeBackOptions {
   home?: string;
   targetHome?: string;
-  stateHome?: string;
   normalizeTools?: boolean;
   appendDiverged?: boolean;
 }
@@ -238,7 +238,6 @@ export interface MigrationOptions {
   cwd?: string;
   cwdRemap?: CwdRemapConfig;
   model?: string;
-  stateHome?: string;
   onDiverged?: DivergedMode;
   /** dsh：精简导入（日志也损） */
   slim?: boolean;
@@ -246,11 +245,12 @@ export interface MigrationOptions {
   compact?: boolean;
   compactBudgetChars?: number;
   compactKeepRecentSteps?: number;
-  /** dsh：外部 CLI 摘要命令（如 claude -p） */
-  summaryCommand?: string;
+  /** dsh：受控 LLM 摘要引擎（由主进程映射到固定 CLI） */
+  summaryEngine?: 'claude' | 'codex';
   /** 是否把跨源工具调用归一化为目标端原生工具（默认 true） */
   normalizeTools?: boolean;
   handoffOnly?: boolean;
+  createConversation?: boolean;
   lsAddress?: string;
   csrfToken?: string;
   projectId?: string;
@@ -375,12 +375,8 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateInstallRequest {
-  version: string;
-  tag: string;
-  releaseUrl: string;
-  primaryAsset?: UpdateAssetInfo;
-  fallbackAsset?: UpdateAssetInfo;
-  checksumAsset?: UpdateAssetInfo;
+  tag?: string;
+  version?: string;
 }
 
 export interface UpdateInstallResult {
@@ -558,20 +554,28 @@ export interface BatchImportResult {
 
 export const api = {
   listSessions: () => invoke<ListResult>('sessions:list'),
-  readSession: (agent: AgentId, ref: SessionRef, limit?: number, childId?: string) =>
-    invoke<ReadResult>('sessions:read', { agent, ...ref, limit, childId }),
+  readSession: (agent: AgentId, ref: SessionRef, limit?: number, childId?: string, offset?: number) =>
+    invoke<ReadResult>('sessions:read', {
+      agent,
+      ...ref,
+      ...(limit !== undefined ? { limit } : {}),
+      ...(childId !== undefined ? { childId } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    }),
   pickIrFile: () => invoke<PickIrFileResult>('dialog:pickIrFile'),
   pickDirectory: () => invoke<PickDirectoryResult>('dialog:pickDirectory'),
-  exportSessionFile: (payload: { agent: AgentId; nativePath?: string; sessionId?: string; defaultFileName?: string; outPath?: string }) =>
+  exportSessionFile: (payload: { agent: AgentId; nativePath?: string; sessionId?: string; defaultFileName?: string }) =>
     invoke<ExportFileResult>('sessions:exportFile', payload),
-  exportSessionsArchive: (payload: { items: BatchExportItem[]; defaultFileName?: string; outPath?: string }) =>
+  exportSessionsArchive: (payload: { items: BatchExportItem[]; defaultFileName?: string }) =>
     invoke<BatchExportResult>('sessions:exportArchive', payload),
   inspectIrFile: (filePath: string) => invoke<ImportedFileInfo>('sessions:inspectFile', { filePath }),
   inspectImportArchive: (filePath: string) => invoke<ImportedArchiveInfo>('sessions:inspectArchive', { filePath }),
   previewMigration: (agent: AgentId, ref: SessionRef, target: AgentId, options: MigrationOptions = {}) =>
     invoke<MigrationPreview>('migrate:preview', { agent, ...ref, target, ...options }),
-  runMigration: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MigrationOptions) =>
-    invoke<MigrationResult>('migrate:run', { ...payload, ...payload.ref, agent: payload.agent, target: payload.target }),
+  runMigration: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MigrationOptions) => {
+    const { ref, ...rest } = payload;
+    return invoke<MigrationResult>('migrate:run', { ...rest, ...ref });
+  },
   previewImportFile: (filePath: string, target: AgentId, options: MigrationOptions = {}) =>
     invoke<MigrationPreview>('migrate:previewFile', { filePath, target, ...options }),
   runImportFile: (payload: { filePath: string; target: AgentId } & MigrationOptions) =>
@@ -582,12 +586,13 @@ export const api = {
     invoke<BatchImportResult>('migrate:runArchive', payload),
   previewMergeBack: (agent: AgentId, ref: SessionRef, target: AgentId, options: MergeBackOptions = {}) =>
     invoke<MergeBackPreview>('migrate:mergeBackPreview', { agent, ...ref, target, ...options }),
-  runMergeBack: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MergeBackOptions) =>
-    invoke<MergeBackResult>('migrate:mergeBackRun', { ...payload, ...payload.ref, agent: payload.agent, target: payload.target }),
-  listBackups: (options: { stateHome?: string; limit?: number } = {}) =>
-    invoke<HistoryRecordSummary[]>('history:list', options),
-  undoBackup: (opId?: string, options: { stateHome?: string; dryRun?: boolean } = {}) =>
-    invoke<UndoResult>('history:undo', { opId, ...options }),
+  runMergeBack: (payload: { agent: AgentId; ref: SessionRef; target: AgentId } & MergeBackOptions) => {
+    const { ref, ...rest } = payload;
+    return invoke<MergeBackResult>('migrate:mergeBackRun', { ...rest, ...ref });
+  },
+  listBackups: (options: { limit?: number } = {}) => invoke<HistoryRecordSummary[]>('history:list', options),
+  undoBackup: (opId?: string, options: { dryRun?: boolean } = {}) =>
+    invoke<UndoResult>('history:undo', { ...(opId !== undefined ? { opId } : {}), ...options }),
   capabilities: () => invoke<Capabilities>('app:capabilities'),
   paths: () => invoke<PathsInfo>('app:paths'),
   doctor: (refresh?: boolean) => invoke<DoctorReport>('app:doctor', refresh ? { refresh: true } : {}),

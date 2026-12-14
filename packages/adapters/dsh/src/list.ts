@@ -43,6 +43,7 @@ export async function listDshSessions(options: ListSessionsOptions = {}): Promis
   const home = dshHome(options.home);
   const root = sessionsRoot(home);
   const cache = await loadProjCache(home);
+  const includeChildren = options.includeChildren === true;
   const summaries: SessionSummary[] = [];
 
   for (const project of await readdirSafe(root)) {
@@ -50,7 +51,9 @@ export async function listDshSessions(options: ListSessionsOptions = {}): Promis
     for (const sessionDirName of await readdirSafe(projectDir)) {
       const sessionDir = join(projectDir, sessionDirName);
       const summary = await readDshSummary(sessionDir, cache);
-      if (summary !== undefined) summaries.push(summary);
+      if (summary !== undefined && (includeChildren || summary.parentSessionId === undefined)) {
+        summaries.push(summary);
+      }
     }
   }
   return finalizeSessionList(summaries, options.limit);

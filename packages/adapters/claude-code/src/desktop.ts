@@ -11,14 +11,19 @@
  *    - 元数据写在 <ClaudeDesktopDir>/local-agent-mode-sessions/<orgId>/<profileId>/local_<uuid>.json；
  *    - 对话 JSONL 独立存放在 <orgId>/<profileId>/<shortId>/.claude/projects/session/<cliSessionId>.jsonl。
  */
-import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
-import { finalizeSessionList, randomUuid } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  finalizeSessionList,
+  isSafePathSegment,
+  randomUuid,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type {
   AdapterWriteOptions,
   AdapterWriteOutcome,
@@ -347,6 +352,7 @@ export interface ReadClaudeDesktopOptions extends ReadClaudeOptions {
 }
 
 function findDesktopCodeJsonl(projectsRoot: string, idOrPrefix: string): string | undefined {
+  if (!isSafePathSegment(idOrPrefix)) return undefined;
   if (!existsSync(projectsRoot)) return undefined;
   const exactName = idOrPrefix + '.jsonl';
   const candidates: string[] = [];
@@ -589,13 +595,6 @@ function pickOrgAndProfileDir(desktopDir: string): string {
   );
 }
 
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-  await writeFile(tmpPath, content, 'utf8');
-  await rename(tmpPath, filePath);
-}
-
 function countUserTurns(rows: WriteClaudeResult['rows']): number {
   return rows.filter((row) => {
     if (row.type !== 'user' || row.isMeta === true) return false;
@@ -626,6 +625,8 @@ export async function writeClaudeDesktopSession(
     const existingMeta = scanClaudeDesktopCodeMetadata([desktopDir]).get(cliSessionId);
     desktopSessionId = textOf(options.desktopSessionId) ?? existingMeta?.desktopSessionId ?? 'local_' + randomUuid();
   }
+  assertSafePathSegment(cliSessionId, 'cliSessionId');
+  assertSafePathSegment(desktopSessionId, 'desktopSessionId');
 
   const entrypoint = options.entrypoint ?? desktopEntrypointForDir(desktopDir);
   const claudeResult = await writeClaudeSession(bundle, {
@@ -676,7 +677,7 @@ export async function writeClaudeDesktopSession(
   };
 
   if (options.dryRun !== true) {
-    await writeFileAtomic(metaPath, JSON.stringify(metaRecord, null, 2) + '\n');
+    await writeFileAtomicAsync(metaPath, JSON.stringify(metaRecord, null, 2) + '\n');
   }
 
   return {
@@ -735,7 +736,7 @@ async function resolveDesktopCodePaths(
       desktopHome: options.desktopHome,
       claudeConfigDir: options.claudeConfigDir,
     }).configDir;
-    if (cliId !== undefined) {
+    if (cliId !== undefined && isSafePathSegment(cliId)) {
       if (cwd !== undefined && existsSync(sessionFilePath(configDir, cwd, cliId))) {
         jsonlPath = sessionFilePath(configDir, cwd, cliId);
       } else {
@@ -836,7 +837,7 @@ export async function appendClaudeDesktopDelta(
         record.lastAssistantUuid = lastAssistantUuid;
         record.lastAssistantCliSessionId = cliSessionId;
       }
-      await writeFileAtomic(metaPath, JSON.stringify(record, null, 2) + '\n');
+      await writeFileAtomicAsync(metaPath, JSON.stringify(record, null, 2) + '\n');
     }
   }
 

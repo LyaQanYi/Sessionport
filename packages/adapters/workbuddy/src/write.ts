@@ -6,12 +6,22 @@
  * - 子代理独立存放在 `<sessionId>/subagents/agent-<uuid>.jsonl`
  * - 仅显式传 register=true 且 workbuddy.db 存在时，才安全 upsert sessions / workspaces 元数据
  */
-import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
-import { LossCollector, contentToText, normalizeToolCall, randomUuid } from '@sessionport/core';
+import {
+  LossCollector,
+  assertSafePathSegment,
+  contentToText,
+  hasSqliteTable,
+  isSafePathSegment,
+  normalizeToolCall,
+  openSqliteSafe,
+  randomUuid,
+  runSqliteTransaction,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrMessageEvent, IrSession, LossEntry } from '@sessionport/core';
 
 import type { WorkBuddyLine } from './wire.ts';
@@ -78,11 +88,18 @@ function parseMs(iso: unknown, fallbackMs: number): number {
   return Number.isFinite(parsed) ? parsed : fallbackMs;
 }
 
-function extractMessageText(parts: IrMessageEvent['parts']): string {
+function extractMessageText(parts: IrMessageEvent['parts'], losses?: LossCollector): string {
   const chunks: string[] = [];
   for (const part of parts) {
     if (part.type === 'text') chunks.push(part.text);
-    else if (part.type === 'image') chunks.push('[image: ' + part.ref + ']');
+    else if (part.type === 'image') {
+      losses?.add(
+        'workbuddy.image-dropped',
+        '源端图片引用无法直写为 WorkBuddy 本地二进制，已降级为文本占位',
+        { severity: 'warning' },
+      );
+      chunks.push('[image: ' + part.ref + ']');
+    }
   }
   return chunks.join('\n');
 }
@@ -93,13 +110,6 @@ function safeJsonStringify(value: unknown): string {
   } catch {
     return '{}';
   }
-}
-
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-  await writeFile(tmpPath, content, 'utf8');
-  await rename(tmpPath, filePath);
 }
 
 interface BuiltWorkBuddyLines {
@@ -178,7 +188,7 @@ function buildWorkBuddyLines(
 
     switch (ev.kind) {
       case 'message': {
-        const text = extractMessageText(ev.parts);
+        const text = extractMessageText(ev.parts, losses);
         if (text.trim().length === 0) break;
 
         if (ev.role === 'user') {
@@ -233,7 +243,6 @@ function buildWorkBuddyLines(
             '密文 reasoning（opaque signature）无法转为 WorkBuddy 明文思考块，已跳过',
             { count: 1, severity: 'info' },
           );
-          written.reasoning += 1;
         }
         break;
       }
@@ -245,6 +254,7 @@ function buildWorkBuddyLines(
           name: ev.name,
           input: ev.input,
           enabled: normalizeTools,
+          losses,
         });
         if (normalized.status === 'normalized') {
           losses.add('workbuddy.tool-normalized', '工具调用已改写为 WorkBuddy 原生工具格式（--raw-tools 可关闭）', {
@@ -386,65 +396,66 @@ async function registerWorkBuddyDb(
   if (!existsSync(dbPath)) return;
   let db: import('node:sqlite').DatabaseSync | undefined;
   try {
-    const sqlite = await import('node:sqlite');
-    db = new sqlite.DatabaseSync(dbPath);
-    const hasSessions = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
-    if (hasSessions !== undefined) {
-      const cols = new Set<string>();
-      for (const row of db.prepare('PRAGMA table_info(sessions)').all() as Array<Record<string, unknown>>) {
-        if (typeof row['name'] === 'string') cols.add(row['name']);
-      }
-      let userId = 'local';
-      if (cols.has('user_id')) {
-        try {
-          const existingUser = db
-            .prepare("SELECT user_id FROM sessions WHERE transport = 'local' AND user_id IS NOT NULL LIMIT 1")
-            .get() as { user_id?: unknown } | undefined;
-          if (typeof existingUser?.user_id === 'string' && existingUser.user_id.length > 0) {
-            userId = existingUser.user_id;
+    db = openSqliteSafe(dbPath);
+    runSqliteTransaction(db, () => {
+      if (hasSqliteTable(db!, 'sessions')) {
+        const cols = new Set<string>();
+        for (const row of db!.prepare('PRAGMA table_info(sessions)').all() as Array<Record<string, unknown>>) {
+          if (typeof row['name'] === 'string') cols.add(row['name']);
+        }
+        let userId = 'local';
+        if (cols.has('user_id')) {
+          try {
+            const existingUser = db!
+              .prepare("SELECT user_id FROM sessions WHERE transport = 'local' AND user_id IS NOT NULL LIMIT 1")
+              .get() as { user_id?: unknown } | undefined;
+            if (typeof existingUser?.user_id === 'string' && existingUser.user_id.length > 0) {
+              userId = existingUser.user_id;
+            }
+          } catch {
+            // 忽略（部分夹具表可能没有 transport 列）
           }
-        } catch {
-          // 忽略（部分夹具表可能没有 transport 列）
+        }
+        const values: Record<string, unknown> = {
+          id: params.sessionId,
+          cwd: params.cwd,
+          user_id: userId,
+          title: params.title,
+          custom_title: params.customTitle ?? null,
+          status: 'completed',
+          created_at: params.createdAt,
+          updated_at: params.updatedAt,
+          last_activity_at: params.updatedAt,
+          deleted_at: null,
+          is_playground: 0,
+          mode: 'craft',
+          model: params.model ?? null,
+          transport: 'local',
+          unread: 0,
+        };
+        const keys = Object.keys(values).filter((k) => cols.has(k));
+        if (keys.includes('id')) {
+          const placeholders = keys.map(() => '?').join(', ');
+          const updates = keys
+            .filter((k) => k !== 'id')
+            .map((k) => `${k} = excluded.${k}`)
+            .join(', ');
+          const sql =
+            updates.length > 0
+              ? `INSERT INTO sessions (${keys.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updates}`
+              : `INSERT OR IGNORE INTO sessions (${keys.join(', ')}) VALUES (${placeholders})`;
+          db!.prepare(sql).run(...(keys.map((k) => values[k]) as Array<string | number | null>));
         }
       }
-      const values: Record<string, unknown> = {
-        id: params.sessionId,
-        cwd: params.cwd,
-        user_id: userId,
-        title: params.title,
-        custom_title: params.customTitle ?? null,
-        status: 'completed',
-        created_at: params.createdAt,
-        updated_at: params.updatedAt,
-        last_activity_at: params.updatedAt,
-        deleted_at: null,
-        is_playground: 0,
-        mode: 'craft',
-        model: params.model ?? null,
-        transport: 'local',
-        unread: 0,
-      };
-      const keys = Object.keys(values).filter((k) => cols.has(k));
-      if (keys.includes('id')) {
-        const placeholders = keys.map(() => '?').join(', ');
-        const updates = keys
-          .filter((k) => k !== 'id')
-          .map((k) => `${k} = excluded.${k}`)
-          .join(', ');
-        const sql =
-          updates.length > 0
-            ? `INSERT INTO sessions (${keys.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updates}`
-            : `INSERT OR IGNORE INTO sessions (${keys.join(', ')}) VALUES (${placeholders})`;
-        db.prepare(sql).run(...(keys.map((k) => values[k]) as Array<string | number | null>));
-      }
-    }
 
-    const hasWorkspaces = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspaces'").get();
-    if (hasWorkspaces !== undefined) {
-      db.prepare(
-        'INSERT INTO workspaces (path, last_opened_at) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET last_opened_at = excluded.last_opened_at',
-      ).run(params.cwd, params.updatedAt);
-    }
+      if (hasSqliteTable(db!, 'workspaces')) {
+        db!
+          .prepare(
+            'INSERT INTO workspaces (path, last_opened_at) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET last_opened_at = excluded.last_opened_at',
+          )
+          .run(params.cwd, params.updatedAt);
+      }
+    });
   } catch (err) {
     losses.add('workbuddy.db-register-failed', '写入 workbuddy.db 索引失败（不影响 .jsonl 会话文件）: ' + (err as Error).message, {
       severity: 'info',
@@ -465,7 +476,10 @@ export async function writeWorkBuddySession(
   const session = bundle.root;
   const home = workBuddyHome(options.home);
   const cwd = nonEmptyText(options.cwd) ?? nonEmptyText(session.meta.cwd) ?? process.cwd();
-  const sessionId = nonEmptyText(options.sessionId) ?? nonEmptyText(options.id) ?? randomUuid();
+  const sessionId = assertSafePathSegment(
+    nonEmptyText(options.sessionId) ?? nonEmptyText(options.id) ?? randomUuid(),
+    'sessionId',
+  );
   const filePath = workBuddySessionFile(home, cwd, sessionId);
   const model = nonEmptyText(options.model) ?? nonEmptyText(session.meta.model);
   const title = deriveTitle(options.title, session);
@@ -515,8 +529,20 @@ export async function writeWorkBuddySession(
   const childPlans: Array<{ agentId: string; filePath: string; content: string; label?: string; lines: number }> = [];
   if (options.includeChildren === true && children.length > 0) {
     const subDir = join(filePath.slice(0, -'.jsonl'.length), 'subagents');
+    const usedChildIds = new Set<string>();
     for (const child of children) {
-      const childAgentId = nonEmptyText(child.session.source.nativeSessionId)?.replace(/[^a-zA-Z0-9_-]+/gu, '-') ?? randomUuid();
+      const sanitized = nonEmptyText(child.session.source.nativeSessionId)
+        ?.replace(/[^a-zA-Z0-9_-]+/gu, '-')
+        .replace(/^-+|-+$/gu, '');
+      const baseAgentId = sanitized && sanitized.length > 0 ? sanitized : randomUuid();
+      let childAgentId = baseAgentId;
+      let suffix = 2;
+      while (usedChildIds.has(childAgentId) || !isSafePathSegment(childAgentId)) {
+        childAgentId = baseAgentId + '-' + String(suffix);
+        suffix += 1;
+      }
+      usedChildIds.add(childAgentId);
+      assertSafePathSegment(childAgentId, 'childAgentId');
       const childTitle = nonEmptyText(child.session.meta.title) ?? child.label ?? 'Subagent';
       const childBuilt = buildWorkBuddyLines(child.session, {
         sessionId: childAgentId,
@@ -551,9 +577,9 @@ export async function writeWorkBuddySession(
   const updatedMs = parseMs(session.meta.updatedAt, built.lastMs ?? createdMs);
 
   if (options.dryRun !== true) {
-    await writeFileAtomic(filePath, serializeLines(built.lines));
+    await writeFileAtomicAsync(filePath, serializeLines(built.lines));
     for (const child of childPlans) {
-      await writeFileAtomic(child.filePath, child.content);
+      await writeFileAtomicAsync(child.filePath, child.content);
     }
     if (options.register === true) {
       await registerWorkBuddyDb(
@@ -587,7 +613,7 @@ export async function writeWorkBuddySession(
       ...(c.label !== undefined ? { label: c.label } : {}),
       lines: c.lines,
     })),
-    losses: losses.entries_(),
+    losses: losses.sorted(),
     caps: WORKBUDDY_CAPS,
   };
 }
@@ -636,7 +662,7 @@ export async function appendWorkBuddyDelta(
   if (options.dryRun !== true && built.lines.length > 0) {
     const needsNewline = existingText.length > 0 && !existingText.endsWith('\n');
     const nextContent = existingText + (needsNewline ? '\n' : '') + serializeLines(built.lines);
-    await writeFileAtomic(targetPath, nextContent);
+    await writeFileAtomicAsync(targetPath, nextContent);
   }
 
   const totalLines = parsed.totalLines + built.lines.length;
@@ -650,7 +676,7 @@ export async function appendWorkBuddyDelta(
     totalLines,
     written: built.written,
     children: [],
-    losses: losses.entries_(),
+    losses: losses.sorted(),
     caps: WORKBUDDY_CAPS,
   };
 }

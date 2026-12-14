@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 
-import { expandHome, pathBaseName } from '@sessionport/core';
+import { expandHome, hasSqliteTable, pathBaseName } from '@sessionport/core';
 
 import type { QoderContentBlock, QoderLine, QoderUserLine, QoderVariant } from './wire.ts';
 import { isQoderSessionId, qoderDefaultModel, qoderDisplayName, qoderToolResultText, qoderUserText, textOf } from './wire.ts';
@@ -750,6 +750,12 @@ export function registerQoderSession(
         const deleted = db.prepare('DELETE FROM chat_session_messages WHERE session_id = ?').run(spec.sessionId);
         if (existing !== undefined || spec.overwrite === true) {
           clearedMessages = Number(deleted.changes ?? 0);
+        }
+      }
+      if (hasSqliteTable(db, 'chat_session_search_segments')) {
+        const segColsForDelete = tableColumns(db, 'chat_session_search_segments');
+        if (segColsForDelete.has('session_id')) {
+          db.prepare('DELETE FROM chat_session_search_segments WHERE session_id = ?').run(spec.sessionId);
         }
       }
       if (existing !== undefined || spec.overwrite === true) {

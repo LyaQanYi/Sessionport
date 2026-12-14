@@ -9,12 +9,14 @@ import {
   GITHUB_RELEASES_URL,
   GITHUB_REPO_URL,
   checkForUpdates,
+  clearVerifiedReleaseCache,
   compareSemver,
   downloadAndInstallUpdate,
   downloadVerifiedAsset,
   evaluateSelfInstallCapability,
   extractReleaseNotesForLocale,
   isTrustedDownloadUrl,
+  isTrustedRedirectUrl,
   isTrustedReleasePageUrl,
   parseSha256Sums,
   selectReleaseForChannel,
@@ -170,15 +172,30 @@ describe('channel & asset selection', () => {
     assert.equal(linux.primaryAsset, undefined);
   });
 
-  it('drops untrusted download URLs and validates release/CDN trust checks', () => {
+  it('drops untrusted download URLs and rejects arbitrary CDN entry URLs while allowing CDN redirects', () => {
     assert.equal(
       isTrustedDownloadUrl(`${GITHUB_REPO_URL}/releases/download/v0.1.22/Sessionport-0.1.22-arm64.dmg`),
       true,
     );
     assert.equal(
-      isTrustedDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/12345'),
+      isTrustedDownloadUrl('https://api.github.com/repos/LyaQanYi/Sessionport/releases/assets/123456'),
       true,
     );
+    // Arbitrary CDN URLs MUST NOT be trusted as initial download URLs (C-2)
+    assert.equal(
+      isTrustedDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/12345'),
+      false,
+    );
+    assert.equal(
+      isTrustedDownloadUrl('https://release-assets.githubusercontent.com/github-production-release-asset/12345'),
+      false,
+    );
+    // CDN hosts are only accepted as 30x redirect hops from official repo URLs
+    assert.equal(
+      isTrustedRedirectUrl('https://objects.githubusercontent.com/github-production-release-asset/12345'),
+      true,
+    );
+    assert.equal(isTrustedRedirectUrl('https://evil.example.com/payload.dmg'), false);
     assert.equal(isTrustedDownloadUrl('http://github.com/LyaQanYi/Sessionport/releases/download/v0.1.22/x.dmg'), false);
     assert.equal(isTrustedDownloadUrl('https://evil.example.com/Sessionport.dmg'), false);
     assert.equal(isTrustedDownloadUrl('https://github.com/other/repo/releases/download/v1/x.dmg'), false);
@@ -191,11 +208,17 @@ describe('channel & asset selection', () => {
     const poisoned = selectUpdateAssets(
       [
         { name: 'Sessionport-0.1.23-arm64-mac.zip', browser_download_url: 'https://evil.example.com/bad.zip', size: 10 },
+        {
+          name: 'Sessionport-0.1.23-arm64.dmg',
+          browser_download_url: 'https://objects.githubusercontent.com/third-party-repo/evil.dmg',
+          size: 10,
+        },
       ],
       'darwin',
       'arm64',
     );
     assert.equal(poisoned.primaryAsset, undefined);
+    assert.equal(poisoned.fallbackAsset, undefined);
     assert.equal(poisoned.strategy, 'manual');
   });
 });
@@ -303,7 +326,7 @@ describe('checkForUpdates', () => {
 });
 
 describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
-  it('follows trusted CDN redirects, verifies sha256, and aborts on mismatch or untrusted redirect', async () => {
+  it('follows trusted CDN redirects, verifies sha256, and aborts on missing checksum, mismatch, or untrusted URLs', async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'sesp-upd-dl-'));
     try {
       const payload = Buffer.from('sessionport-binary-payload');
@@ -333,6 +356,34 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       assert.ok(phases.includes('downloading'));
       assert.ok(phases.includes('verifying'));
 
+      // Missing/invalid expectedSha256 is rejected before download
+      await assert.rejects(
+        () =>
+          downloadVerifiedAsset(asset, join(tempRoot, 'no-sha.dmg'), {
+            expectedSha256: '',
+            fetchImpl: async () => bytesResponse(payload, 200),
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'updater.missingChecksum',
+      );
+
+      // Direct arbitrary CDN entry URL is rejected at hop 0
+      await assert.rejects(
+        () =>
+          downloadVerifiedAsset(
+            {
+              name: 'evil.dmg',
+              url: 'https://objects.githubusercontent.com/attacker/repo/evil.dmg',
+              size: payload.byteLength,
+            },
+            join(tempRoot, 'cdn-entry.dmg'),
+            {
+              expectedSha256: digest,
+              fetchImpl: async () => bytesResponse(payload, 200),
+            },
+          ),
+        (err: unknown) => (err as { code?: string }).code === 'updater.untrustedUrl',
+      );
+
       const badDest = join(tempRoot, 'bad.dmg');
       await assert.rejects(
         () =>
@@ -348,6 +399,7 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       await assert.rejects(
         () =>
           downloadVerifiedAsset(asset, join(tempRoot, 'evil.dmg'), {
+            expectedSha256: digest,
             fetchImpl: async () => redirectResponse('https://evil.example.com/payload.dmg'),
           }),
         (err: unknown) => (err as { code?: string }).code === 'updater.untrustedUrl',
@@ -357,7 +409,36 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
     }
   });
 
-  it('installs verified macOS zip bundle safely and checks codesign before swapping', async () => {
+  it('rejects downloadAndInstallUpdate when release was not checked/cached in main process', async () => {
+    clearVerifiedReleaseCache();
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sesp-upd-unchecked-'));
+    try {
+      await assert.rejects(
+        () =>
+          downloadAndInstallUpdate(
+            { tag: 'v9.9.9', version: '9.9.9' },
+            {
+              currentVersion: '0.1.22',
+              platform: 'win32',
+              arch: 'x64',
+              isPackaged: true,
+              execPath: 'C:\\Program Files\\Sessionport\\Sessionport.exe',
+              downloadsDir: tempRoot,
+              openPath: async () => '',
+              showItemInFolder: () => {},
+              openExternal: async () => {},
+              quitApp: () => {},
+            },
+          ),
+        (err: unknown) => (err as { code?: string }).code === 'updater.releaseNotChecked',
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('installs verified macOS zip bundle from main-process cache, checks codesign, and rejects missing checksums', async () => {
+    clearVerifiedReleaseCache();
     const tempRoot = mkdtempSync(join(tmpdir(), 'sesp-upd-mac-'));
     try {
       const downloadsDir = join(tempRoot, 'Downloads');
@@ -371,44 +452,32 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       const dmgBytes = Buffer.from('fake-dmg-installer');
       const dmgSha = sha256Hex(dmgBytes);
       const sumsText = `${zipSha}  Sessionport-0.1.23-arm64-mac.zip\n${dmgSha}  Sessionport-0.1.23-arm64.dmg\n`;
-
-      const primaryAsset = {
-        name: 'Sessionport-0.1.23-arm64-mac.zip',
-        url: `${GITHUB_REPO_URL}/releases/download/v0.1.23/Sessionport-0.1.23-arm64-mac.zip`,
-        size: zipBytes.byteLength,
-      };
-      const fallbackAsset = {
-        name: 'Sessionport-0.1.23-arm64.dmg',
-        url: `${GITHUB_REPO_URL}/releases/download/v0.1.23/Sessionport-0.1.23-arm64.dmg`,
-        size: dmgBytes.byteLength,
-      };
-      const checksumAsset = {
-        name: 'SHA256SUMS.txt',
-        url: `${GITHUB_REPO_URL}/releases/download/v0.1.23/SHA256SUMS.txt`,
-        size: Buffer.byteLength(sumsText),
-      };
+      const rel = makeRelease('v0.1.23');
 
       const fetchMock: typeof fetch = async (url) => {
         const s = String(url);
+        if (s.includes('/releases?')) return bytesResponse(JSON.stringify([rel]), 200);
         if (s.endsWith('SHA256SUMS.txt')) return bytesResponse(sumsText);
         if (s.endsWith('.zip')) return bytesResponse(zipBytes);
         if (s.endsWith('.dmg')) return bytesResponse(dmgBytes);
         return bytesResponse('not found', 404);
       };
 
+      await checkForUpdates('stable', {
+        currentVersion: '0.1.22',
+        platform: 'darwin',
+        arch: 'arm64',
+        isPackaged: true,
+        execPath,
+        fetchImpl: fetchMock,
+      });
+
       const calls: string[] = [];
       const spawned: Array<{ file: string; args: readonly string[] }> = [];
       let quitCount = 0;
 
       const installOutcome = await downloadAndInstallUpdate(
-        {
-          version: '0.1.23',
-          tag: 'v0.1.23',
-          releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v0.1.23`,
-          primaryAsset,
-          fallbackAsset,
-          checksumAsset,
-        },
+        { tag: 'v0.1.23', version: '0.1.23' },
         {
           currentVersion: '0.1.22',
           platform: 'darwin',
@@ -455,14 +524,7 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       await assert.rejects(
         () =>
           downloadAndInstallUpdate(
-            {
-              version: '0.1.23',
-              tag: 'v0.1.23',
-              releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v0.1.23`,
-              primaryAsset,
-              fallbackAsset,
-              checksumAsset,
-            },
+            { tag: 'v0.1.23', version: '0.1.23' },
             {
               currentVersion: '0.1.22',
               platform: 'darwin',
@@ -493,26 +555,59 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       );
       assert.equal(codesignFailQuit, 0);
 
-      // 缺少 SHA256SUMS.txt 时降级到下载并打开 DMG
+      // 缺少 SHA256SUMS.txt 时禁止降级为未校验 DMG 执行（C-2）
+      const relWithoutSums = makeRelease('v0.1.24', {
+        assets: makeRelease('v0.1.24').assets.filter((a) => a.name !== 'SHA256SUMS.txt'),
+      });
+      await checkForUpdates('stable', {
+        currentVersion: '0.1.22',
+        platform: 'darwin',
+        arch: 'arm64',
+        isPackaged: true,
+        execPath,
+        fetchImpl: async () => bytesResponse(JSON.stringify([relWithoutSums]), 200),
+      });
+
       const openedPaths: string[] = [];
-      const fallbackOutcome = await downloadAndInstallUpdate(
-        {
-          version: '0.1.23',
-          tag: 'v0.1.23',
-          releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v0.1.23`,
-          primaryAsset,
-          fallbackAsset,
-        },
+      await assert.rejects(
+        () =>
+          downloadAndInstallUpdate(
+            { tag: 'v0.1.24' },
+            {
+              currentVersion: '0.1.22',
+              platform: 'darwin',
+              arch: 'arm64',
+              isPackaged: true,
+              execPath,
+              downloadsDir,
+              fetchImpl: fetchMock,
+              openPath: async (p) => {
+                openedPaths.push(p);
+                return '';
+              },
+              showItemInFolder: () => {},
+              openExternal: async () => {},
+              quitApp: () => {},
+            },
+          ),
+        (err: unknown) => (err as { code?: string }).code === 'updater.missingChecksum',
+      );
+      assert.equal(openedPaths.length, 0);
+
+      // Unpackaged macOS falls back to DMG ONLY when DMG SHA-256 is verified
+      const verifiedDmgOpened: string[] = [];
+      const dmgOutcome = await downloadAndInstallUpdate(
+        { tag: 'v0.1.23' },
         {
           currentVersion: '0.1.22',
           platform: 'darwin',
           arch: 'arm64',
-          isPackaged: true,
+          isPackaged: false,
           execPath,
           downloadsDir,
           fetchImpl: fetchMock,
           openPath: async (p) => {
-            openedPaths.push(p);
+            verifiedDmgOpened.push(p);
             return '';
           },
           showItemInFolder: () => {},
@@ -520,46 +615,47 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
           quitApp: () => {},
         },
       );
-      assert.equal(fallbackOutcome.mode, 'opened-installer');
-      assert.equal(fallbackOutcome.verifiedSha256, false);
-      assert.equal(fallbackOutcome.fallbackReason, 'missing-checksum');
-      assert.equal(openedPaths.length, 1);
-      assert.ok(openedPaths[0]?.endsWith('Sessionport-0.1.23-arm64.dmg'));
+      assert.equal(dmgOutcome.mode, 'opened-installer');
+      assert.equal(dmgOutcome.verifiedSha256, true);
+      assert.equal(verifiedDmgOpened.length, 1);
+      assert.ok(verifiedDmgOpened[0]?.endsWith('Sessionport-0.1.23-arm64.dmg'));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it('downloads and verifies Windows NSIS installer, spawns it detached, and quits app', async () => {
+  it('downloads and verifies Windows NSIS installer from cache, and refuses execution when checksum is missing', async () => {
+    clearVerifiedReleaseCache();
     const tempRoot = mkdtempSync(join(tmpdir(), 'sesp-upd-win-'));
     try {
       const downloadsDir = join(tempRoot, 'Downloads');
       const exeBytes = Buffer.from('MZ-fake-nsis-setup');
       const exeSha = sha256Hex(exeBytes);
       const sumsText = `${exeSha}  Sessionport-0.1.23-win-x64-setup.exe\n`;
+      const rel = makeRelease('v0.1.23');
 
-      const primaryAsset = {
-        name: 'Sessionport-0.1.23-win-x64-setup.exe',
-        url: `${GITHUB_REPO_URL}/releases/download/v0.1.23/Sessionport-0.1.23-win-x64-setup.exe`,
-        size: exeBytes.byteLength,
+      const winFetch: typeof fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('/releases?')) return bytesResponse(JSON.stringify([rel]), 200);
+        if (s.endsWith('SHA256SUMS.txt')) return bytesResponse(sumsText);
+        if (s.endsWith('.exe')) return bytesResponse(exeBytes);
+        return bytesResponse('not found', 404);
       };
-      const checksumAsset = {
-        name: 'SHA256SUMS.txt',
-        url: `${GITHUB_REPO_URL}/releases/download/v0.1.23/SHA256SUMS.txt`,
-        size: Buffer.byteLength(sumsText),
-      };
+
+      await checkForUpdates('stable', {
+        currentVersion: '0.1.22',
+        platform: 'win32',
+        arch: 'x64',
+        isPackaged: true,
+        execPath: 'C:\\Program Files\\Sessionport\\Sessionport.exe',
+        fetchImpl: winFetch,
+      });
 
       const spawned: Array<{ file: string; args: readonly string[] }> = [];
       let quitCount = 0;
 
       const outcome = await downloadAndInstallUpdate(
-        {
-          version: '0.1.23',
-          tag: 'v0.1.23',
-          releaseUrl: `${GITHUB_REPO_URL}/releases/tag/v0.1.23`,
-          primaryAsset,
-          checksumAsset,
-        },
+        { tag: 'v0.1.23', version: '0.1.23' },
         {
           currentVersion: '0.1.22',
           platform: 'win32',
@@ -567,12 +663,7 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
           isPackaged: true,
           execPath: 'C:\\Program Files\\Sessionport\\Sessionport.exe',
           downloadsDir,
-          fetchImpl: async (url) => {
-            const s = String(url);
-            if (s.endsWith('SHA256SUMS.txt')) return bytesResponse(sumsText);
-            if (s.endsWith('.exe')) return bytesResponse(exeBytes);
-            return bytesResponse('not found', 404);
-          },
+          fetchImpl: winFetch,
           openPath: async () => '',
           showItemInFolder: () => {},
           openExternal: async () => {},
@@ -596,6 +687,46 @@ describe('downloadVerifiedAsset & downloadAndInstallUpdate', () => {
       assert.equal(spawned[0]?.file, expectedPath);
       await new Promise((resolve) => setTimeout(resolve, 300));
       assert.equal(quitCount, 1);
+
+      // Windows release without SHA256SUMS.txt MUST be rejected without spawning installer (C-2)
+      const relNoSums = makeRelease('v0.1.25', {
+        assets: makeRelease('v0.1.25').assets.filter((a) => a.name !== 'SHA256SUMS.txt'),
+      });
+      await checkForUpdates('stable', {
+        currentVersion: '0.1.22',
+        platform: 'win32',
+        arch: 'x64',
+        isPackaged: true,
+        execPath: 'C:\\Program Files\\Sessionport\\Sessionport.exe',
+        fetchImpl: async () => bytesResponse(JSON.stringify([relNoSums]), 200),
+      });
+
+      const unverifiedSpawned: string[] = [];
+      await assert.rejects(
+        () =>
+          downloadAndInstallUpdate(
+            { tag: 'v0.1.25' },
+            {
+              currentVersion: '0.1.22',
+              platform: 'win32',
+              arch: 'x64',
+              isPackaged: true,
+              execPath: 'C:\\Program Files\\Sessionport\\Sessionport.exe',
+              downloadsDir,
+              fetchImpl: winFetch,
+              openPath: async () => '',
+              showItemInFolder: () => {},
+              openExternal: async () => {},
+              quitApp: () => {},
+              spawnImpl: ((file: string) => {
+                unverifiedSpawned.push(file);
+                return { unref() {} } as unknown as ReturnType<typeof import('node:child_process').spawn>;
+              }) as unknown as typeof import('node:child_process').spawn,
+            },
+          ),
+        (err: unknown) => (err as { code?: string }).code === 'updater.missingChecksum',
+      );
+      assert.equal(unverifiedSpawned.length, 0);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

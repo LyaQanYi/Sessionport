@@ -56,3 +56,46 @@ export function fileUriToPath(uri: string): string | undefined {
     return undefined;
   }
 }
+
+const WINDOWS_RESERVED_SEGMENT_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const UNSAFE_SEGMENT_CHARS_RE = /[/\\:\x00-\x1f\x7f]/;
+
+/**
+ * 判断单个路径段（如原生 sessionId / agentId / 文件名片段）是否安全：
+ * 拒绝空串、`.`、`..`、`/`、`\`、`:`、`\0`、ASCII 控制字符以及 Windows 保留设备名。
+ */
+export function isSafePathSegment(value: string): boolean {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (value === '.' || value === '..') return false;
+  if (UNSAFE_SEGMENT_CHARS_RE.test(value)) return false;
+  if (WINDOWS_RESERVED_SEGMENT_RE.test(value)) return false;
+  return true;
+}
+
+/** 校验路径段安全性，非法时抛出明确错误 */
+export function assertSafePathSegment(value: string, label: string = 'path segment'): string {
+  if (!isSafePathSegment(value)) {
+    throw new Error(`不安全的 ${label}（拒绝路径穿越或非法文件名）: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * 严格校验 URL 是否指向本机回环地址（防 SSRF / 凭证外泄）：
+ * 仅允许 http: / https: 协议、无内嵌用户名密码，且 hostname 为 localhost / 127.0.0.1 / ::1 / [::1]。
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+}
+

@@ -28,6 +28,7 @@ import {
   clip,
   extractUserRequestText,
   findAntigravityTranscriptFile,
+  hasStrippedUserOutsideText,
   parseAntigravityLines,
   readAntigravityAnnotation,
   readAntigravitySummaries,
@@ -89,9 +90,11 @@ interface DiscoveredChildRef {
 interface Counters {
   syntheticUser: number;
   emptyUser: number;
+  strippedUserMetadata: number;
   emptyReasoning: number;
   badToolArguments: number;
   orphanToolResult: number;
+  ambiguousToolPairing: number;
   toolWithoutResult: number;
   failedToolResult: number;
   systemMessages: number;
@@ -104,9 +107,11 @@ function emptyCounters(): Counters {
   return {
     syntheticUser: 0,
     emptyUser: 0,
+    strippedUserMetadata: 0,
     emptyReasoning: 0,
     badToolArguments: 0,
     orphanToolResult: 0,
+    ambiguousToolPairing: 0,
     toolWithoutResult: 0,
     failedToolResult: 0,
     systemMessages: 0,
@@ -227,6 +232,9 @@ export function antigravityLinesToSession(
         continue;
       }
       const extracted = extractUserRequestText(raw);
+      if (hasStrippedUserOutsideText(raw)) {
+        counters.strippedUserMetadata += 1;
+      }
       if (extracted.text.length === 0) {
         counters.emptyUser += 1;
         continue;
@@ -295,6 +303,9 @@ export function antigravityLinesToSession(
     }
 
     if (type === 'GENERIC') {
+      if (pendingCalls.length > 1) {
+        counters.ambiguousToolPairing += 1;
+      }
       const matched = pendingCalls.shift();
       if (matched === undefined) counters.orphanToolResult += 1;
       const callId = matched?.callId ?? 'orphan_' + String(stepNo);
@@ -380,6 +391,14 @@ export function antigravityLinesToSession(
       severity: 'info',
     });
   }
+  if (counters.strippedUserMetadata > 0) {
+    notices.push({
+      code: 'antigravity.user-metadata-stripped',
+      message: 'USER_INPUT 中标签外或系统附注标签内的附加文本已剥离',
+      count: counters.strippedUserMetadata,
+      severity: 'info',
+    });
+  }
   if (counters.emptyReasoning > 0) {
     notices.push({
       code: 'antigravity.empty-reasoning',
@@ -393,6 +412,14 @@ export function antigravityLinesToSession(
       code: 'antigravity.bad-tool-arguments',
       message: '部分工具调用条目不是合法 JSON，已保留成 { raw }',
       count: counters.badToolArguments,
+      severity: 'warning',
+    });
+  }
+  if (counters.ambiguousToolPairing > 0) {
+    notices.push({
+      code: 'antigravity.ambiguous-tool-result-pairing',
+      message: '单步存在多个并发工具调用且 GENERIC 结果无 call_id，已按 FIFO 顺序近似配对',
+      count: counters.ambiguousToolPairing,
       severity: 'warning',
     });
   }
@@ -567,7 +594,17 @@ export async function readAntigravitySession(
     }
 
     const searchHomes = [resolved.home, ...antigravityDefaultHomes(options.home).filter((h) => h !== resolved.home)];
+    const summaryCache = new Map<string, Map<string, AntigravitySummaryRow>>([[resolved.home, summaries]]);
+    const getHomeSummaries = (homeDir: string): Map<string, AntigravitySummaryRow> => {
+      const hit = summaryCache.get(homeDir);
+      if (hit !== undefined) return hit;
+      const loaded = readAntigravitySummaries(homeDir);
+      summaryCache.set(homeDir, loaded);
+      return loaded;
+    };
+
     let childIdx = 0;
+    let missingChildren = 0;
     for (const ref of mergedRefs.values()) {
       let childFile: { path: string; isCompact: boolean } | undefined;
       let childHome = resolved.home;
@@ -578,10 +615,13 @@ export async function readAntigravitySession(
           break;
         }
       }
-      if (childFile === undefined) continue;
+      if (childFile === undefined) {
+        missingChildren += 1;
+        continue;
+      }
       childIdx += 1;
       const childParsed = parseAntigravityLines(readFileText(childFile.path));
-      const childSummary = summaries.get(ref.conversationId) ?? readAntigravitySummaries(childHome).get(ref.conversationId);
+      const childSummary = summaries.get(ref.conversationId) ?? getHomeSummaries(childHome).get(ref.conversationId);
       const childAnnotation = readAntigravityAnnotation(childHome, ref.conversationId);
       const { session: childSession } = antigravityLinesToSession(childParsed.lines, {
         sessionId: ref.conversationId,
@@ -606,6 +646,14 @@ export async function readAntigravitySession(
         parentSessionId: resolved.conversationId,
         ...(ref.viaToolCallId !== undefined ? { viaToolCallId: ref.viaToolCallId } : {}),
         ...(label !== undefined ? { label } : {}),
+      });
+    }
+    if (missingChildren > 0) {
+      session.notices.push({
+        code: 'antigravity.missing-child-session',
+        message: '发现引用的子代理 / swarm 子会话，但本地缺少对应的 transcript 文件，已跳过',
+        count: missingChildren,
+        severity: 'warning',
       });
     }
   }

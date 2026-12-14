@@ -8,8 +8,9 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 
+import { hasSqliteTable as coreHasSqliteTable, openSqliteSafe } from '@sessionport/core';
 import type { ExportCaps } from '@sessionport/core';
 
 export const DEVIN_AGENT = 'devin' as const;
@@ -411,12 +412,9 @@ export function findDevinCliBinary(env: NodeJS.ProcessEnv = process.env): string
 
 export function ensureDevinDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
+  const db = openSqliteSafe(dbPath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-  const existing = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
-    .get() as { name?: string } | undefined;
-  if (existing === undefined) {
+  if (!coreHasSqliteTable(db, 'sessions')) {
     db.exec(DEVIN_SCHEMA_DDL);
     const nowIso = new Date().toISOString();
     const insMigration = db.prepare(
@@ -445,8 +443,5 @@ export function isoToEpochSec(iso?: string, fallbackSec: number = Math.floor(Dat
 }
 
 export function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
-  const row = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .get(tableName) as { name?: string } | undefined;
-  return row !== undefined;
+  return coreHasSqliteTable(db, tableName);
 }

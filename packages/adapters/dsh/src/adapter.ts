@@ -22,8 +22,8 @@ export const dshAdapter: AgentAdapter = {
       target: 'dsh',
       targetId: report.sessionId,
       paths: report.paths,
-      unit: 'events',
-      units: report.written.events,
+      unit: 'rows',
+      units: report.rows.length,
       report: report as unknown as AdapterWriteOutcome['report'],
     };
   },

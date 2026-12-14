@@ -1,9 +1,13 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { readdir, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
 
-import { LossCollector, normalizeToolCall } from '@sessionport/core';
+import {
+  LossCollector,
+  normalizeToolCall,
+  writeFileAtomicAsync,
+} from '@sessionport/core';
 import type { ExportCaps, IrBundle, IrContent, IrEvent, IrSession, LossEntry, WriteReport } from '@sessionport/core';
 
 import {
@@ -22,7 +26,6 @@ import {
 import type {
   StepBlock,
   StepEntry,
-  StepImageBlock,
   StepMessageEntry,
   StepSessionHeader,
   StepSessionInfoEntry,
@@ -69,6 +72,8 @@ export interface WriteStepCodeOptions {
     parentSession: string;
     parentToolCallId?: string;
   };
+  /** @internal appendStepCodeDelta 预加载的历史 toolCall id -> name 映射 */
+  _knownToolCalls?: ReadonlyMap<string, string>;
 }
 
 export interface WorkspaceRegisterResult {
@@ -122,49 +127,51 @@ interface BuildResult {
   counts: { messages: number; toolCalls: number; toolResults: number; reasoning: number };
 }
 
-const MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
+const ALLOWED_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 
-const SUPPORTED_MIME_RE = /^image\/(?:png|jpeg|gif|webp)$/u;
-
-async function imageBlockFromRef(ref: string, losses: LossCollector): Promise<StepImageBlock | undefined> {
+/**
+ * IR 的 image ref -> Step Code block。
+ * 安全边界（C-3）：绝不读取任意本地文件路径（即使后缀是 .png）；
+ * 仅允许白名单图片 MIME（png/jpeg/gif/webp）且不超过 10 MiB 的 base64 data URL，其余降级为文本引用并显式记录损失。
+ */
+function imageBlockFromRef(ref: string, losses: LossCollector): StepBlock | undefined {
   if (typeof ref !== 'string' || ref.length === 0) return undefined;
   if (ref.startsWith('data:')) {
-    const match = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\r\n]+)$/u.exec(ref);
-    if (match && match[1] && match[2]) {
-      return { type: 'image', mimeType: match[1], data: match[2].replace(/[\r\n]+/gu, '') };
+    const match = ALLOWED_IMAGE_DATA_URL_RE.exec(ref);
+    if (!match || !match[1] || match[2] === undefined) {
+      losses.add(
+        'step-code.image-dropped',
+        'IR image data URI 非允许的图片 MIME（仅允许 png/jpeg/gif/webp base64），已降级为文本引用',
+        { count: 1, severity: 'warning' },
+      );
+      return { type: 'text', text: '[image: unsupported-data-url]' };
     }
-    losses.add('step-code.image-dropped', 'IR image data URI 格式不受 Step Code 支持，已丢弃', { severity: 'info' });
-    return undefined;
+    const base64Data = match[2].replace(/\s+/gu, '');
+    const decodedBytes = Buffer.from(base64Data, 'base64').length;
+    if (decodedBytes > MAX_INLINE_IMAGE_BYTES) {
+      losses.add(
+        'step-code.image-dropped',
+        'IR 内联图片超过 10 MiB 安全上限，已降级为文本引用',
+        { count: 1, severity: 'warning' },
+      );
+      return { type: 'text', text: '[image: oversized-inline-image]' };
+    }
+    return { type: 'image', mimeType: match[1].toLowerCase(), data: base64Data };
   }
-  if (isAbsolute(ref) && existsSync(ref)) {
-    const mimeType = MIME_BY_EXT[extname(ref).toLowerCase()];
-    if (!mimeType || !SUPPORTED_MIME_RE.test(mimeType)) {
-      losses.add('step-code.image-dropped', '图片格式不受 Step Code 支持，已丢弃', { severity: 'info' });
-      return undefined;
-    }
-    try {
-      const data = await readFile(ref);
-      return { type: 'image', mimeType, data: data.toString('base64') };
-    } catch {
-      losses.add('step-code.image-dropped', '图片文件读取失败，已丢弃', { severity: 'info' });
-      return undefined;
-    }
-  }
-  losses.add('step-code.image-dropped', 'IR image ref 不是可读图片路径或 base64 data URI，已丢弃', { severity: 'info' });
-  return undefined;
+  losses.add(
+    'step-code.image-local-path-not-inlined',
+    '出于安全边界限制，不读取本地文件路径内联图片，已降级为文本引用',
+    { count: 1, severity: 'warning' },
+  );
+  return { type: 'text', text: '[image: ' + ref + ']' };
 }
 
-async function irPartsToBlocks(
+function irPartsToBlocks(
   event: Extract<IrEvent, { kind: 'message' }>,
   losses: LossCollector,
   allowImages: boolean,
-): Promise<StepBlock[]> {
+): StepBlock[] {
   const blocks: StepBlock[] = [];
   for (const part of event.parts) {
     if (part.type === 'text') {
@@ -177,13 +184,13 @@ async function irPartsToBlocks(
       });
       continue;
     }
-    const image = await imageBlockFromRef(part.ref, losses);
-    if (image) blocks.push(image);
+    const block = imageBlockFromRef(part.ref, losses);
+    if (block) blocks.push(block);
   }
   return blocks;
 }
 
-async function irContentToBlocks(content: IrContent[], losses: LossCollector): Promise<StepBlock[]> {
+function irContentToBlocks(content: IrContent[], losses: LossCollector): StepBlock[] {
   const blocks: StepBlock[] = [];
   for (const part of content) {
     if (part.type === 'text' || part.type === 'diff' || part.type === 'terminal') {
@@ -194,8 +201,8 @@ async function irContentToBlocks(content: IrContent[], losses: LossCollector): P
       blocks.push({ type: 'text', text: JSON.stringify(part.value) });
       continue;
     }
-    const image = await imageBlockFromRef(part.ref, losses);
-    if (image) blocks.push(image);
+    const block = imageBlockFromRef(part.ref, losses);
+    if (block) blocks.push(block);
   }
   if (blocks.length === 0) blocks.push({ type: 'text', text: '' });
   return blocks;
@@ -205,14 +212,14 @@ function blocksToText(blocks: StepBlock[]): string {
   return blocks.map((b) => (b.type === 'text' ? b.text : '[' + b.type + ']')).join('\n');
 }
 
-async function buildItems(
+function buildItems(
   session: IrSession,
-  options: { keepInjected?: boolean; normalizeTools?: boolean } = {},
-): Promise<BuildResult> {
+  options: { keepInjected?: boolean; normalizeTools?: boolean; knownToolCalls?: ReadonlyMap<string, string> } = {},
+): BuildResult {
   const losses = new LossCollector();
   const counts = { messages: 0, toolCalls: 0, toolResults: 0, reasoning: 0 };
   const items: BuildItem[] = [];
-  const callNames = new Map<string, string>();
+  const callNames = new Map<string, string>(options.knownToolCalls ?? []);
   let assistant: AssistantChunk | null = null;
   let fallbackAt: string | undefined;
 
@@ -250,7 +257,7 @@ async function buildItems(
           );
           continue;
         }
-        const blocks = await irPartsToBlocks(event, losses, true);
+        const blocks = irPartsToBlocks(event, losses, true);
         if (blocks.length === 0) {
           losses.add('step-code.empty-message-dropped', '空用户消息已丢弃', { severity: 'info' });
           continue;
@@ -260,7 +267,7 @@ async function buildItems(
         continue;
       }
 
-      const blocks = await irPartsToBlocks(event, losses, false);
+      const blocks = irPartsToBlocks(event, losses, false);
       if (blocks.length > 0) {
         const chunk = ensureAssistant(at);
         chunk.blocks.push(...blocks);
@@ -270,7 +277,6 @@ async function buildItems(
     }
 
     if (event.kind === 'reasoning') {
-      counts.reasoning += 1;
       if (event.reasoning.kind !== 'plain') {
         losses.add('step-code.reasoning-opaque-dropped', 'opaque reasoning 没有 Step Code 明文结构，已丢弃', {
           severity: 'warning',
@@ -286,6 +292,7 @@ async function buildItems(
           ? { thinkingSignature: event.reasoning.signature }
           : {}),
       });
+      counts.reasoning += 1;
       continue;
     }
 
@@ -297,6 +304,7 @@ async function buildItems(
         name: event.name,
         input: event.input,
         enabled: options.normalizeTools,
+        losses,
       });
       if (normalized.status === 'normalized') {
         losses.add('step-code.tool-normalized', '工具调用已改写为 Step Code 原生工具（--raw-tools 可关闭）', {
@@ -322,7 +330,7 @@ async function buildItems(
 
     if (event.kind === 'tool_result') {
       flushAssistant();
-      const blocks = await irContentToBlocks(event.content, losses);
+      const blocks = irContentToBlocks(event.content, losses);
       items.push({
         kind: 'toolResult',
         at,
@@ -353,8 +361,12 @@ async function buildItems(
   return { items, losses, counts };
 }
 
-function repairToolPairs(items: BuildItem[], losses: LossCollector): BuildItem[] {
-  const seenCalls = new Set<string>();
+function repairToolPairs(
+  items: BuildItem[],
+  losses: LossCollector,
+  knownToolCallIds?: Iterable<string>,
+): BuildItem[] {
+  const seenCalls = new Set<string>(knownToolCallIds ?? []);
   const out: BuildItem[] = [];
 
   let i = 0;
@@ -569,13 +581,6 @@ async function findExistingSessionFile(projectDir: string, sessionId: string): P
   }
 }
 
-async function writeAtomic(filePath: string, content: Buffer | string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = filePath + '.tmp-' + process.pid + '-' + randomBytes(4).toString('hex');
-  await writeFile(tmpPath, content);
-  await rename(tmpPath, filePath);
-}
-
 /** 将 cwd 登记到 <agentDir>/web-workspaces.json，保留既有字段 */
 export async function registerStepCodeWorkspace(agentDir: string, cwd: string): Promise<WorkspaceRegisterResult> {
   const regPath = join(agentDir, 'web-workspaces.json');
@@ -604,7 +609,7 @@ export async function registerStepCodeWorkspace(agentDir: string, cwd: string): 
     }
     data.workspaces = existing;
     data.removedWorkspaces = removed;
-    await writeAtomic(regPath, JSON.stringify(data, null, 2) + '\n');
+    await writeFileAtomicAsync(regPath, JSON.stringify(data, null, 2) + '\n');
     return { installed: true, path: regPath };
   } catch (error) {
     return {
@@ -627,11 +632,12 @@ export async function writeStepCodeSession(
   const model = options.model ?? session.meta.model;
   const title = options.title !== undefined ? options.title : session.meta.title;
 
-  const built = await buildItems(session, {
+  const built = buildItems(session, {
     keepInjected: options.keepInjected,
     normalizeTools: options.normalizeTools,
+    knownToolCalls: options._knownToolCalls,
   });
-  const items = repairToolPairs(built.items, built.losses);
+  const items = repairToolPairs(built.items, built.losses, options._knownToolCalls?.keys());
 
   const firstItemIso =
     items.find((item) => normalizeIso(item.at) !== undefined)?.at;
@@ -737,7 +743,7 @@ export async function writeStepCodeSession(
   let registration: WorkspaceRegisterResult | undefined;
   if (!options.dryRun) {
     const body = [header, ...rows].map((row) => JSON.stringify(row)).join('\n') + '\n';
-    await writeAtomic(filePath, body);
+    await writeFileAtomicAsync(filePath, body);
     if (options.register === true || options.registerWorkspace === true) {
       registration = await registerStepCodeWorkspace(agentDir, cwd);
       if (!registration.installed) {
@@ -793,24 +799,49 @@ export async function appendStepCodeDelta(
     throw new Error('Step Code 会话文件为空，无法尾部追加: ' + absPath);
   }
 
-  const header = JSON.parse(existingLines[0]!) as Partial<StepSessionHeader>;
+  let header: Partial<StepSessionHeader>;
+  try {
+    const parsedHeader = JSON.parse(existingLines[0]!) as unknown;
+    if (!isPlainObject(parsedHeader)) throw new Error('not object');
+    header = parsedHeader as Partial<StepSessionHeader>;
+  } catch {
+    throw new Error('Step Code 会话首行不是合法 JSON v3 header: ' + absPath);
+  }
   if (header.type !== 'session' || header.version !== 3 || typeof header.id !== 'string' || typeof header.cwd !== 'string') {
     throw new Error('Step Code 会话首行不是合法 v3 header: ' + absPath);
   }
 
   const existingIds = new Set<string>();
+  const historicalToolCalls = new Map<string, string>();
   let tailId: string | null = null;
   let lastMs = isoToMs(header.timestamp) ?? 0;
 
   for (const rawLine of existingLines.slice(1)) {
     try {
-      const entry = JSON.parse(rawLine) as { id?: unknown; timestamp?: unknown };
+      const entry = JSON.parse(rawLine) as {
+        type?: unknown;
+        id?: unknown;
+        timestamp?: unknown;
+        message?: { role?: unknown; content?: unknown };
+      };
       if (typeof entry.id === 'string' && entry.id.length > 0) {
         existingIds.add(entry.id);
         tailId = entry.id;
       }
       const ms = isoToMs(entry.timestamp);
       if (ms !== undefined && ms > lastMs) lastMs = ms;
+      if (entry.type === 'message' && entry.message?.role === 'assistant' && Array.isArray(entry.message.content)) {
+        for (const block of entry.message.content) {
+          if (
+            isPlainObject(block) &&
+            block.type === 'toolCall' &&
+            typeof block.id === 'string' &&
+            block.id.length > 0
+          ) {
+            historicalToolCalls.set(block.id, typeof block.name === 'string' ? block.name : 'unknown');
+          }
+        }
+      }
     } catch {
       // 跳过损坏行
     }
@@ -826,6 +857,7 @@ export async function appendStepCodeDelta(
     registerWorkspace: false,
     emitTitleEntry: false,
     dryRun: true,
+    _knownToolCalls: historicalToolCalls,
   });
 
   let prevId: string | null = tailId;
@@ -849,7 +881,7 @@ export async function appendStepCodeDelta(
   if (dryReport.rows.length > 0 && options.dryRun !== true) {
     const needsNewline = existingBuf.length > 0 && existingBuf[existingBuf.length - 1] !== 0x0a;
     const appendText = (needsNewline ? '\n' : '') + dryReport.rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
-    await writeAtomic(absPath, Buffer.concat([existingBuf, Buffer.from(appendText, 'utf8')]));
+    await writeFileAtomicAsync(absPath, Buffer.concat([existingBuf, Buffer.from(appendText, 'utf8')]));
   }
 
   return {

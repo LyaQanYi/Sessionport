@@ -94,15 +94,18 @@ test('dsh list: 无 projcache 时用头部首条 user 文本兜底，跳过注�
   }
 });
 
-test('dsh list: 子代理会话带 parentSessionId', async () => {
+test('dsh list: 默认隐藏子代理会话，includeChildren=true 时带 parentSessionId 列出', async () => {
   const home = makeHome();
   try {
     const parentId = 'session-parent';
     const childId = 'session-child';
     await writeSession(home, { id: parentId, cwd: '/tmp/dsh-proj', createdAt: 1700000000000 });
     await writeSession(home, { id: childId, cwd: '/tmp/dsh-proj', createdAt: 1700000001000, parentSession: parentId });
-    const sessions = await listDshSessions({ home });
+    const defaultSessions = await listDshSessions({ home });
+    assert.deepEqual(defaultSessions.map((item) => item.sessionId), [parentId]);
+    const sessions = await listDshSessions({ home, includeChildren: true });
     const child = sessions.find((item) => item.sessionId === childId)!;
+    assert.ok(child);
     assert.equal(child.parentSessionId, parentId);
   } finally {
     rmSync(home, { recursive: true, force: true });

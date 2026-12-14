@@ -23,7 +23,14 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rea
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
-import { expandHome, pathBaseName } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  expandHome,
+  hasSqliteTable,
+  isSafePathSegment,
+  openSqliteSafe,
+  pathBaseName,
+} from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 /** core 的 AgentId 已包含 workbuddy（2026-10-20 由 Lead 扩展） */
@@ -160,7 +167,7 @@ export interface WorkBuddyHeadMetadata {
 
 export function workBuddyHome(explicit?: string): string {
   const raw = explicit ?? process.env.SESSIONPORT_WORKBUDDY_HOME ?? process.env.WORKBUDDY_HOME ?? join(homedir(), '.workbuddy');
-  const expanded = raw === '~' ? homedir() : raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw;
+  const expanded = expandHome(raw);
   return isAbsolute(expanded) ? expanded : resolve(expanded);
 }
 
@@ -178,6 +185,7 @@ export function workBuddyProjectKey(cwd: string): string {
 }
 
 export function workBuddySessionFile(home: string, cwd: string, sessionId: string): string {
+  assertSafePathSegment(sessionId, 'sessionId');
   return join(workBuddyProjectsDir(home), workBuddyProjectKey(cwd), sessionId + '.jsonl');
 }
 
@@ -221,16 +229,25 @@ export function listWorkBuddySubagentFiles(sessionFile: string): string[] {
 }
 
 export function findWorkBuddySessionFile(home: string, sessionId: string): string | undefined {
-  const direct = listWorkBuddyTranscripts(home).find((file) => file.sessionId === sessionId);
+  const trimmed = sessionId.trim();
+  if (trimmed.length === 0) return undefined;
+  const direct = listWorkBuddyTranscripts(home).find((file) => file.sessionId === trimmed);
   if (direct !== undefined) return direct.path;
-  // sessionId 可能带 projectKey 前缀或本身就是相对路径
+  // sessionId 可能带合法 projectKey 前缀（<projectKey>/<sessionId>），逐段校验防路径穿越
   const projects = workBuddyProjectsDir(home);
-  if (existsSync(projects)) {
-    for (const entry of readdirSync(projects, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = join(projects, entry.name, sessionId + '.jsonl');
-      if (existsSync(candidate)) return candidate;
-    }
+  if (!existsSync(projects)) return undefined;
+  const slashParts = trimmed.split(/[/\\]/u);
+  if (slashParts.length === 2) {
+    const [projectKey, bareId] = slashParts as [string, string];
+    if (!isSafePathSegment(projectKey) || !isSafePathSegment(bareId)) return undefined;
+    const candidate = join(projects, projectKey, bareId + '.jsonl');
+    return existsSync(candidate) ? candidate : undefined;
+  }
+  if (!isSafePathSegment(trimmed)) return undefined;
+  for (const entry of readdirSync(projects, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(projects, entry.name, trimmed + '.jsonl');
+    if (existsSync(candidate)) return candidate;
   }
   return undefined;
 }
@@ -312,10 +329,8 @@ export async function readWorkBuddyDbSessions(home: string): Promise<Map<string,
   if (!existsSync(dbPath)) return out;
   let db: import('node:sqlite').DatabaseSync | undefined;
   try {
-    const sqlite = await import('node:sqlite');
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
-    if (table === undefined) return out;
+    db = openSqliteSafe(dbPath, { readonly: true });
+    if (!hasSqliteTable(db, 'sessions')) return out;
     const columns = new Set<string>();
     for (const row of db.prepare('PRAGMA table_info(sessions)').all() as Array<Record<string, unknown>>) {
       if (typeof row['name'] === 'string') columns.add(row['name']);

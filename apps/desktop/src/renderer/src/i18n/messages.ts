@@ -511,11 +511,16 @@ export const zhCN = {
   'settings.about.semanticsRefresh': '安全刷新：源端推进而目标端无新增，可安全重写',
   'settings.about.semanticsDiverged': '有分歧：目标端有新增内容，默认拒绝写入以防覆盖',
 
+  'app.crashTitle': '页面渲染出错',
+  'app.crashHint': '当前视图遇到了无法解析的数据或意外异常，不会影响本地会话文件。',
+  'app.crashReset': '返回会话列表',
+
   // 错误（主进程返回 code + params，renderer 在这里映射）
   'error.unknown': '未知错误',
   'error.ipc.invalidPayload': '请求参数不合法',
   'error.ipc.badResponse': 'IPC 返回格式异常',
   'error.ipc.unauthorized': '未授权的 IPC 渠道',
+  'error.ipc.unauthorizedPath': '未通过系统文件选择器授权该路径：{path}',
   'error.session.missingPath': '这个会话缺少磁盘路径，无法读取',
   'error.session.missingSessionId': 'OpenCode 会话需要 sessionId 才能读取（nativePath 指向共用 db）',
   'error.session.noReader': '{agent} 还没有 reader（当前可读：{agents}）',
@@ -541,6 +546,8 @@ export const zhCN = {
   'error.updater.untrustedUrl': '已拦截非受信下载域名：{url}',
   'error.updater.downloadFailed': '下载 {assetName} 失败（HTTP {status}）',
   'error.updater.checksumMismatch': '{assetName} SHA-256 校验未通过，已终止安装',
+  'error.updater.missingChecksum': '缺少 {assetName} 的 SHA-256 校验值，已拒绝下载安装',
+  'error.updater.releaseNotChecked': '未找到已校验的更新版本，请先重新检查更新',
   'error.updater.extractFailed': '解压更新包 {assetName} 失败',
   'error.updater.codesignFailed': '新版本应用签名完整性校验失败（{assetName}），已终止安装',
   'error.updater.alreadyInstalling': '已有更新正在下载或安装中',
@@ -1045,11 +1052,16 @@ export const enUS: Record<MessageKey, string> = {
   'settings.about.semanticsRefresh': 'Safe refresh: source advanced without target edits; safe to rewrite',
   'settings.about.semanticsDiverged': 'Diverged: target has new additions; refused by default to prevent data loss',
 
+  'app.crashTitle': 'Something went wrong while rendering',
+  'app.crashHint': 'This view hit unexpected or malformed data. Your local session files are unaffected.',
+  'app.crashReset': 'Back to sessions',
+
   // Errors
   'error.unknown': 'Unknown error',
   'error.ipc.invalidPayload': 'Invalid request parameters',
   'error.ipc.badResponse': 'Malformed IPC response',
   'error.ipc.unauthorized': 'Unauthorized IPC channel',
+  'error.ipc.unauthorizedPath': 'Path was not authorized via the system file picker: {path}',
   'error.session.missingPath': 'This session has no disk path and cannot be read',
   'error.session.missingSessionId': 'OpenCode sessions require a sessionId (nativePath points to the shared db)',
   'error.session.noReader': '{agent} has no reader yet (readable: {agents})',
@@ -1075,6 +1087,8 @@ export const enUS: Record<MessageKey, string> = {
   'error.updater.untrustedUrl': 'Blocked untrusted download URL: {url}',
   'error.updater.downloadFailed': 'Failed to download {assetName} (HTTP {status})',
   'error.updater.checksumMismatch': 'SHA-256 verification failed for {assetName}; installation aborted',
+  'error.updater.missingChecksum': 'Missing SHA-256 checksum for {assetName}; download and installation refused',
+  'error.updater.releaseNotChecked': 'No verified update release found; please check for updates again',
   'error.updater.extractFailed': 'Failed to extract update package {assetName}',
   'error.updater.codesignFailed': 'Bundle code signature verification failed for {assetName}; installation aborted',
   'error.updater.alreadyInstalling': 'An update is already being downloaded or installed',

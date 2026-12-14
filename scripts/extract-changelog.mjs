@@ -2,12 +2,14 @@
 /**
  * Extract bilingual (Simplified Chinese + English) release notes for a tag
  * from CHANGELOG.zh-CN.md and CHANGELOG.md, and append a Full Changelog compare link.
- * Usage: node scripts/extract-changelog.mjs <tag> [--repo owner/name] [--out file.md]
+ * Usage: node scripts/extract-changelog.mjs <tag> [--repo owner/name] [--out file.md] [--strict]
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+
+const REPO_ROOT = resolve(import.meta.dirname, '..');
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
@@ -39,9 +41,14 @@ function readSection(filePath, version) {
 
 function resolvePreviousTag(tag) {
   try {
-    const out = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], {
-      encoding: 'utf8',
-    });
+    const out = execFileSync(
+      'git',
+      ['-c', 'versionsort.suffix=-', 'tag', '--list', 'v*', '--sort=-v:refname'],
+      {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      },
+    );
     const tags = out
       .split(/\r?\n/u)
       .map((line) => line.trim())
@@ -80,26 +87,39 @@ function main() {
     options: {
       repo: { type: 'string', default: 'LyaQanYi/Sessionport' },
       out: { type: 'string' },
+      strict: { type: 'boolean', default: false },
     },
   });
 
   const tag = parsed.positionals[0]?.trim();
   if (!tag) {
-    process.stderr.write('Usage: node scripts/extract-changelog.mjs <tag> [--repo owner/name] [--out file.md]\n');
+    process.stderr.write(
+      'Usage: node scripts/extract-changelog.mjs <tag> [--repo owner/name] [--out file.md] [--strict]\n',
+    );
     process.exit(1);
   }
 
   const repo = (parsed.values.repo ?? 'LyaQanYi/Sessionport').trim() || 'LyaQanYi/Sessionport';
   const version = tag.startsWith('v') ? tag.slice(1) : tag;
+  const strict = parsed.values.strict === true;
 
-  const zhSection = readSection(resolve(process.cwd(), 'CHANGELOG.zh-CN.md'), version);
-  const enSection = readSection(resolve(process.cwd(), 'CHANGELOG.md'), version);
+  const zhSection = readSection(join(REPO_ROOT, 'CHANGELOG.zh-CN.md'), version);
+  const enSection = readSection(join(REPO_ROOT, 'CHANGELOG.md'), version);
 
+  const missing = [];
   if (!zhSection) {
-    process.stderr.write(`Warning: CHANGELOG.zh-CN.md has no section for version ${version}.\n`);
+    missing.push('CHANGELOG.zh-CN.md');
+    process.stderr.write(`${strict ? 'Error' : 'Warning'}: CHANGELOG.zh-CN.md has no section for version ${version}.\n`);
   }
   if (!enSection) {
-    process.stderr.write(`Warning: CHANGELOG.md has no section for version ${version}.\n`);
+    missing.push('CHANGELOG.md');
+    process.stderr.write(`${strict ? 'Error' : 'Warning'}: CHANGELOG.md has no section for version ${version}.\n`);
+  }
+  if (strict && missing.length > 0) {
+    process.stderr.write(
+      `Error: --strict mode requires non-empty sections for version ${version} in both CHANGELOG.zh-CN.md and CHANGELOG.md (missing: ${missing.join(', ')}).\n`,
+    );
+    process.exit(1);
   }
 
   const prevTag = resolvePreviousTag(tag);

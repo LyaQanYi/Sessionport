@@ -4,12 +4,21 @@
  * 背景：Node 的 type stripping 不支持 node_modules 里的 .ts，npm 安装后无法直接跑源码。
  */
 import { build } from 'esbuild';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
-const outfile = 'packages/cli/dist/index.js';
-mkdirSync('packages/cli/dist', { recursive: true });
+const root = resolve(import.meta.dirname, '..');
+const entry = join(root, 'packages', 'cli', 'src', 'index.ts');
+const outfile = join(root, 'packages', 'cli', 'dist', 'index.js');
+
+if (!existsSync(entry)) {
+  throw new Error(`CLI entry not found: ${entry}`);
+}
+
+mkdirSync(dirname(outfile), { recursive: true });
 await build({
-  entryPoints: ['packages/cli/src/index.ts'],
+  absWorkingDir: root,
+  entryPoints: [entry],
   outfile,
   bundle: true,
   platform: 'node',

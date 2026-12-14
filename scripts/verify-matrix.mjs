@@ -12,21 +12,27 @@
  *      - 系统 pty 耗尽（expect 报 "no more ptys"）是环境问题：等 5 秒重试，最多 3 次；
  *        仍失败就把该 pair 的 native 标 skip（detail 以 "env: no more ptys" 开头），不算产品失败
  *
- * 源会话来源（PAIRS[].source）：
- *   - 默认用写死的 id/path（pin），行为与旧版一致；
- *   - pin 的会话被清理/过期（inspect 解析不到）时，自动为该 pair 挑一个「最新且合格」的会话：
+ * 源会话配置（隐私隔离，不提交进仓库）：
+ *   1. 配置文件：默认读取 gitignored 的 `fixtures/private/verify-matrix.json`
+ *      （也可用 `--config <path>` 或环境变量 `SESSIONPORT_MATRIX_CONFIG` 指定）；
+ *   2. 环境变量：`SESSIONPORT_MATRIX_PAIRS`（JSON）或按 pair 覆盖
+ *      `SESSIONPORT_MATRIX_SOURCE_<PAIR_ID>` / `SESSIONPORT_MATRIX_CWD_<PAIR_ID>` / `SESSIONPORT_MATRIX_EXPECT_<PAIR_ID>`
+ *      （例如 `SESSIONPORT_MATRIX_SOURCE_CLAUDE_DSH='claude:<uuid>'`）；
+ *   3. 自动发现：传入 `--auto` 时，即使未提供配置文件，也会按各 pair 的源端 agent 自动挑选「最新且合格」的本地会话：
  *       根会话（非子代理）+ 未归档 + updatedAt 在 --max-age-days 天内 + cwd 是存在的目录
  *       + inspect 可解析且 root 事件数 >= --min-events（claude 源还要求 transcript 落在 cwd 对应的
- *       project 目录，即 claude --resume 按 id 能找得到）
+ *       project 目录，即 claude --resume 按 id 能找得到）。
+ *   - 配置文件中已 pin 的会话如果过期，默认仍会自动兜底（可用 `--no-auto` 关闭）；
  *   - 挑不到就把这对标成 skip 并写明原因，绝不静默失败/误判；
  *   - 实际使用的 source 与选择理由写进 .tmp/matrix/results.json 每行的 source 字段，
  *     终端汇总表用 pinned / auto / skip 标出来源模式。
  *
  * 用法:
- *   node scripts/verify-matrix.mjs           # 全部
- *   node scripts/verify-matrix.mjs claude-dsh dsh-claude   # 只跑指定 pair
+ *   node scripts/verify-matrix.mjs --config fixtures/private/verify-matrix.json
+ *   node scripts/verify-matrix.mjs --auto                   # 无配置文件时从本机各 harness 自动挑最新合格会话
+ *   node scripts/verify-matrix.mjs claude-dsh dsh-claude    # 只跑指定 pair
  *   node scripts/verify-matrix.mjs --sources-only           # 只解析/打印源选择结果（不 push、不写 results.json）
- *   node scripts/verify-matrix.mjs --no-auto               # 关掉自动兜底（pin 不可用直接 skip）
+ *   node scripts/verify-matrix.mjs --no-auto                # 关掉自动兜底（pin 不可用直接 skip）
  *   node scripts/verify-matrix.mjs --min-events=20 --max-age-days=30 --max-candidates=10
  *   node scripts/verify-matrix.mjs claude-commandcode --command-code-smoke   # 会真实调用一次模型（Command Code）
  */
@@ -40,6 +46,7 @@ const MATRIX = join(ROOT, '.tmp', 'matrix');
 const CLI = join(ROOT, 'packages', 'cli', 'src', 'index.ts');
 const DSH_APP = '/Applications/DeepSeek Harness.app';
 const CURSOR_COPY_HOME = join(ROOT, '.tmp', 'cursor-app-test');
+const DEFAULT_CONFIG_PATH = join(ROOT, 'fixtures', 'private', 'verify-matrix.json');
 
 /** 源端前缀 → sessionport list 的 agent 名（见 README 的 Sources 一节） */
 const SOURCE_AGENT_BY_PREFIX = {
@@ -55,7 +62,16 @@ const SOURCE_AGENT_BY_PREFIX = {
 };
 
 /** 自动兜底挑选的默认门槛（CLI 可覆盖） */
-const AUTO_DEFAULTS = { auto: true, minEvents: 20, maxAgeDays: 30, maxCandidates: 10, sourcesOnly: false, commandCodeSmoke: false };
+const AUTO_DEFAULTS = {
+  auto: true,
+  explicitAuto: false,
+  minEvents: 20,
+  maxAgeDays: 30,
+  maxCandidates: 10,
+  sourcesOnly: false,
+  commandCodeSmoke: false,
+  configPath: undefined,
+};
 
 /** list 每轮最多取多少条：够覆盖「最近若干天」的候选，也避免一次扫描过重 */
 const LIST_LIMIT = 200;
@@ -63,109 +79,134 @@ const LIST_LIMIT = 200;
 /** 每个源端的会话列表只跑一次 CLI（同一次矩阵里多对共用） */
 const listCache = new Map();
 
-const PAIRS = [
-  {
-    id: 'claude-dsh',
-    source: 'claude:0beb93b8-5179-4b81-8d54-9ec96de91c13',
-    to: 'dsh',
-    children: true,
-    cwd: '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform',
-    expectText: 'PR #213',
-    native: 'dsh',
-  },
-  {
-    id: 'dsh-claude',
-    source: 'dsh:session-fa31c98c-ca1c-4fd9-9646-c07c8e55928a',
-    to: 'claude-code',
-    children: true,
-    cwd: '/Users/lyaqanyi/Documents/deepseek-harness/default-workspace',
-    expectText: 'dsh-market',
-    native: 'claude',
-  },
-  {
-    id: 'wb-claude',
-    source: 'workbuddy:f022affa-196f-4fc4-a789-2439bdbd3a37',
-    to: 'claude-code',
-    children: true,
-    cwd: '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform',
-    expectText: '系统工程审查',
-    native: 'claude',
-  },
-  {
-    id: 'codex-claude',
-    source: 'codex:01a18820-027c-7da2-98b9-c39e7e57748a',
-    to: 'claude-code',
-    children: false,
-    cwd: '/Users/lyaqanyi/Documents/Codex/2026-10-29/new-chat',
-    expectText: '求职',
-    native: 'claude',
-  },
-  {
-    id: 'claude-opencode',
-    source: 'claude:4402912c-5c81-4696-a2c6-3743e09914c8',
-    to: 'opencode',
-    children: false,
-    cwd: '/Users/lyaqanyi/Documents/Coding/LyaQanYi.com',
-    native: 'opencode',
-  },
-  {
-    id: 'claude-codex',
-    source: 'claude:4402912c-5c81-4696-a2c6-3743e09914c8',
-    to: 'codex',
-    children: false,
-    cwd: '/Users/lyaqanyi/Documents/Coding/LyaQanYi.com',
-    native: 'codex',
-  },
-  {
-    id: 'claude-commandcode',
-    source: 'claude:4402912c-5c81-4696-a2c6-3743e09914c8',
-    to: 'command-code',
-    children: false,
-    cwd: '/Users/lyaqanyi/Documents/Coding/LyaQanYi.com',
-    native: 'commandcode',
-  },
-  {
-    id: 'claude-qoder',
-    source: 'claude:0beb93b8-5179-4b81-8d54-9ec96de91c13',
-    to: 'qoder',
-    children: true,
-    cwd: '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform',
-    native: 'sdk',
-  },
-  {
-    id: 'wb-qoder',
-    source: 'workbuddy:f022affa-196f-4fc4-a789-2439bdbd3a37',
-    to: 'qoder',
-    children: true,
-    cwd: '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform',
-    native: 'sdk',
-  },
-  {
-    id: 'kimi-claude',
-    source: 'kimi:/Users/lyaqanyi/.kimi-code/sessions/wd_lyaqanyi_7b9b29a35e1f/session_5d7c19e8-9407-4f72-a217-2c855521533f',
-    to: 'claude-code',
-    children: false,
-    cwd: '/Users/lyaqanyi',
-    expectText: 'Background Music',
-    native: 'claude',
-  },
-  {
-    id: 'kimi-dsh',
-    source: 'kimi:/Users/lyaqanyi/.kimi-code/sessions/wd_lyaqanyi_7b9b29a35e1f/session_5d7c19e8-9407-4f72-a217-2c855521533f',
-    to: 'dsh',
-    children: false,
-    cwd: '/Users/lyaqanyi',
-    native: 'dsh',
-  },
-  {
-    id: 'claude-cursor',
-    source: 'claude:0beb93b8-5179-4b81-8d54-9ec96de91c13',
-    to: 'cursor',
-    children: false,
-    cwd: '/Users/lyaqanyi/Documents/GitHub/neko-auth-platform',
-    native: 'manual',
-  },
+/** 默认矩阵拓扑模板（不含任何个人路径、会话 UUID 或对话片段） */
+const DEFAULT_PAIRS = [
+  { id: 'claude-dsh', sourcePrefix: 'claude', to: 'dsh', children: true, native: 'dsh' },
+  { id: 'dsh-claude', sourcePrefix: 'dsh', to: 'claude-code', children: true, native: 'claude' },
+  { id: 'wb-claude', sourcePrefix: 'workbuddy', to: 'claude-code', children: true, native: 'claude' },
+  { id: 'codex-claude', sourcePrefix: 'codex', to: 'claude-code', children: false, native: 'claude' },
+  { id: 'claude-opencode', sourcePrefix: 'claude', to: 'opencode', children: false, native: 'opencode' },
+  { id: 'claude-codex', sourcePrefix: 'claude', to: 'codex', children: false, native: 'codex' },
+  { id: 'claude-commandcode', sourcePrefix: 'claude', to: 'command-code', children: false, native: 'commandcode' },
+  { id: 'claude-qoder', sourcePrefix: 'claude', to: 'qoder', children: true, native: 'sdk' },
+  { id: 'wb-qoder', sourcePrefix: 'workbuddy', to: 'qoder', children: true, native: 'sdk' },
+  { id: 'kimi-claude', sourcePrefix: 'kimi', to: 'claude-code', children: false, native: 'claude' },
+  { id: 'kimi-dsh', sourcePrefix: 'kimi', to: 'dsh', children: false, native: 'dsh' },
+  { id: 'claude-cursor', sourcePrefix: 'claude', to: 'cursor', children: false, native: 'manual' },
 ];
+
+function pairEnvKey(pairId) {
+  return pairId.toUpperCase().replace(/[^A-Z0-9]+/gu, '_');
+}
+
+function formatConfigHelp(missing = false) {
+  return [
+    missing
+      ? '未找到矩阵源配置。为避免将个人会话 UUID、本机路径或对话片段提交进仓库，本脚本不内置固定源。'
+      : 'verify-matrix.mjs — 真实恢复验收矩阵（不含内置个人会话源）。',
+    '',
+    '请任选以下方式之一提供本地配置：',
+    `  1. 创建 gitignored 配置文件 ${DEFAULT_CONFIG_PATH}（或通过 --config <path> / SESSIONPORT_MATRIX_CONFIG 指定）：`,
+    '     {',
+    '       "overrides": {',
+    '         "claude-dsh": {',
+    '           "source": "claude:<your-session-uuid>",',
+    '           "cwd": "/path/to/your/workspace",',
+    '           "expectText": "optional title snippet"',
+    '         }',
+    '       }',
+    '     }',
+    '     （也可直接写成顶层数组或 {"pairs": [...]} 自定义完整矩阵）',
+    '  2. 通过环境变量按 pair 覆盖：',
+    '     SESSIONPORT_MATRIX_SOURCE_CLAUDE_DSH="claude:<your-session-uuid>" \\',
+    '     SESSIONPORT_MATRIX_CWD_CLAUDE_DSH="/path/to/your/workspace" \\',
+    '     node scripts/verify-matrix.mjs claude-dsh',
+    '     （也可用 SESSIONPORT_MATRIX_PAIRS 传入 JSON 配置）',
+    '  3. 传入 --auto 从本机各 harness 自动挑选最新且合格的会话：',
+    '     node scripts/verify-matrix.mjs --auto --sources-only',
+  ].join('\n');
+}
+
+function mergePairsFromConfig(rawConfig) {
+  const defaultById = new Map(DEFAULT_PAIRS.map((pair) => [pair.id, pair]));
+  const rawList = Array.isArray(rawConfig)
+    ? rawConfig
+    : Array.isArray(rawConfig?.pairs)
+      ? rawConfig.pairs
+      : undefined;
+  if (rawList !== undefined) {
+    return rawList.map((entry) => {
+      const base = defaultById.get(entry.id) ?? {};
+      return { ...base, ...entry };
+    });
+  }
+  const overrides = rawConfig && typeof rawConfig === 'object' ? rawConfig.overrides ?? rawConfig : {};
+  return DEFAULT_PAIRS.map((pair) => {
+    const override = overrides?.[pair.id];
+    if (override && typeof override === 'object') {
+      return { ...pair, ...override };
+    }
+    return { ...pair };
+  });
+}
+
+function loadConfiguredPairs(options) {
+  let pairs = DEFAULT_PAIRS.map((pair) => ({ ...pair }));
+  let hasExternalConfig = false;
+
+  const explicitPath = options.configPath ?? process.env.SESSIONPORT_MATRIX_CONFIG;
+  const candidatePath = explicitPath ? resolve(explicitPath) : DEFAULT_CONFIG_PATH;
+
+  if (explicitPath && !existsSync(candidatePath)) {
+    fail(`指定的矩阵配置文件不存在: ${candidatePath}`);
+  }
+  if (existsSync(candidatePath)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(candidatePath, 'utf8'));
+    } catch (error) {
+      fail(`无法解析矩阵配置文件 ${candidatePath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    pairs = mergePairsFromConfig(parsed);
+    hasExternalConfig = true;
+  }
+
+  if (process.env.SESSIONPORT_MATRIX_PAIRS) {
+    let parsed;
+    try {
+      parsed = JSON.parse(process.env.SESSIONPORT_MATRIX_PAIRS);
+    } catch (error) {
+      fail(`环境变量 SESSIONPORT_MATRIX_PAIRS 不是合法 JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    pairs = mergePairsFromConfig(parsed);
+    hasExternalConfig = true;
+  }
+
+  for (const pair of pairs) {
+    const suffix = pairEnvKey(pair.id);
+    const envSource = process.env['SESSIONPORT_MATRIX_SOURCE_' + suffix];
+    const envCwd = process.env['SESSIONPORT_MATRIX_CWD_' + suffix];
+    const envExpect = process.env['SESSIONPORT_MATRIX_EXPECT_' + suffix];
+    if (envSource) {
+      pair.source = envSource;
+      hasExternalConfig = true;
+    }
+    if (envCwd) {
+      pair.cwd = envCwd;
+      hasExternalConfig = true;
+    }
+    if (envExpect) {
+      pair.expectText = envExpect;
+      hasExternalConfig = true;
+    }
+  }
+
+  if (!hasExternalConfig && !options.explicitAuto) {
+    process.stderr.write(formatConfigHelp(true) + '\n');
+    process.exit(1);
+  }
+  return pairs;
+}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -202,13 +243,22 @@ function fail(message) {
   process.exit(1);
 }
 
-/** 解析 CLI：位置参数是 pair id，-- 开头的是自动挑选的调参 */
+/** 解析 CLI：位置参数是 pair id，-- 开头的是配置与自动挑选调参 */
 function parseCli(argv) {
   const pairIds = [];
   const options = { ...AUTO_DEFAULTS };
   const numberOptions = { '--min-events': 'minEvents', '--max-age-days': 'maxAgeDays', '--max-candidates': 'maxCandidates' };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(formatConfigHelp() + '\n');
+      process.exit(0);
+    }
+    if (arg === '--auto') {
+      options.auto = true;
+      options.explicitAuto = true;
+      continue;
+    }
     if (arg === '--no-auto') {
       options.auto = false;
       continue;
@@ -221,11 +271,25 @@ function parseCli(argv) {
       options.commandCodeSmoke = true;
       continue;
     }
+    if (arg === '--config' || arg.startsWith('--config=')) {
+      const equals = arg.indexOf('=');
+      const raw = equals >= 0 ? arg.slice(equals + 1) : argv[index + 1];
+      if (!raw) fail('--config 需要一个 JSON 文件路径');
+      if (equals < 0) index += 1;
+      options.configPath = raw;
+      continue;
+    }
     if (arg.startsWith('--')) {
       const equals = arg.indexOf('=');
       const name = equals >= 0 ? arg.slice(0, equals) : arg;
       const key = numberOptions[name];
-      if (key === undefined) fail('未知选项: ' + name + '（支持 --no-auto / --sources-only / --command-code-smoke / --min-events / --max-age-days / --max-candidates）');
+      if (key === undefined) {
+        fail(
+          '未知选项: ' +
+            name +
+            '（支持 --help / --config / --auto / --no-auto / --sources-only / --command-code-smoke / --min-events / --max-age-days / --max-candidates）',
+        );
+      }
       const raw = equals >= 0 ? arg.slice(equals + 1) : argv[index + 1];
       if (raw === undefined) fail(name + ' 需要一个正整数');
       if (equals < 0) index += 1;
@@ -343,7 +407,7 @@ function shortSkipReason(source) {
 function pickAutoSource(pair, parsed, pinnedError, options) {
   const listed = listedSessions(parsed.agent);
   if (listed.error !== undefined) {
-    return skippedSource(pair, 'skip: 硬编码源不可用（' + pinnedError + '）；auto 也失败：' + listed.error);
+    return skippedSource(pair, 'skip: 固定源不可用（' + pinnedError + '）；auto 也失败：' + listed.error);
   }
   const now = Date.now();
   const maxAgeMs = options.maxAgeDays * 24 * 60 * 60 * 1000;
@@ -410,41 +474,56 @@ function pickAutoSource(pair, parsed, pinnedError, options) {
     rejections.length === 0
       ? '没有可检查的候选'
       : '检查 ' + rejections.length + ' 个均不合格：' + rejections.slice(0, 4).join('；') + (rejections.length > 4 ? ' …' : '');
-  return skippedSource(pair, 'skip: 硬编码源不可用（' + pinnedError + '）；auto 未找到合格 ' + parsed.prefix + ' 会话 [' + diagnostics + '；' + detail + ']', {
+  return skippedSource(pair, 'skip: 固定源不可用（' + pinnedError + '）；auto 未找到合格 ' + parsed.prefix + ' 会话 [' + diagnostics + '；' + detail + ']', {
     inspected: rejections.slice(),
   });
 }
 
-/** 解析每对实际使用的 source：pin 优先；pin 不可用才自动挑；都拿不到就 skip（带原因） */
+/** 解析每对实际使用的 source：pin 优先；pin 不可用或未配置时自动挑；都拿不到就 skip（带原因） */
 function resolvePairSource(pair, options) {
-  const configured = pair.source;
-  const parsed = parseSourceSpec(configured);
-  const pinned = inspectSource(configured);
-  if (pinned.ok) {
-    const below = pinned.events < options.minEvents;
-    return {
-      mode: 'pinned',
-      configured,
-      used: configured,
-      sourceAgent: parsed === undefined ? undefined : parsed.agent,
-      sessionId: pinned.sessionId,
-      nativePath: undefined,
-      events: pinned.events,
-      updatedAt: undefined,
-      title: pinned.title,
-      reason:
-        'pinned: 硬编码源存在，直接使用（events=' + pinned.events + '）' +
-        (below ? '（低于 auto 阈值 ' + options.minEvents + '，但 pin 优先）' : ''),
-    };
+  const configured = typeof pair.source === 'string' && pair.source.trim().length > 0 ? pair.source.trim() : undefined;
+  const fallbackParsed =
+    typeof pair.sourcePrefix === 'string' && SOURCE_AGENT_BY_PREFIX[pair.sourcePrefix] !== undefined
+      ? { prefix: pair.sourcePrefix, agent: SOURCE_AGENT_BY_PREFIX[pair.sourcePrefix], key: '' }
+      : undefined;
+
+  if (configured !== undefined) {
+    const parsed = parseSourceSpec(configured) ?? fallbackParsed;
+    const pinned = inspectSource(configured);
+    if (pinned.ok) {
+      const below = pinned.events < options.minEvents;
+      return {
+        mode: 'pinned',
+        configured,
+        used: configured,
+        sourceAgent: parsed === undefined ? undefined : parsed.agent,
+        sessionId: pinned.sessionId,
+        nativePath: undefined,
+        events: pinned.events,
+        updatedAt: undefined,
+        title: pinned.title,
+        reason:
+          'pinned: 配置的固定源存在，直接使用（events=' + pinned.events + '）' +
+          (below ? '（低于 auto 阈值 ' + options.minEvents + '，但 pin 优先）' : ''),
+      };
+    }
+    const pinnedError = pinned.error;
+    if (!options.auto) {
+      return skippedSource(pair, 'skip: 配置的固定源不可用（' + pinnedError + '），且 --no-auto 禁止自动挑选');
+    }
+    if (parsed === undefined) {
+      return skippedSource(pair, 'skip: 配置的固定源不可用（' + pinnedError + '），且 source 形式无法识别源端 agent，不能自动挑选');
+    }
+    return pickAutoSource(pair, parsed, pinnedError, options);
   }
-  const pinnedError = pinned.error;
+
   if (!options.auto) {
-    return skippedSource(pair, 'skip: 硬编码源不可用（' + pinnedError + '），且 --no-auto 禁止自动挑选');
+    return skippedSource(pair, 'skip: 未配置固定源，且 --no-auto 禁止自动挑选');
   }
-  if (parsed === undefined) {
-    return skippedSource(pair, 'skip: 硬编码源不可用（' + pinnedError + '），且 source 形式无法识别源端 agent，不能自动挑选');
+  if (fallbackParsed === undefined) {
+    return skippedSource(pair, 'skip: 未配置固定源且缺少可识别的 sourcePrefix，不能自动挑选');
   }
-  return pickAutoSource(pair, parsed, pinnedError, options);
+  return pickAutoSource(pair, fallbackParsed, '未配置固定源（auto 模式）', options);
 }
 
 function opencodeBin() {
@@ -507,7 +586,7 @@ function seedClaudeHome(homePath, cwd) {
 
 function nativeClaudeCheck(pair, homePath) {
   const logPath = join(MATRIX, pair.id + '.claude-tui.log');
-  const tuiCwd = pair.report.cwd ?? pair.cwd;
+  const tuiCwd = pair.report.cwd ?? pair.cwd ?? ROOT;
   const capture = () => {
     // 先删掉上一轮残留：否则 expect 起不来时会拿旧日志当本轮结果（既可能误判 pass，也认不出 pty 耗尽）
     rmSync(logPath, { force: true });
@@ -557,7 +636,7 @@ function nativeDshCheck(pair, homePath) {
   const bin = join(DSH_APP, 'Contents', 'MacOS', 'DeepSeek Harness');
   const logPath = join(MATRIX, pair.id + '.dsh-load.log');
   const child = spawn(bin, ['--expose-internals', cli, 'headless', '--json', '--session-id', pair.report.sessionId, 'hi'], {
-    cwd: pair.report?.cwd ?? pair.cwd,
+    cwd: pair.report?.cwd ?? pair.cwd ?? ROOT,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: homePath },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -629,7 +708,7 @@ function nativeCommandCodeCheck(pair, options) {
     const child = spawn(
       process.execPath,
       [COMMAND_CODE_CLI, '-p', '--session', file, '--output-format', 'json', '-t', '--skip-onboarding', '--yolo', 'Reply with exactly: RESUME_OK'],
-      { cwd: pair.report?.cwd ?? pair.cwd, env: { ...process.env, HOME: ccHome }, stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: pair.report?.cwd ?? pair.cwd ?? ROOT, env: { ...process.env, HOME: ccHome }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let output = '';
     child.stdout.on('data', (chunk) => {
@@ -730,7 +809,7 @@ function nativeQoderCheck(pair, homePath) {
 
 function nativeOpencodeCheck(pair, homePath) {
   const bin = opencodeBin();
-  const cwd = pair.report?.cwd ?? pair.cwd;
+  const cwd = pair.report?.cwd ?? pair.cwd ?? ROOT;
   const env = { XDG_DATA_HOME: homePath };
   const verOut = run(bin, ['--version']);
   const verMatch = /\bv?(\d+)\.\d+/.exec(verOut.stdout + '\n' + verOut.stderr);
@@ -792,7 +871,7 @@ function nativeCodexCheck(pair, homePath) {
   if (!existsSync(targetConfig) && existsSync(realConfig)) copyFileSync(realConfig, targetConfig);
   return new Promise((resolvePromise) => {
     const child = spawn('codex', ['exec', 'resume', '--skip-git-repo-check', sid, '--json', 'hi'], {
-      cwd: pair.report?.cwd ?? pair.cwd,
+      cwd: pair.report?.cwd ?? pair.cwd ?? ROOT,
       env: { ...process.env, CODEX_HOME: homePath },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -868,7 +947,7 @@ async function runPair(pair, options) {
     const verified = run(process.execPath, [CLI, 'verify', '--agent', 'dsh', '--home', targetHome, '--id', report.sessionId]);
     structural = summarizeVerify(verified.stdout);
   } else if (pair.to === 'claude-code') {
-    const verifyCwd = report.cwd ?? pair.cwd;
+    const verifyCwd = report.cwd ?? pair.cwd ?? ROOT;
     const verified = run(process.execPath, [CLI, 'verify', '--agent', 'claude-code', '--home', targetHome, '--cwd', verifyCwd, '--id', report.sessionId]);
     structural = summarizeVerify(verified.stdout);
   } else if (pair.to === 'qoder') {
@@ -893,7 +972,7 @@ async function runPair(pair, options) {
 
   let native;
   if (pair.native === 'claude') {
-    seedClaudeHome(homePath, report.cwd ?? pair.cwd);
+    seedClaudeHome(homePath, report.cwd ?? pair.cwd ?? ROOT);
     native = nativeClaudeCheck({ ...pair, report, sourceSelection: source }, homePath);
   }
   else if (pair.native === 'dsh') native = await nativeDshCheck({ ...pair, report, sourceSelection: source }, homePath);
@@ -915,17 +994,18 @@ function summarizeVerify(text) {
 const cli = parseCli(process.argv.slice(2));
 const only = cli.pairIds;
 const options = cli.options;
+const PAIRS = loadConfiguredPairs(options);
 const selected = only.length > 0 ? PAIRS.filter((pair) => only.includes(pair.id)) : PAIRS;
 if (only.length > 0 && selected.length === 0) {
   fail('未知 pair: ' + only.join(', ') + '（可选 ' + PAIRS.map((pair) => pair.id).join(' / ') + '）');
 }
 mkdirSync(MATRIX, { recursive: true });
 if (options.sourcesOnly) {
-  console.log('源选择预演（只读；pin 优先，pin 不可用时 auto，不合格标 skip）：');
+  console.log('源选择预演（只读；pin 优先，pin 不可用或未配置时 auto，不合格标 skip）：');
   for (const pair of selected) {
     const source = resolvePairSource(pair, options);
     console.log('\n- ' + pair.id + '  [' + source.mode + ']');
-    console.log('  configured: ' + pair.source);
+    console.log('  configured: ' + (pair.source ?? '-'));
     console.log('  used      : ' + (source.used ?? '-'));
     console.log('  reason    : ' + source.reason);
     for (const rejection of source.inspected ?? []) console.log('  拒选: ' + rejection);

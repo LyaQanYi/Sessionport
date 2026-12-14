@@ -1,13 +1,72 @@
-import { app, BrowserWindow, shell } from 'electron';
-import { join } from 'node:path';
+import { app, BrowserWindow, session, shell } from 'electron';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { registerIpc } from './ipc.ts';
 
 const dirname = fileURLToPath(new URL('.', import.meta.url));
+const rendererDir = resolve(dirname, '../renderer');
+const rendererIndexFile = join(rendererDir, 'index.html');
+
+const STRICT_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'";
+
+function isSafeExternalHttpsUrl(rawUrl: string): boolean {
+  if (/[\x00-\x1f\x7f]/.test(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '' && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedRendererNavigation(rawUrl: string, allowedDevOrigin: string | null): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (allowedDevOrigin !== null && parsed.origin === allowedDevOrigin) {
+      return true;
+    }
+    if (parsed.protocol === 'file:') {
+      const targetPath = resolve(fileURLToPath(parsed));
+      return targetPath === rendererIndexFile || targetPath.startsWith(rendererDir + sep);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function installStrictCspIfNeeded(): void {
+  if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
+    return;
+  }
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders: Record<string, string[]> = { ...(details.responseHeaders ?? {}) };
+    for (const key of Object.keys(responseHeaders)) {
+      if (key.toLowerCase() === 'content-security-policy') {
+        delete responseHeaders[key];
+      }
+    }
+    responseHeaders['Content-Security-Policy'] = [STRICT_CSP];
+    callback({ responseHeaders });
+  });
+}
 
 function createWindow(): void {
-  const smoke = process.env['SESSIONPORT_SMOKE'] === '1';
+  const isUnpackaged = !app.isPackaged;
+  const smoke = isUnpackaged && process.env['SESSIONPORT_SMOKE'] === '1';
+  const devUrl = isUnpackaged ? process.env['ELECTRON_RENDERER_URL'] : undefined;
+  const allowedDevOrigin = devUrl
+    ? (() => {
+        try {
+          return new URL(devUrl).origin;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+
   const window = new BrowserWindow({
     width: 1280,
     height: 840,
@@ -28,16 +87,27 @@ function createWindow(): void {
 
   // renderer 不允许自己开新窗口，外链交给系统浏览器
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://')) void shell.openExternal(url);
+    if (isSafeExternalHttpsUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 
-  const devUrl = process.env['ELECTRON_RENDERER_URL'];
-  if (devUrl) void window.loadURL(devUrl);
-  else void window.loadFile(join(dirname, '../renderer/index.html'));
+  // 禁止主窗口导航或重定向到外部来源
+  window.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedRendererNavigation(url, allowedDevOrigin)) {
+      event.preventDefault();
+    }
+  });
+  window.webContents.on('will-redirect', (event, url) => {
+    if (!isAllowedRendererNavigation(url, allowedDevOrigin)) {
+      event.preventDefault();
+    }
+  });
 
-  // CI / 本地冒烟：不开窗口，等页面加载成功后退出
-  if (smoke) {
+  if (devUrl && allowedDevOrigin !== null) void window.loadURL(devUrl);
+  else void window.loadFile(rendererIndexFile);
+
+  // CI / 本地未打包冒烟：不开窗口，等页面加载成功后退出（正式打包版彻底禁用）
+  if (isUnpackaged && smoke) {
     const timer = setTimeout(() => {
       console.error('[smoke] timeout waiting for renderer');
       app.exit(1);
@@ -65,7 +135,7 @@ function createWindow(): void {
           } catch {
             ready = false;
           }
-          if (!ready) await new Promise((resolve) => setTimeout(resolve, 200));
+          if (!ready) await new Promise((resolveWait) => setTimeout(resolveWait, 200));
         }
         if (!ready) console.error('[smoke] timeout waiting for data-app-ready');
       }
@@ -84,7 +154,7 @@ function createWindow(): void {
                 return true;
               })()`,
             );
-            await new Promise((resolve) => setTimeout(resolve, 800));
+            await new Promise((resolveWait) => setTimeout(resolveWait, 800));
           }
           // 会话列表是异步加载的：轮询等待目标元素出现（最多 8 秒）
           const rowSelector = '[data-session-row]:not([disabled])';
@@ -107,10 +177,10 @@ function createWindow(): void {
                 return false;
               })()`,
             )) as boolean;
-            if (!clicked) await new Promise((resolve) => setTimeout(resolve, 100));
+            if (!clicked) await new Promise((resolveWait) => setTimeout(resolveWait, 100));
           }
           if (!clicked) console.error('[smoke] target not found:', nav ?? openMatch ?? rowSelector);
-          await new Promise((resolve) => setTimeout(resolve, 1800));
+          await new Promise((resolveWait) => setTimeout(resolveWait, 1800));
 
           if (clicked && openChild) {
             let childClicked = false;
@@ -122,10 +192,10 @@ function createWindow(): void {
                   return false;
                 })()`,
               )) as boolean;
-              if (!childClicked) await new Promise((resolve) => setTimeout(resolve, 100));
+              if (!childClicked) await new Promise((resolveWait) => setTimeout(resolveWait, 100));
             }
             if (!childClicked) console.error('[smoke] child row not found');
-            await new Promise((resolve) => setTimeout(resolve, 1200));
+            await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
           }
         } catch (error) {
           console.error('[smoke] auto navigation failed:', String(error));
@@ -135,11 +205,11 @@ function createWindow(): void {
       // 冒烟时可选：打开 ⌘K 命令面板（截图/人工检查用）
       if (process.env['SESSIONPORT_SMOKE_PALETTE'] === '1') {
         try {
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          await new Promise((resolveWait) => setTimeout(resolveWait, 600));
           await window.webContents.executeJavaScript(
             `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true }))`,
           );
-          await new Promise((resolve) => setTimeout(resolve, 900));
+          await new Promise((resolveWait) => setTimeout(resolveWait, 900));
           const paletteQuery = process.env['SESSIONPORT_SMOKE_PALETTE_QUERY'];
           if (paletteQuery !== undefined && paletteQuery.length > 0) {
             await window.webContents.executeJavaScript(
@@ -152,7 +222,7 @@ function createWindow(): void {
                 return true;
               })()`,
             );
-            await new Promise((resolve) => setTimeout(resolve, 600));
+            await new Promise((resolveWait) => setTimeout(resolveWait, 600));
           }
         } catch (error) {
           console.error('[smoke] palette open failed:', String(error));
@@ -161,7 +231,7 @@ function createWindow(): void {
 
       if (shot) {
         // 给 React 一点时间挂载并完成首屏数据加载，再截图
-        await new Promise((resolve) => setTimeout(resolve, 1200));
+        await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
         try {
           const image = await window.webContents.capturePage();
           const { writeFile } = await import('node:fs/promises');
@@ -182,6 +252,7 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  installStrictCspIfNeeded();
   registerIpc();
   createWindow();
   app.on('activate', () => {

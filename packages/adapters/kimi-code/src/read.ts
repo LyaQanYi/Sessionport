@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-import { IR_VERSION, bundleEventCount } from '@sessionport/core';
+import { IR_VERSION, assertSafePathSegment, bundleEventCount, isSafePathSegment } from '@sessionport/core';
 import type {
   IrBundle,
   IrChildSession,
@@ -174,7 +174,11 @@ function toolResultContent(result: unknown): { content: IrContent[]; isError: bo
 }
 
 /** 把一条 wire 行映射成 0..n 个 IR 事件（不含 id/parentId，由调用方串联） */
-function mapWireLine(line: KimiWireLine, skipped: Map<string, number>): IrEvent[] {
+function mapWireLine(
+  line: KimiWireLine,
+  skipped: Map<string, number>,
+  droppedContentParts: Map<string, number>,
+): IrEvent[] {
   const at = msToIso(line.time) ?? new Date(0).toISOString();
   const type = line.type ?? '';
 
@@ -184,7 +188,12 @@ function mapWireLine(line: KimiWireLine, skipped: Map<string, number>): IrEvent[
     const content = Array.isArray(msg.content) ? (msg.content as Array<Record<string, unknown>>) : [];
     const parts: IrMessageEvent['parts'] = [];
     for (const c of content) {
-      if (c.type === 'text' && typeof c.text === 'string') parts.push({ type: 'text', text: c.text });
+      if (c && typeof c === 'object' && c.type === 'text' && typeof c.text === 'string') {
+        parts.push({ type: 'text', text: c.text });
+      } else {
+        const partType = c && typeof c === 'object' ? String(c.type ?? 'unknown') : typeof c;
+        droppedContentParts.set(partType, (droppedContentParts.get(partType) ?? 0) + 1);
+      }
     }
     if (parts.length === 0) return [];
     const synthetic = parts.some((p) => p.type === 'text' && p.text.startsWith(SYSTEM_REMINDER_PREFIX));
@@ -221,7 +230,12 @@ function mapWireLine(line: KimiWireLine, skipped: Map<string, number>): IrEvent[
       if (part.type === 'think' && typeof part.think === 'string' && part.think.length > 0) {
         return [{ kind: 'reasoning', id: '', parentId: null, at, reasoning: { kind: 'plain', text: part.think }, _native: line }];
       }
-      skipped.set('part:' + String(part.type), (skipped.get('part:' + String(part.type)) ?? 0) + 1);
+      if (part.type !== 'text' && part.type !== 'think') {
+        const partType = String(part.type ?? 'unknown');
+        droppedContentParts.set(partType, (droppedContentParts.get(partType) ?? 0) + 1);
+      } else {
+        skipped.set('part:' + String(part.type), (skipped.get('part:' + String(part.type)) ?? 0) + 1);
+      }
       return [];
     }
     if (ev.type === 'tool.call') {
@@ -333,6 +347,7 @@ async function readAgent(
   isRoot: boolean,
   opts: Required<Pick<ReadKimiOptions, 'dropUndoneTurns'>>,
 ): Promise<ReadAgentResult | null> {
+  if (!isSafePathSegment(agentId)) return null;
   const wirePath = join(dir, 'agents', agentId, 'wire.jsonl');
   if (!existsSync(wirePath)) return null;
 
@@ -341,6 +356,7 @@ async function readAgent(
   scanPass(parsed.lines, ctx);
 
   const skipped = new Map<string, number>();
+  const droppedContentParts = new Map<string, number>();
   const notices: IrNotice[] = [];
   const events: IrEvent[] = [];
   const uuidTurn = new Map<string, number>();
@@ -395,7 +411,7 @@ async function readAgent(
       continue;
     }
 
-    const mapped = mapWireLine(line, skipped);
+    const mapped = mapWireLine(line, skipped, droppedContentParts);
     if (mapped.length === 0) {
       if (type && !type.startsWith('context.')) bump(ctx, 'unknown:' + type);
       continue;
@@ -421,6 +437,15 @@ async function readAgent(
       code: 'kimi.bad-wire-lines',
       message: agentId + '/wire.jsonl 有无法解析的行',
       count: parsed.badLines,
+      severity: 'warning',
+    });
+  }
+
+  for (const [partType, count] of droppedContentParts) {
+    notices.push({
+      code: 'kimi.non-text-part-dropped',
+      message: '消息中的非文本内容块（' + partType + '）无法直接导入 IR，已跳过',
+      count,
       severity: 'warning',
     });
   }
@@ -519,6 +544,7 @@ export async function readKimiBundle(bundleDir: string, options: ReadKimiOptions
   const agentIds = Object.keys(agents);
   if (agentIds.length === 0) throw new Error('state.json 里没有 agents');
   const rootId = agentIds.find((id) => agents[id]?.type === 'main') ?? (agentIds.includes('main') ? 'main' : agentIds[0]!);
+  assertSafePathSegment(rootId, 'agentId');
 
   const rootResult = await readAgent(dir, state, manifest, agents, rootId, true, opts);
   if (!rootResult) throw new Error('找不到主 agent 的 wire.jsonl: ' + rootId);
@@ -541,6 +567,14 @@ export async function readKimiBundle(bundleDir: string, options: ReadKimiOptions
   const children: IrChildSession[] = [];
   for (const agentId of agentIds) {
     if (agentId === rootId) continue;
+    if (!isSafePathSegment(agentId)) {
+      rootResult.session.notices.push({
+        code: 'kimi.unsafe-subagent-id',
+        message: '跳过不安全的子代理 ID（包含路径穿越或非法字符）: ' + JSON.stringify(agentId),
+        severity: 'warning',
+      });
+      continue;
+    }
     const result = await readAgent(dir, state, manifest, agents, agentId, false, opts);
     if (!result) {
       rootResult.session.notices.push({

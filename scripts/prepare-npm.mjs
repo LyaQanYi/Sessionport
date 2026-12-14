@@ -4,9 +4,9 @@
  * 这些文件是发布产物，不入库（见 .gitignore）。
  */
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
-const root = process.cwd();
+const root = resolve(import.meta.dirname, '..');
 const packageDirs = [
   'packages/core',
   'packages/cli',
@@ -23,6 +23,10 @@ for (const dir of packageDirs) {
     if (!existsSync(source)) throw new Error('missing root ' + file);
     copyFileSync(source, join(root, dir, file));
   }
+  const runtimeNote =
+    dir === 'packages/cli' || pkg.name === 'sesport'
+      ? '- Node.js >= 24 (ships as a single pre-bundled ESM JavaScript CLI with zero third-party runtime dependencies; bins: `sesport`, `sesp`, `sessionport`).'
+      : '- Node.js >= 24 (monorepo source package: TypeScript sources are executed directly via Node type stripping).';
   const readme = [
     '# ' + pkg.name,
     '',
@@ -30,7 +34,7 @@ for (const dir of packageDirs) {
     '',
     'This package is part of [Sessionport](' + (pkg.homepage ?? 'https://github.com/LyaQanYi/Sessionport') + ') — a local-first CLI that moves live AI coding-agent sessions between CLIs via a lossless IR.',
     '',
-    '- Node.js >= 24 (TypeScript sources are executed directly via Node type stripping).',
+    runtimeNote,
     '- License: Apache-2.0 (see LICENSE / NOTICE).',
     '',
   ].join('\n');

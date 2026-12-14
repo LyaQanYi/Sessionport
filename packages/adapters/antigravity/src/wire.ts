@@ -10,14 +10,22 @@
  *   与 `conversations_fts`（archived 标记）
  * - 用户注释：`~/.gemini/antigravity/annotations/<conversationId>.pbtxt`（title / archived 等 pbtxt 文本）
  * - 会话加载态：`~/.gemini/antigravity/conversations/<conversationId>.db` 存私有二进制 Protobuf blob，
- *   因此本适配器作为只读源端实现（同 kimi-code / workbuddy），不支持直接写回原生多轮历史。
+ *   因此写入端通过官方上下文交接文件（.md + .ir.json）及显式 opt-in 的本机 CreateConversation API 落盘。
  */
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 
-import { fileUriToPath, isAbsolutePath, toAbsolute } from '@sessionport/core';
+import {
+  assertSafePathSegment,
+  fileUriToPath,
+  hasSqliteTable,
+  isAbsolutePath,
+  isSafePathSegment,
+  openSqliteSafe,
+  toAbsolute,
+} from '@sessionport/core';
 import type { AgentId } from '@sessionport/core';
 
 export const ANTIGRAVITY_AGENT: AgentId = 'antigravity';
@@ -141,6 +149,7 @@ export function antigravityAnnotationsDir(home: string): string {
 }
 
 export function antigravityLogsDir(home: string, conversationId: string): string {
+  assertSafePathSegment(conversationId, 'antigravity conversationId');
   return join(antigravityBrainDir(home), conversationId, '.system_generated', 'logs');
 }
 
@@ -148,6 +157,7 @@ export function findAntigravityTranscriptFile(
   home: string,
   conversationId: string,
 ): { path: string; isCompact: boolean } | undefined {
+  if (!isSafePathSegment(conversationId)) return undefined;
   const logsDir = antigravityLogsDir(home, conversationId);
   const fullPath = join(logsDir, 'transcript_full.jsonl');
   if (existsSync(fullPath)) {
@@ -310,15 +320,18 @@ export function readAntigravitySummaries(home: string): Map<string, AntigravityS
 
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openSqliteSafe(dbPath, { readonly: true });
+    if (!hasSqliteTable(db, 'conversation_summaries')) return out;
     const archivedIds = new Set<string>();
     try {
-      const archivedRows = db
-        .prepare('SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1')
-        .all() as Array<{ conversation_id?: unknown }>;
-      for (const row of archivedRows) {
-        if (typeof row.conversation_id === 'string' && row.conversation_id.length > 0) {
-          archivedIds.add(row.conversation_id);
+      if (hasSqliteTable(db, 'conversations_fts')) {
+        const archivedRows = db
+          .prepare('SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1')
+          .all() as Array<{ conversation_id?: unknown }>;
+        for (const row of archivedRows) {
+          if (typeof row.conversation_id === 'string' && row.conversation_id.length > 0) {
+            archivedIds.add(row.conversation_id);
+          }
         }
       }
     } catch {
@@ -389,6 +402,7 @@ function unescapePbtxtString(raw: string): string {
 }
 
 export function readAntigravityAnnotation(home: string, conversationId: string): AntigravityAnnotation | undefined {
+  if (!isSafePathSegment(conversationId)) return undefined;
   const filePath = join(antigravityAnnotationsDir(home), conversationId + '.pbtxt');
   if (!existsSync(filePath)) return undefined;
   try {
@@ -465,6 +479,20 @@ export function extractUserRequestText(raw: string): { text: string; synthetic: 
     .trim();
 
   return { text: stripped, synthetic: false };
+}
+
+/** 检测 USER_INPUT 原始文本中是否存在被剥离的标签外或系统附注文本 */
+export function hasStrippedUserOutsideText(raw: string): boolean {
+  const userReq = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u);
+  if (userReq !== null) {
+    return raw.replace(/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/u, '').trim().length > 0;
+  }
+  const contextSummary = raw.match(/<CONTEXT_SUMMARY>\s*([\s\S]*?)\s*<\/CONTEXT_SUMMARY>/u);
+  if (contextSummary !== null) {
+    return raw.replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/u, '').trim().length > 0;
+  }
+  const stripped = extractUserRequestText(raw).text;
+  return stripped !== raw.trim();
 }
 
 /** 剥离 Antigravity GENERIC 工具结果开头重复的 Created At / Completed At 头行 */

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftRight, Blocks, ChevronLeft, MessagesSquare, Monitor, Moon, Search, Settings2, Sun } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, Blocks, ChevronLeft, MessagesSquare, Monitor, Moon, RotateCcw, Search, Settings2, Sun } from 'lucide-react';
 
 import { api } from './api.ts';
 import type { SessionRow } from './api.ts';
@@ -11,7 +11,7 @@ import { filterSessionsByEnabled, HOME_TO_AGENT, useAgentPreferences } from './p
 import { countRootSessionsByAgent, filterRootSessions } from './sessionTree.ts';
 import { useAppUpdater } from './updatePreferences.ts';
 import { useT } from './i18n/I18nProvider.tsx';
-import { Kbd, WindowChromeProvider, cn } from './ui.tsx';
+import { Button, Kbd, WindowChromeProvider, cn } from './ui.tsx';
 import { SessionsPage } from './pages/SessionsPage.tsx';
 import { ReaderPage } from './pages/ReaderPage.tsx';
 import { MigratePage } from './pages/MigratePage.tsx';
@@ -20,6 +20,64 @@ import { SettingsPage } from './pages/SettingsPage.tsx';
 
 export type View = 'sessions' | 'agents' | 'reader' | 'migrate' | 'settings';
 export type ThemeMode = 'system' | 'light' | 'dark';
+
+interface ErrorBoundaryProps {
+  resetKey: string;
+  onReset: () => void;
+  title: string;
+  hint: string;
+  actionLabel: string;
+  children: ReactNode;
+}
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  override state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[Sessionport] Renderer view crashed:', error, info.componentStack);
+  }
+
+  override componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+    if (this.state.error !== null && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  override render(): ReactNode {
+    if (this.state.error !== null) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+          <AlertTriangle className="h-6 w-6 text-warning" />
+          <div className="text-section text-fg-1">{this.props.title}</div>
+          <div className="max-w-md text-caption leading-relaxed text-fg-2">{this.props.hint}</div>
+          <pre className="max-h-32 max-w-lg overflow-auto rounded-control border border-border bg-subtle px-3 py-2 text-left font-mono text-3xs text-fg-2">
+            {this.state.error.message}
+          </pre>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              this.setState({ error: null });
+              this.props.onReset();
+            }}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            {this.props.actionLabel}
+          </Button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function useTheme(): [ThemeMode, (mode: ThemeMode) => void] {
   const [mode, setMode] = useState<ThemeMode>(() => {
@@ -45,7 +103,7 @@ function useTheme(): [ThemeMode, (mode: ThemeMode) => void] {
   return [mode, update];
 }
 
-export function App() {
+function AppInner() {
   const { t, locale } = useT();
   const [view, setView] = useState<View>('sessions');
   const [active, setActive] = useState<SessionRow | null>(null);
@@ -294,55 +352,66 @@ export function App() {
         </aside>
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {view === 'sessions' ? (
-            <SessionsPage
-              enabledAgents={enabledAgents}
-              prefsReady={prefsReady}
-              agentFilter={agentFilter}
-              onAgentFilterChange={setAgentFilter}
-              onOpen={(session) => {
-                setActive(session);
-                setView('reader');
-              }}
-              onMigrate={(session) => {
-                setActive(session);
-                setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
-                setView('migrate');
-              }}
-              onImportFile={() => {
-                setMigrateIntent((prev) => ({ mode: 'file', seq: (prev?.seq ?? 0) + 1 }));
-                setView('migrate');
-              }}
-            />
-          ) : null}
-          {view === 'agents' ? (
-            <AgentsPage
-              prefs={prefs}
-              onOpenAgent={(agent) => {
-                setAgentFilter(agent);
-                setView('sessions');
-              }}
-            />
-          ) : null}
-          {view === 'reader' && active ? (
-            <ReaderPage
-              session={active}
-              onBack={navBack}
-              onMigrate={() => {
-                setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
-                setView('migrate');
-              }}
-            />
-          ) : null}
-          {view === 'migrate' ? (
-            <MigratePage
-              initial={active}
-              enabledAgents={enabledAgents}
-              prefsReady={prefsReady}
-              sourceIntent={migrateIntent}
-            />
-          ) : null}
-          {view === 'settings' ? <SettingsPage theme={theme} onThemeChange={setTheme} prefs={prefs} updater={updater} /> : null}
+          <AppErrorBoundary
+            resetKey={`${view}:${active?.agent ?? ''}:${active?.sessionId ?? ''}:${active?.nativePath ?? ''}`}
+            onReset={() => {
+              setActive(null);
+              setView('sessions');
+            }}
+            title={t('app.crashTitle')}
+            hint={t('app.crashHint')}
+            actionLabel={t('app.crashReset')}
+          >
+            {view === 'sessions' ? (
+              <SessionsPage
+                enabledAgents={enabledAgents}
+                prefsReady={prefsReady}
+                agentFilter={agentFilter}
+                onAgentFilterChange={setAgentFilter}
+                onOpen={(session) => {
+                  setActive(session);
+                  setView('reader');
+                }}
+                onMigrate={(session) => {
+                  setActive(session);
+                  setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
+                  setView('migrate');
+                }}
+                onImportFile={() => {
+                  setMigrateIntent((prev) => ({ mode: 'file', seq: (prev?.seq ?? 0) + 1 }));
+                  setView('migrate');
+                }}
+              />
+            ) : null}
+            {view === 'agents' ? (
+              <AgentsPage
+                prefs={prefs}
+                onOpenAgent={(agent) => {
+                  setAgentFilter(agent);
+                  setView('sessions');
+                }}
+              />
+            ) : null}
+            {view === 'reader' && active ? (
+              <ReaderPage
+                session={active}
+                onBack={navBack}
+                onMigrate={() => {
+                  setMigrateIntent((prev) => ({ mode: 'local', seq: (prev?.seq ?? 0) + 1 }));
+                  setView('migrate');
+                }}
+              />
+            ) : null}
+            {view === 'migrate' ? (
+              <MigratePage
+                initial={active}
+                enabledAgents={enabledAgents}
+                prefsReady={prefsReady}
+                sourceIntent={migrateIntent}
+              />
+            ) : null}
+            {view === 'settings' ? <SettingsPage theme={theme} onThemeChange={setTheme} prefs={prefs} updater={updater} /> : null}
+          </AppErrorBoundary>
         </main>
 
         {paletteOpen ? (
@@ -364,5 +433,21 @@ export function App() {
         ) : null}
       </div>
     </WindowChromeProvider>
+  );
+}
+
+export function App() {
+  const { t } = useT();
+  const [rootResetSeq, setRootResetSeq] = useState(0);
+  return (
+    <AppErrorBoundary
+      resetKey={`root:${rootResetSeq}`}
+      onReset={() => setRootResetSeq((n) => n + 1)}
+      title={t('app.crashTitle')}
+      hint={t('app.crashHint')}
+      actionLabel={t('app.crashReset')}
+    >
+      <AppInner key={rootResetSeq} />
+    </AppErrorBoundary>
   );
 }

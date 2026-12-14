@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1382,6 +1383,671 @@ test('devin：桌面端迁移、appendDelta merge-back 与 undo 不删 sessions.
     await undoBackup(mbIntoDevin.backupId!, { stateHome: stateHome2 });
     assert.equal(existsSync(dbPath), true);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-7: 桌面端迁移与合并回写后刷新 sourceHeadHash，后续目标端继续追加不会误判 both-changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p2-7-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const srcSid = '11111111-1111-4111-8111-111111111111';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p27');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-08T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'init' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-08T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ready' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const mig = await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: codexHome,
+      stateHome,
+    });
+    const regPath = join(stateHome, 'registry.json');
+    const regAfterMig = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceHeadHash?: string }> };
+    const hashAfterMig = regAfterMig.refs[0]?.sourceHeadHash;
+    assert.ok(typeof hashAfterMig === 'string' && hashAfterMig.length > 0, 'runMigration 必须写入 sourceHeadHash');
+
+    // 第一次在目标端追加 1 轮并用桌面端合并回源端
+    const targetFile = mig.paths[0]!;
+    appendFileSync(
+      targetFile,
+      [
+        JSON.stringify({ timestamp: '2026-12-08T00:01:00.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'round 2' }] } }),
+        JSON.stringify({ timestamp: '2026-12-08T00:01:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer 2' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const mb1 = await runMergeBack('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: claudeHome,
+      targetHome: codexHome,
+      stateHome,
+    });
+    assert.equal(mb1.mergedEvents, 2);
+
+    const regAfterMb1 = JSON.parse(readFileSync(regPath, 'utf8')) as { refs: Array<{ sourceHeadHash?: string }> };
+    const hashAfterMb1 = regAfterMb1.refs[0]?.sourceHeadHash;
+    assert.ok(typeof hashAfterMb1 === 'string' && hashAfterMb1.length > 0);
+    assert.notEqual(hashAfterMb1, hashAfterMig, 'runMergeBack 必须更新为合并后的最新 sourceHeadHash');
+
+    // 第二次仅在目标端追加新消息 -> previewMergeBack 必须仍为 fast-forward 而非误判 both-changed
+    appendFileSync(
+      targetFile,
+      [
+        JSON.stringify({ timestamp: '2026-12-08T00:02:00.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'round 3' }] } }),
+        JSON.stringify({ timestamp: '2026-12-08T00:02:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer 3' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const mb2Preview = await previewMergeBack('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: claudeHome,
+      targetHome: codexHome,
+      stateHome,
+    });
+    assert.equal(mb2Preview.decision, 'fast-forward');
+    assert.equal(mb2Preview.deltaEvents, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2: 目标覆盖成功后 registry 锁超时时保留备份并可完整撤销恢复原内容', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-2-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    const srcSid = '22222222-2222-4222-8222-222222222222';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p12');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    const row1 = JSON.stringify({
+      type: 'user',
+      uuid: 'u1',
+      parentUuid: null,
+      sessionId: srcSid,
+      timestamp: '2026-12-08T00:00:00.000Z',
+      cwd: repoDir,
+      version: '2.1.330',
+      isSidechain: false,
+      userType: 'external',
+      message: { role: 'user', content: 'version-1-prompt' },
+    });
+    const row2 = JSON.stringify({
+      type: 'assistant',
+      uuid: 'a1',
+      parentUuid: 'u1',
+      sessionId: srcSid,
+      timestamp: '2026-12-08T00:00:01.000Z',
+      cwd: repoDir,
+      version: '2.1.330',
+      isSidechain: false,
+      userType: 'external',
+      message: {
+        id: 'm1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'text', text: 'version-1-answer' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    });
+    writeFileSync(srcFile, row1 + '\n' + row2 + '\n', 'utf8');
+
+    // 首次迁移成功，记录初始目标内容
+    const first = await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+      home: codexHome,
+      stateHome,
+    });
+    const targetFile = first.paths[0]!;
+    const originalTargetContent = readFileSync(targetFile, 'utf8');
+    assert.ok(originalTargetContent.includes('version-1-answer'));
+
+    // 源端新增一轮，准备覆盖目标；同时预置活跃进程持有的状态锁 + 短锁超时，模拟写入后登记超时
+    appendFileSync(
+      srcFile,
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u2',
+        parentUuid: 'a1',
+        sessionId: srcSid,
+        timestamp: '2026-12-08T00:02:00.000Z',
+        cwd: repoDir,
+        version: '2.1.330',
+        isSidechain: false,
+        userType: 'external',
+        message: { role: 'user', content: 'version-2-overwrite' },
+      }) + '\n',
+      'utf8',
+    );
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    await assert.rejects(
+      () =>
+        runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'codex', {
+          home: codexHome,
+          stateHome,
+        }),
+      /状态锁超时.*已保留备份/,
+    );
+
+    // 确认目标文件已被覆盖，但备份记录未被 abort 删掉
+    const overwrittenContent = readFileSync(targetFile, 'utf8');
+    assert.ok(overwrittenContent.includes('version-2-overwrite'));
+    const backups = listBackups(stateHome, 10);
+    assert.equal(backups.length, 2, '写入后的备份必须保留在历史记录中');
+    const failedOpBackup = backups[0]!;
+    assert.ok(failedOpBackup.caveats.some((c) => c.includes('目标已写入但后续登记失败')));
+
+    // 释放外部锁后执行 undoBackup，原始目标内容必须完整还原
+    rmSync(lockPath, { force: true });
+    await undoBackup(failedOpBackup.id, { stateHome });
+    assert.equal(readFileSync(targetFile, 'utf8'), originalTargetContent, 'undo 必须完整还原被覆盖前的旧内容');
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: 两个 Devin 父会话下的同名子代理独立同步后拥有各自登记键与目标文件，互不覆盖', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-1-devin-sub-'));
+  const devinHome = join(dir, 'devin');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(devinHome, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const dbPath = join(devinHome, 'sessions.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          working_directory TEXT,
+          backend_type TEXT,
+          model TEXT,
+          agent_mode TEXT,
+          created_at INTEGER,
+          last_activity_at INTEGER,
+          title TEXT,
+          main_chain_id INTEGER,
+          hidden INTEGER DEFAULT 0
+        );
+        CREATE TABLE message_nodes (
+          row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          node_id INTEGER NOT NULL,
+          parent_node_id INTEGER,
+          chat_message TEXT NOT NULL,
+          created_at INTEGER,
+          metadata TEXT,
+          UNIQUE (session_id, node_id)
+        );
+        CREATE TABLE subagent_heads (
+          session_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          chain_node_id INTEGER NOT NULL,
+          updated_at INTEGER,
+          PRIMARY KEY (session_id, agent_id)
+        );
+      `);
+      const now = Math.floor(Date.now() / 1000);
+      const iso = new Date(now * 1000).toISOString();
+      const insSession = db.prepare(
+        'INSERT INTO sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)',
+      );
+      const insNode = db.prepare(
+        'INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      const insSub = db.prepare(
+        'INSERT INTO subagent_heads (session_id, agent_id, chain_node_id, updated_at) VALUES (?, ?, ?, ?)',
+      );
+
+      for (const [sid, tag] of [
+        ['parent-alpha', 'ALPHA-UNIQUE-BODY'],
+        ['parent-beta', 'BETA-UNIQUE-BODY'],
+      ] as const) {
+        insSession.run(sid, repoDir, 'windsurf', 'claude-sonnet-4', 'accept-edits', now, now, 'Parent ' + sid, 1);
+        insNode.run(
+          sid,
+          1,
+          null,
+          JSON.stringify({ message_id: 'm_root', role: 'user', content: 'root-' + sid, metadata: { is_user_input: true, created_at: iso } }),
+          now,
+          null,
+        );
+        insNode.run(
+          sid,
+          2,
+          null,
+          JSON.stringify({ message_id: 'm_sub_u', role: 'user', content: 'task for ' + tag, metadata: { is_user_input: true, created_at: iso } }),
+          now + 1,
+          null,
+        );
+        insNode.run(
+          sid,
+          3,
+          2,
+          JSON.stringify({ message_id: 'm_sub_a', role: 'assistant', content: 'reply ' + tag, metadata: { created_at: iso } }),
+          now + 2,
+          null,
+        );
+        // 两个父会话都使用同名 agent_id = 'worker-1'
+        insSub.run(sid, 'worker-1', 3, now + 2);
+      }
+    } finally {
+      db.close();
+    }
+
+    const resA = await runMigration(
+      'devin',
+      { nativePath: dbPath, sessionId: 'parent-alpha#sub:worker-1' },
+      'codex',
+      { home: codexHome, stateHome },
+    );
+    const resB = await runMigration(
+      'devin',
+      { nativePath: dbPath, sessionId: 'parent-beta#sub:worker-1' },
+      'codex',
+      { home: codexHome, stateHome },
+    );
+
+    assert.equal(resA.sync.sourceKey, 'devin:parent-alpha#sub:worker-1');
+    assert.equal(resB.sync.sourceKey, 'devin:parent-beta#sub:worker-1');
+    assert.notEqual(resA.sessionId, resB.sessionId, '两个父会话下的同名子代理必须生成各自独立的目标会话');
+    assert.notEqual(resA.paths[0], resB.paths[0]);
+    assert.ok(readFileSync(resA.paths[0]!, 'utf8').includes('ALPHA-UNIQUE-BODY'));
+    assert.ok(readFileSync(resB.paths[0]!, 'utf8').includes('BETA-UNIQUE-BODY'));
+
+    const reg = JSON.parse(readFileSync(join(stateHome, 'registry.json'), 'utf8')) as {
+      refs: Array<{ sourceKey: string; targetId: string }>;
+    };
+    assert.equal(reg.refs.length, 2, 'registry 必须保存两条独立的子代理登记');
+    assert.ok(reg.refs.some((r) => r.sourceKey === 'devin:parent-alpha#sub:worker-1' && r.targetId === resA.sessionId));
+    assert.ok(reg.refs.some((r) => r.sourceKey === 'devin:parent-beta#sub:worker-1' && r.targetId === resB.sessionId));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-4: DSH 启用 register 写入已有工作区且后续 registry 锁超时时，撤销恢复原 workspace.json 并保留其他会话', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-4-dsh-ws-'));
+  const claudeHome = join(dir, 'claude');
+  const dshHome = join(dir, 'dsh');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    // 预置一个已有其他会话的共享 DSH storages/workspace.json
+    const wsPath = join(dshHome, 'storages', 'workspace.json');
+    mkdirSync(dirname(wsPath), { recursive: true });
+    const initialWorkspace = {
+      workspaces: [
+        {
+          id: 'ws-existing-1',
+          title: 'repo',
+          cwd: repoDir,
+          sessions: [{ id: 'session-existing-other', title: 'Other Existing Session' }],
+        },
+      ],
+    };
+    const originalWsJson = JSON.stringify(initialWorkspace, null, 2) + '\n';
+    writeFileSync(wsPath, originalWsJson, 'utf8');
+
+    const srcSid = '44444444-4444-4444-8444-444444444444';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p14');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-09T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'dsh workspace index test' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-09T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'dsh workspace reply' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 预置外部持锁 + 短超时，模拟 DSH 写入并注册 workspace.json 后 registry 登记超时
+    mkdirSync(stateHome, { recursive: true });
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    await assert.rejects(
+      () =>
+        runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'dsh', {
+          home: dshHome,
+          stateHome,
+          register: true,
+        }),
+      /状态锁超时.*已保留备份/,
+    );
+
+    // 确认备份记录保留且把已存在的 workspace.json 快照为 existed: true（绝不误记为新建文件）
+    const backups = listBackups(stateHome, 10);
+    assert.equal(backups.length, 1);
+    const failedBackup = backups[0]!;
+    const wsSnap = failedBackup.files.find((f) => f.path === wsPath);
+    assert.ok(wsSnap, '备份记录必须包含 storages/workspace.json');
+    assert.equal(wsSnap.existed, true, '已存在的共享 workspace.json 必须记作 existed: true');
+
+    // 释放锁并撤销：新写入的 DSH 会话被清理，共享 workspace.json 完整还原且保留原有其他会话
+    rmSync(lockPath, { force: true });
+    await undoBackup(failedBackup.id, { stateHome });
+    assert.equal(existsSync(wsPath), true, '撤销后共享 storages/workspace.json 必须仍然存在');
+    const restoredWsText = readFileSync(wsPath, 'utf8');
+    assert.equal(restoredWsText, originalWsJson);
+    assert.ok(restoredWsText.includes('session-existing-other'));
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: 桌面端批量导入覆盖已有会话后若 manifest.json 写入失败，保留原始快照目录且快照可读', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-1-batch-manifest-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const srcSid = '55555555-5555-4555-8555-555555555555';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p11-batch');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    const writeSrc = (answerText: string): void => {
+      writeFileSync(
+        srcFile,
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u1',
+            parentUuid: null,
+            sessionId: srcSid,
+            timestamp: '2026-12-10T00:00:00.000Z',
+            cwd: repoDir,
+            version: '2.1.330',
+            isSidechain: false,
+            userType: 'external',
+            message: { role: 'user', content: 'batch overwrite prompt' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            parentUuid: 'u1',
+            sessionId: srcSid,
+            timestamp: '2026-12-10T00:00:01.000Z',
+            cwd: repoDir,
+            version: '2.1.330',
+            isSidechain: false,
+            userType: 'external',
+            message: {
+              id: 'm1',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-6',
+              content: [{ type: 'text', text: answerText }],
+              stop_reason: 'end_turn',
+              stop_sequence: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+    };
+
+    // 1. 首次导出并批量导入 v1 到 Codex
+    writeSrc('ORIGINAL-V1-CONTENT');
+    const archiveV1 = join(dir, 'v1.sp.zip');
+    await exportSessionsToArchive([{ agent: 'claude-code', nativePath: srcFile, sessionId: srcSid }], archiveV1);
+    const firstImport = await runImportArchive(archiveV1, 'codex', { home: codexHome, stateHome });
+    assert.equal(firstImport.succeeded, 1);
+    const targetFile = firstImport.items[0]!.paths[0]!;
+    const originalTargetContent = readFileSync(targetFile, 'utf8');
+    assert.ok(originalTargetContent.includes('ORIGINAL-V1-CONTENT'));
+
+    // 同时验证 P2-3：runImportArchive 已持久化 targetIrWindowHashes
+    const regAfterV1 = JSON.parse(readFileSync(join(stateHome, 'registry.json'), 'utf8')) as {
+      refs: Array<{ targetIrWindowHashes?: string[] }>;
+    };
+    assert.ok(
+      Array.isArray(regAfterV1.refs[0]?.targetIrWindowHashes) && regAfterV1.refs[0]!.targetIrWindowHashes!.length >= 2,
+      'registry 必须持久化 targetIrWindowHashes',
+    );
+
+    // 2. 更新源会话为 v2 并重新导出归档；在第二次批量导入期间，通过子进程短暂持锁等待新批次目录出现后
+    //    在其内部创建同名 manifest.json 目录阻塞清单写入，再释放锁让登记完成后触发 finalize 失败
+    writeSrc('OVERWRITTEN-V2-CONTENT');
+    const archiveV2 = join(dir, 'v2.sp.zip');
+    await exportSessionsToArchive([{ agent: 'claude-code', nativePath: srcFile, sessionId: srcSid }], archiveV2);
+
+    const historyDir = join(stateHome, 'history');
+    const beforeHistoryDirs = new Set(readdirSync(historyDir));
+    const lockPath = join(stateHome, '.sessionport.lock');
+
+    const blockerScript = `
+      import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      const [historyDir, lockPath, knownJson] = process.argv.slice(1);
+      const known = new Set(JSON.parse(knownJson));
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'blocker-tok', createdAt: Date.now() }) + '\\n', 'utf8');
+      process.stdout.write('LOCK_READY\\n');
+      const buf = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 8000;
+      let createdDir = '';
+      while (Date.now() < deadline) {
+        const entries = readdirSync(historyDir);
+        const found = entries.find((name) => !known.has(name));
+        if (found) {
+          createdDir = join(historyDir, found);
+          mkdirSync(join(createdDir, 'manifest.json'), { recursive: true });
+          break;
+        }
+        Atomics.wait(buf, 0, 0, 15);
+      }
+      rmSync(lockPath, { force: true });
+      process.stdout.write('BLOCKED:' + createdDir + '\\n');
+    `;
+    const blocker = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', blockerScript, historyDir, lockPath, JSON.stringify([...beforeHistoryDirs])],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let blockerOut = '';
+    let blockerErr = '';
+    blocker.stderr.on('data', (chunk: Buffer) => {
+      blockerErr += chunk.toString();
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      blocker.stdout.on('data', (chunk: Buffer) => {
+        blockerOut += chunk.toString();
+        if (blockerOut.includes('LOCK_READY')) resolveReady();
+      });
+      blocker.on('error', rejectReady);
+      blocker.on('close', (code) => {
+        if (!blockerOut.includes('LOCK_READY')) rejectReady(new Error('blocker exited early: ' + String(code) + ' ' + blockerErr));
+      });
+    });
+    const blockerDone = new Promise<number | null>((resolveDone) => {
+      blocker.on('close', (code) => resolveDone(code));
+    });
+
+    await assert.rejects(
+      () => runImportArchive(archiveV2, 'codex', { home: codexHome, stateHome, onDiverged: 'force' }),
+      /备份清单 manifest\.json 写入失败.*已保留原始快照目录/,
+    );
+    const blockerCode = await blockerDone;
+    assert.equal(blockerCode, 0, blockerErr);
+
+    // 确认目标已被 v2 覆盖，但批次的原始快照目录与 files/0.bak 未被 batchHandle.abort() 删掉且完整可读
+    assert.ok(readFileSync(targetFile, 'utf8').includes('OVERWRITTEN-V2-CONTENT'));
+    const afterDirs = readdirSync(historyDir).filter((name) => !beforeHistoryDirs.has(name));
+    assert.equal(afterDirs.length, 1, '已写入目标的批次快照目录必须保留，绝不能被 abort 递归删除');
+    const preservedSnapFile = join(historyDir, afterDirs[0]!, 'files', '0.bak');
+    assert.equal(existsSync(preservedSnapFile), true, '原始快照文件 0.bak 必须存在');
+    assert.equal(readFileSync(preservedSnapFile, 'utf8'), originalTargetContent, '原始快照必须完整可读且等于覆盖前内容');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示明确告知无法通过撤销自动还原', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p2-4-devin-msg-'));
+  const claudeHome = join(dir, 'claude');
+  const devinHome = join(dir, 'devin');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    const srcSid = '66666666-6666-4666-8666-666666666666';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p24');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-10T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'devin shared db timeout message test' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-10T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'devin reply' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    mkdirSync(stateHome, { recursive: true });
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    let caughtErr: Error | undefined;
+    try {
+      await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'devin', {
+        home: devinHome,
+        stateHome,
+      });
+    } catch (err) {
+      caughtErr = err as Error;
+    }
+    assert.ok(caughtErr, '必须抛出锁超时错误');
+    assert.match(caughtErr.message, /目标数据库写入已生效.*无法通过撤销自动还原/);
+    assert.doesNotMatch(caughtErr.message, /已保留备份.*供撤销恢复/);
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
     rmSync(dir, { recursive: true, force: true });
   }
 });

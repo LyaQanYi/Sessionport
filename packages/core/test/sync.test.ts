@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { emptyRegistry, findRef, loadRegistry, planSync, removeRef, saveRegistry, sourceKeyOf, upsertRef } from '../src/index.ts';
+import { emptyRegistry, findRef, loadRegistry, planSync, registryPath, removeRef, saveRegistry, sourceKeyOf, upsertRef } from '../src/index.ts';
 import type { ExternalRef } from '../src/index.ts';
 
 function ref(overrides: Partial<ExternalRef> = {}): ExternalRef {
@@ -57,6 +57,22 @@ test('planSync: 目标端被截断（少于上次）→ refresh 而不是 diverg
   assert.equal(decision.kind, 'refresh');
 });
 
+test('H-8 planSync: sourceHeadHash 变化时即使位置 ID 与事件数相同也不判 up-to-date', () => {
+  const r = ref({ sourceHeadHash: 'aaaa1111bbbb2222' });
+  assert.equal(
+    planSync({ ref: r, source: { head: 'e5', events: 5, headHash: 'aaaa1111bbbb2222' }, target: { exists: true, units: 10 } }).kind,
+    'up-to-date',
+  );
+  assert.equal(
+    planSync({ ref: r, source: { head: 'e5', events: 5, headHash: 'cccc3333dddd4444' }, target: { exists: true, units: 10 } }).kind,
+    'refresh',
+  );
+  assert.equal(
+    planSync({ ref: r, source: { head: 'e5', events: 5, headHash: 'cccc3333dddd4444' }, target: { exists: true, units: 12 } }).kind,
+    'diverged',
+  );
+});
+
 test('registry: 保存/读取/查找/更新/删除', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sessionport-state-'));
   try {
@@ -74,6 +90,24 @@ test('registry: 保存/读取/查找/更新/删除', () => {
 
     assert.equal(removeRef(loaded, 'dsh:session-1', 'command-code'), true);
     assert.equal(loaded.refs.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H-9 registry: 损坏的 registry.json 必须备份到 registry.json.corrupt.<ts> 并显式抛错而非静默清空', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-corrupt-reg-'));
+  try {
+    const regFile = registryPath(dir);
+    writeFileSync(regFile, '{corrupt json', 'utf8');
+    assert.throws(() => loadRegistry(dir), /registry\.json 已损坏.*registry\.json\.corrupt\./);
+    const backups = readdirSync(dir).filter((name) => name.startsWith('registry.json.corrupt.'));
+    assert.equal(backups.length, 1);
+    assert.equal(readFileSync(join(dir, backups[0]!), 'utf8'), '{corrupt json');
+
+    // 结构非法（非 version=1）同样备份并抛错
+    writeFileSync(regFile, JSON.stringify({ version: 99, refs: 'not-array' }), 'utf8');
+    assert.throws(() => loadRegistry(dir), /registry\.json 已损坏/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

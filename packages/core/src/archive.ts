@@ -84,7 +84,7 @@ function validateReadEntryName(name: string): string {
   }
   const normalized = name.replace(/\\/gu, '/');
   const segments = normalized.split('/');
-  if (segments.some((seg) => seg === '..')) {
+  if (segments.some((seg) => seg === '..' || seg === '.')) {
     throw new Error('检测到不安全的 ZIP 路径穿越（Zip-Slip 防护）: ' + name);
   }
   return normalized;
@@ -113,6 +113,9 @@ export function isZipBuffer(buffer: Buffer): boolean {
 }
 
 export function createZipBuffer(entries: readonly ZipInputEntry[]): Buffer {
+  if (entries.length >= 0xffff) {
+    throw new Error('ZIP 条目数超出 ZIP32 上限（最多 65534 条）');
+  }
   const localChunks: Buffer[] = [];
   const cdChunks: Buffer[] = [];
   const seenNames = new Set<string>();
@@ -126,6 +129,9 @@ export function createZipBuffer(entries: readonly ZipInputEntry[]): Buffer {
     seenNames.add(cleanName);
 
     const nameBytes = Buffer.from(cleanName, 'utf8');
+    if (nameBytes.length >= 0xffff) {
+      throw new Error('ZIP 条目名长度超出 ZIP32 上限: ' + cleanName.slice(0, 64));
+    }
     const raw = typeof item.data === 'string' ? Buffer.from(item.data, 'utf8') : item.data;
     if (raw.length > 0xffffffff) {
       throw new Error('ZIP 条目超过 ZIP32 4GiB 上限: ' + cleanName);
@@ -180,6 +186,9 @@ export function createZipBuffer(entries: readonly ZipInputEntry[]): Buffer {
   }
 
   const cdBuffer = Buffer.concat(cdChunks);
+  if (cdBuffer.length > 0xffffffff) {
+    throw new Error('ZIP 中央目录大小超过 ZIP32 4GiB 上限');
+  }
   const eocd = Buffer.allocUnsafe(22);
   eocd.writeUInt32LE(ZIP_EOCD_SIG, 0);
   eocd.writeUInt16LE(0, 4);
@@ -273,6 +282,9 @@ export function readZipEntries(buffer: Buffer, options: ReadZipOptions = {}): Ma
 
     const safeName = validateReadEntryName(rawName);
     if (safeName.endsWith('/')) continue;
+    if (out.has(safeName)) {
+      throw new Error('检测到重复的 ZIP 条目名: ' + safeName);
+    }
 
     if (uncompSize > maxEntryBytes) {
       throw new Error('ZIP 单条目体积超出限制（' + safeName + '）');
@@ -462,6 +474,8 @@ export function parseSessionArchive(
   buffer: Buffer,
   options: ReadZipOptions = {},
 ): { manifest: ArchiveManifest; bundles: ParsedArchiveBundle[] } {
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const entries = readZipEntries(buffer, options);
   const manifestBuf = entries.get('manifest.json');
 
@@ -482,19 +496,42 @@ export function parseSessionArchive(
     ) {
       throw new Error('不是合法的 Sessionport 批量归档 manifest.json');
     }
+    if (raw.sessions.length > maxEntries) {
+      throw new Error('归档 manifest.json 会话条目数超出限制（' + raw.sessions.length + ' > ' + maxEntries + '）');
+    }
 
     const bundles: ParsedArchiveBundle[] = [];
     const normalizedEntries: ArchiveSessionEntry[] = [];
+    const seenPaths = new Set<string>();
+    let cumulativeParsedBytes = manifestBuf.length;
+    if (cumulativeParsedBytes > maxTotalBytes) {
+      throw new Error('归档解析累计体积超出安全限制');
+    }
+
     for (const item of raw.sessions) {
       if (!item || typeof item !== 'object' || typeof item.path !== 'string') {
         throw new Error('归档 manifest.json 包含非法会话条目');
       }
-      const member = entries.get(item.path.replace(/\\/gu, '/'));
+      const normalizedPath = validateReadEntryName(item.path);
+      if (seenPaths.has(normalizedPath)) {
+        throw new Error('归档 manifest.json 包含重复会话路径: ' + normalizedPath);
+      }
+      seenPaths.add(normalizedPath);
+
+      const member = entries.get(normalizedPath);
       if (!member) {
         throw new Error('归档缺少会话文件: ' + item.path);
       }
-      const bundle = parseJsonIrBundle(member, item.path);
-      const entry = archiveEntryFromBundle(bundle, item.path, typeof item.id === 'string' && item.id.length > 0 ? item.id : item.path);
+      cumulativeParsedBytes += member.length;
+      if (cumulativeParsedBytes > maxTotalBytes) {
+        throw new Error('归档解析累计体积超出安全限制');
+      }
+      const bundle = parseJsonIrBundle(member, normalizedPath);
+      const entry = archiveEntryFromBundle(
+        bundle,
+        normalizedPath,
+        typeof item.id === 'string' && item.id.length > 0 ? item.id : normalizedPath,
+      );
       normalizedEntries.push(entry);
       bundles.push({ entry, bundle });
     }
@@ -515,10 +552,18 @@ export function parseSessionArchive(
   if (candidates.length === 0) {
     throw new Error('ZIP 中既没有 manifest.json，也没有可识别的 .ir.json 会话文件');
   }
+  if (candidates.length > maxEntries) {
+    throw new Error('归档会话条目数超出限制（' + candidates.length + ' > ' + maxEntries + '）');
+  }
   const bundles: ParsedArchiveBundle[] = [];
   const sessions: ArchiveSessionEntry[] = [];
+  let cumulativeParsedBytes = 0;
   for (const filePath of candidates) {
     const rawBuf = entries.get(filePath)!;
+    cumulativeParsedBytes += rawBuf.length;
+    if (cumulativeParsedBytes > maxTotalBytes) {
+      throw new Error('归档解析累计体积超出安全限制');
+    }
     const bundle = parseJsonIrBundle(rawBuf, filePath);
     const entry = archiveEntryFromBundle(bundle, filePath, filePath);
     sessions.push(entry);
@@ -567,7 +612,7 @@ export function parseCwdRemapArg(raw: string): CwdRemapRule {
 }
 
 function looksWindowsPath(value: string): boolean {
-  return /^[A-Za-z]:[/\\]/u.test(value) || value.startsWith('\\\\');
+  return /^[A-Za-z]:(?:[/\\]|$)/u.test(value) || value.startsWith('\\\\');
 }
 
 function normalizePathPrefix(raw: string): { normalized: string; isWindows: boolean } {
@@ -584,15 +629,22 @@ function normalizePathPrefix(raw: string): { normalized: string; isWindows: bool
 
 function joinWithSeparator(base: string, remainder: string, useBackslash: boolean): string {
   const sep = useBackslash ? '\\' : '/';
-  const normalizedBase = base.trim().replace(/[/\\]+$/u, '');
+  const trimmedBase = base.trim();
+  const normalizedBase = trimmedBase.replace(/[/\\]+$/u, '');
   const cleanRem = remainder.replace(/^[/\\]+/u, '').replace(/[/\\]+/gu, sep);
   // 根路径本身（如 "/" 或 "C:\"）不要丢掉根斜杠
-  if (base.trim() === '/' || base.trim() === '\\') {
+  if (trimmedBase === '/' || trimmedBase === '\\') {
     return sep + cleanRem;
   }
-  if (/^[A-Za-z]:[/\\]?$/u.test(base.trim())) {
-    const drive = base.trim().slice(0, 2);
+  if (/^[A-Za-z]:[/\\]?$/u.test(trimmedBase)) {
+    const drive = trimmedBase.slice(0, 2);
     return cleanRem.length > 0 ? drive + sep + cleanRem : drive + sep;
+  }
+  // Windows UNC 路径（如 \\nas\share\proj）：保留前导双分隔符
+  if (trimmedBase.startsWith('\\\\') || (useBackslash && trimmedBase.startsWith('//'))) {
+    const uncBody = normalizedBase.replace(/^[/\\]+/u, '').replace(/[/\\]+/gu, sep);
+    const prefix = sep + sep + uncBody;
+    return cleanRem.length > 0 ? prefix + sep + cleanRem : prefix;
   }
   const formattedBase = normalizedBase.replace(/[/\\]+/gu, sep);
   return cleanRem.length > 0 ? formattedBase + sep + cleanRem : formattedBase;

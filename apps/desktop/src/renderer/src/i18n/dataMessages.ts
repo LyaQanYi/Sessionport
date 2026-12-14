@@ -21,18 +21,36 @@ export const enLossMessages: Record<string, string> = {
     "The session came from another agent; model/tool semantics are approximated to Claude's structure",
   'claude.model-not-mapped':
     'The source model is not a Claude model name; the target falls back to its default model',
-  'claude.subagent-dropped': "Subagent sessions were not exported (Claude's inline sidechain semantics are not implemented yet)",
+  'claude.subagent-dropped':
+    'Subagent sessions were not exported (includeChildren=false; Claude native subagents transcripts were not written)',
   'claude.subagent-events-dropped': 'Subagent session events were not exported',
   'claude.source-undo':
     'Content undone at the source was already removed in the IR; the target sees the post-undo context',
   'claude.subagent-separate-session':
-    "Subagent sessions were exported as standalone sessions; Claude's inline sidechain structure is not implemented, so parent/child links are lost",
+    'Subagent sessions were exported as standalone sessions without native parent/child linking',
+  'claude.subagent-agent-call-synthesized':
+    'The source subagent had no triggering Agent tool_use in the parent session; a synthetic Agent tool_use/tool_result pair was inserted so Claude attaches the subagents transcript',
+  'claude.subagent-empty-skipped':
+    'An empty subagent session had no writable events and was skipped (an empty transcript cannot be loaded by Claude)',
+  'claude.subagent-native-writeback':
+    'Subagent sessions were written as native Claude subagents transcripts (<sessionId>/subagents/agent-<agentId>.jsonl + .meta.json); only one level of subagents is modeled in IR',
+  'claude.subagent-usage-estimated':
+    'Subagent token counts were estimated from transcript length (source IR does not carry usage); tool use counts and durations are exact',
+  'claude.subagent-unlinked':
+    'Subagent transcripts were written, but no matching Agent tool_use was found in the parent session, so Claude UI will not display them nested under the parent',
+  'claude.image-dropped': 'Image content blocks were not exported (Claude JSONL writer currently exports text content blocks only)',
   'claude.tool-normalized': "Tool calls were rewritten to the target's native tools (disable with --raw-tools)",
   'claude.tool-unmapped': 'Tool calls with no native equivalent on the target kept their source tool names',
 
   'codex.injected-message-dropped':
     'Target-injected messages (runtime context, skill listings, etc.) were dropped; Codex injects its own',
   'codex.opaque-reasoning-dropped': 'Source reasoning is encrypted (no plaintext available) and was dropped',
+  'codex.image-part-dropped': 'Inline images in messages are not supported by the Codex rollout writer and were dropped',
+  'codex.tool-result-image-dropped':
+    'Images in tool results cannot be written directly into a Codex rollout and were downgraded to text placeholders',
+  'codex.tool-error-flag-dropped':
+    'Codex function_call_output has no separate isError flag; the error status flag was dropped',
+  'codex.orphan-tool-result': 'Orphan tool_result (no matching tool_call) was downgraded to a text message',
   'codex.boundary-dropped': 'Conversation boundary event has no equivalent in the Codex rollout',
   'codex.tool-result-synthesized': 'Tool calls without a matching result were given placeholder output',
   'codex.cross-agent-import':
@@ -46,6 +64,8 @@ export const enLossMessages: Record<string, string> = {
   'codex.tool-unmapped': 'Tool calls with no native equivalent on the target kept their source tool names',
 
   'command-code.image-dropped': 'An IR image reference could not be resolved and was dropped',
+  'command-code.image-local-path-not-inlined':
+    'Local file path image references are not read/inlined for security reasons and were downgraded to text references',
   'command-code.invalid-timestamp':
     'An IR event timestamp was not valid ISO 8601; a nearby timestamp was used instead',
   'command-code.empty-message-dropped': 'Empty user messages were dropped',
@@ -93,6 +113,24 @@ export const enLossMessages: Record<string, string> = {
   'cursor.cross-agent-import': "The session came from another agent; messages are approximated to Cursor's composer format",
   'cursor.workspace-id-fallback':
     'The target directory does not exist; workspaceId falls back to md5(cwd) (this may differ from Cursor’s derivation)',
+  'cursor.edit-diff-unavailable':
+    'No structured diff was available for the edit/write tool call, so additionalData.precomputedDiff was omitted',
+  'cursor.edit-diff-error-result':
+    'The edit tool result was an error, so its diff block was not written to additionalData.precomputedDiff',
+  'cursor.edit-diff-multiple':
+    'The tool result contained multiple diff blocks, but a Cursor edit bubble displays only one file; only the first diff was mapped',
+  'cursor.edit-diff-unusable':
+    'The diff block had no parseable unified diff lines, so additionalData.precomputedDiff was not written',
+  'cursor.edit-diff-empty':
+    'The diff block had no added or removed lines (context only), so additionalData.precomputedDiff was not written',
+  'cursor.edit-diff-mapped':
+    'Diff text was mapped to Cursor additionalData.precomputedDiff as a fallback diff representation',
+  'cursor.write-mapped-to-edit':
+    'Write tool call was approximated as Cursor edit_file_v2 with fileWasCreated (content preserved; precomputedDiff added when diff is available)',
+  'cursor.tool-call-unsupported':
+    'This tool has no confirmed Cursor toolFormerData encoding; the call and its result were explicitly dropped',
+  'cursor.tool-input-unusable':
+    'Tool arguments lacked required encodable fields (such as command/path/pattern); the call was explicitly dropped',
   'cursor.tool-normalized': "Tool calls were rewritten to the target's native tools (disable with --raw-tools)",
   'cursor.tool-unmapped': 'Tool calls with no native equivalent on the target kept their source tool names',
 
@@ -136,6 +174,8 @@ export const enLossMessages: Record<string, string> = {
 
   'opencode.injected-message-dropped': 'Target-injected messages (runtime context/skill listings, etc.) were dropped',
   'opencode.image-part-flattened': 'Image parts keep only an [image: ref] text reference; no inline image data',
+  'opencode.tool-result-image-flattened':
+    'Tool-result images keep only an [image: ref] text reference; no inline image data',
   'opencode.model-not-migrated': 'Source model binding was not migrated by design; OpenCode will use its own default model',
   'opencode.opaque-reasoning-dropped': 'Source reasoning is encrypted and was dropped',
   'opencode.orphan-tool-result': 'Orphan tool_result (no matching call) was dropped',
@@ -161,8 +201,15 @@ export const enLossMessages: Record<string, string> = {
   'qoder.cross-agent-import':
     "The session came from another agent; message/tool semantics are approximated to Qoder's transcript format",
   'qoder.model-pinned': 'The source model is unavailable in Qoder and was pinned to a supported model',
-  'qoder.subagents-dropped': 'Qoder subagents are standalone transcripts; v0.1 does not export subagent sessions',
+  'qoder.subagents-dropped':
+    'Qoder subagents are standalone transcripts; includeChildren was not enabled, so subagent sessions were not exported',
   'qoder.subagent-events-dropped': 'Subagent events were not written to Qoder',
+  'qoder.subagent-empty-skipped':
+    'An empty subagent session had no writable events and was skipped (an empty transcript cannot be loaded by Qoder)',
+  'qoder.subagent-native-writeback':
+    'Subagent sessions were written as native Qoder subagents transcripts (<sessionId>/subagents/agent-<agentId>.jsonl + .meta.json); only one level of subagents is modeled in IR',
+  'qoder.subagent-unlinked':
+    'Subagent transcripts were written, but no matching parent Agent tool_use was found to link via meta.toolUseId',
   'qoder.tool-without-result': 'Tool calls have no result and appear as unfinished calls in Qoder',
   'qoder.empty-session': 'No rows were written',
   'qoder.backup': 'Backed up the previous file before overwriting',
@@ -179,12 +226,16 @@ export const enLossMessages: Record<string, string> = {
     'ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set (or handoffOnly enabled); wrote local handoff files only',
   'antigravity.handoff-truncated':
     'Handoff exceeded the character budget; earlier events were omitted inline (complete history saved in .ir.json)',
+  'antigravity.reasoning-opaque-dropped':
+    'Opaque/encrypted reasoning cannot be written into the handoff Markdown and was skipped (full data preserved in .ir.json)',
   'antigravity.subagents-summarized':
     'Subagent / swarm child sessions were summarized in the handoff document instead of creating standalone child threads',
   'antigravity.subagents-dropped':
     'Subagent / swarm child sessions were not included (enable --include-children to summarize them in the handoff)',
 
   'step-code.image-dropped': 'An IR image reference could not be resolved or is unsupported by Step Code and was dropped',
+  'step-code.image-local-path-not-inlined':
+    'Local file path image references are not read/inlined for security reasons and were downgraded to text references',
   'step-code.assistant-image-dropped': 'Step Code assistant messages do not support inline image blocks; dropped',
   'step-code.invalid-timestamp': 'An IR event timestamp was not valid ISO 8601; a nearby timestamp was used instead',
   'step-code.injected-message-dropped':
@@ -211,6 +262,7 @@ export const enLossMessages: Record<string, string> = {
   'kimi.tool-result-synthesized':
     'Tool calls without a matching result were given placeholder tool.result entries so Kimi can load the session',
   'kimi.orphan-tool-result': 'Orphan tool_result (no matching tool_call) was downgraded to a text message',
+  'kimi.image-dropped': 'Image references cannot be written directly as Kimi local binaries and were downgraded to text placeholders',
   'kimi.encrypted-reasoning-dropped': 'Encrypted reasoning signatures cannot be converted to Kimi plaintext think parts; skipped',
   'kimi.boundary-dropped': 'Conversation boundary events were not replayed as Kimi control events',
   'kimi.cross-agent-import': "The session came from another agent and was converted to Kimi Code's wire v2 format",
@@ -225,6 +277,7 @@ export const enLossMessages: Record<string, string> = {
   'workbuddy.tool-result-synthesized':
     'Tool calls without a matching result were given placeholder function_call_result entries so pairing stays valid',
   'workbuddy.orphan-tool-result': 'Orphan tool_result (no matching tool_call) was downgraded to a text message',
+  'workbuddy.image-dropped': 'Image references cannot be written directly as WorkBuddy inline images and were downgraded to text placeholders',
   'workbuddy.opaque-reasoning-dropped':
     'Encrypted reasoning signatures cannot be converted to WorkBuddy plaintext reasoning blocks; skipped',
   'workbuddy.boundary-dropped': 'Conversation boundary events have no direct equivalent in WorkBuddy and were skipped',
@@ -255,6 +308,14 @@ export const enLossMessages: Record<string, string> = {
   'devin.boundary-dropped': 'Conversation boundary events (fork/undo/compact/cancel) have no Devin node equivalent and were skipped',
   'devin.subagent-dropped': 'Subagent sessions were not exported (enable --include-children to write subagent_heads chains)',
   'devin.subagent-events-dropped': 'Subagent session events were not exported',
+  'devin.bad-node-json': 'Unparseable message_nodes.chat_message rows were skipped',
+  'devin.system-skipped': 'Runtime-injected system context rows were skipped',
+  'devin.cache-keepalive-skipped': 'Prompt cache keepalive placeholder user rows were skipped',
+  'devin.unknown-role-skipped': 'Message nodes with an unrecognized role were skipped',
+  'devin.non-text-block-dropped': 'Non-text content blocks in Devin messages could not be imported into IR and were skipped',
+  'devin.inactive-branch-dropped': 'Inactive/abandoned edit branches in the Devin message tree were pruned',
+
+  'tool.fields-dropped': 'Source tool arguments unsupported by the target schema were dropped during tool normalization',
 };
 
 export const enNoticeMessages: Record<string, string> = {
@@ -284,6 +345,7 @@ export const enNoticeMessages: Record<string, string> = {
   'codex.developer-messages-skipped':
     'developer/system messages are runtime-injected instructions (skills, environment notes, etc.); the target generates its own, so they were skipped',
   'codex.event-msg-skipped': 'event_msg is a UI mirror duplicating response_item; skipped',
+  'codex.image-content-dropped': 'Image content blocks in Codex rollout messages were not imported into IR and were skipped',
   'codex.opaque-reasoning': 'Reasoning only has encrypted content; kept as opaque reasoning',
   'codex.orphan-tool-result': 'Some function_call_output entries had no matching function_call; kept as-is',
   'codex.subagents': 'Spawned Codex subagent threads were read as child sessions',
@@ -360,6 +422,8 @@ export const enNoticeMessages: Record<string, string> = {
 
   'kimi.bad-wire-lines': 'wire.jsonl contains unparseable lines',
   'kimi.missing-subagent-wire': 'A subagent has no wire.jsonl',
+  'kimi.non-text-part-dropped': 'Non-text content parts in Kimi messages could not be represented in IR and were skipped',
+  'kimi.unsafe-subagent-id': 'A subagent entry had an unsafe identifier and was skipped for path safety',
   'kimi.prompt-echo-dropped': 'turn.prompt / turn.steer duplicated context.append_message; skipped',
   'kimi.runtime-events-dropped': 'Runtime/config/usage/step events are not conversation content; skipped',
   'kimi.ui-mirror-dropped': 'agent.message.appended is a UI mirror of the context event stream; skipped',
@@ -385,6 +449,7 @@ export const enNoticeMessages: Record<string, string> = {
   'qoder.compact-boundary': 'compact_boundary was mapped to boundary(compact)',
   'qoder.empty-content-block': 'Empty text/thinking blocks were skipped',
   'qoder.file-snapshots-skipped': 'file-history-snapshot is backup metadata, not conversation content',
+  'qoder.image-base64-dropped': 'Inline base64 image payloads in Qoder messages were omitted from IR (reference placeholder kept)',
   'qoder.image-part': 'Image blocks kept only references; no inline image data',
   'qoder.orphan-tool-result': 'tool_result without a matching tool_use',
   'qoder.progress-lines-skipped': 'progress lines are streaming progress; skipped',
@@ -407,12 +472,15 @@ export const enNoticeMessages: Record<string, string> = {
     'Context user messages injected by WorkBuddy (system-reminder/teammate-message) were marked synthetic',
   'workbuddy.interrupted-assistant':
     'Assistant messages interrupted by the user were marked synthetic (not model output)',
+  'workbuddy.non-text-block-dropped': 'Non-text content blocks in WorkBuddy messages were not imported into IR and were skipped',
   'workbuddy.orphan-tool-result': 'Tool results with no matching call (session truncated/forked)',
   'workbuddy.resend-fork': 'resend-fork-notice was mapped to boundary(fork)',
   'workbuddy.subagents': 'Subagent sessions were read as children (triggered by the Agent tool)',
   'workbuddy.tool-without-result': 'Tool calls have no result (in progress or interrupted)',
   'workbuddy.unknown-line': 'Unknown line type was skipped',
 
+  'antigravity.ambiguous-tool-result-pairing':
+    'Concurrent tool calls without explicit call IDs were paired with GENERIC results using FIFO order (pairing may be approximate)',
   'antigravity.bad-json-lines': 'Unparseable JSONL lines were skipped (possibly a partial write)',
   'antigravity.bad-tool-arguments': 'Malformed tool call entries were kept as { raw }',
   'antigravity.compact-boundary': 'CHECKPOINT compaction event was mapped to boundary(compact)',
@@ -422,12 +490,14 @@ export const enNoticeMessages: Record<string, string> = {
   'antigravity.empty-user-message': 'Empty USER_INPUT lines were skipped',
   'antigravity.error-messages-skipped': 'ERROR_MESSAGE stream error notifications were skipped',
   'antigravity.failed-tool-result': 'Tool results with ERROR status were marked isError',
+  'antigravity.missing-child-session': 'Referenced subagent / swarm child session files were missing on disk and skipped',
   'antigravity.orphan-tool-result': 'GENERIC tool results without a preceding call (truncated or interrupted session)',
   'antigravity.subagents': 'Subagent / swarm child sessions were read as children',
   'antigravity.synthetic-user-message': 'Context-compaction CONTEXT_SUMMARY user prompts were marked synthetic',
   'antigravity.system-messages-skipped': 'SYSTEM_MESSAGE runtime notifications were skipped',
   'antigravity.tool-without-result': 'Tool calls have no matching GENERIC result (in progress or interrupted)',
   'antigravity.unknown-line': 'Unknown step type was skipped',
+  'antigravity.user-metadata-stripped': 'Wrapper metadata outside USER_REQUEST tags was stripped when importing user prompts',
 
   'step-code.bad-lines': 'Unparseable JSONL lines were skipped',
   'step-code.invalid-entries': 'Lines not matching the Step Code v3 entry shape were skipped',
@@ -449,4 +519,6 @@ export const enNoticeMessages: Record<string, string> = {
   'devin.system-skipped': 'Runtime-injected system context rows were skipped',
   'devin.cache-keepalive-skipped': 'Prompt cache keepalive placeholder user rows were skipped',
   'devin.unknown-role-skipped': 'Message nodes with an unrecognized role were skipped',
+  'devin.non-text-block-dropped': 'Non-text content blocks in Devin messages could not be imported into IR and were skipped',
+  'devin.inactive-branch-dropped': 'Inactive/abandoned edit branches in the Devin message tree were pruned',
 };
