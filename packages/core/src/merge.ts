@@ -167,6 +167,22 @@ function findWindowMatchIndex(
 }
 
 /**
+ * 提取目标端读回事件链尾部的连续事件指纹窗口（默认最多 3 条），
+ * 写入 registry.targetIrWindowHashes 以便目标端经过工具归一化且前端插入事件后仍能精确定位同步点。
+ */
+export function tailEventFingerprints(events: readonly IrEvent[], maxWindow = 3): string[] | undefined {
+  if (events.length === 0 || maxWindow <= 0) return undefined;
+  const start = Math.max(0, events.length - maxWindow);
+  const fps: string[] = [];
+  for (let i = start; i < events.length; i += 1) {
+    const fp = eventFingerprint(events[i]);
+    if (fp === null) return undefined;
+    fps.push(fp);
+  }
+  return fps.length > 0 ? fps : undefined;
+}
+
+/**
  * 构建用于自适应窗口匹配的参考指纹窗口（长度 windowSize = Math.min(3, refEventCount)）。
  */
 function buildAdaptiveWindowFromSource(

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1818,6 +1819,232 @@ test('P1-4: DSH 启用 register 写入已有工作区且后续 registry 锁超�
     const restoredWsText = readFileSync(wsPath, 'utf8');
     assert.equal(restoredWsText, originalWsJson);
     assert.ok(restoredWsText.includes('session-existing-other'));
+  } finally {
+    if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+    else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: 桌面端批量导入覆盖已有会话后若 manifest.json 写入失败，保留原始快照目录且快照可读', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p1-1-batch-manifest-'));
+  const claudeHome = join(dir, 'claude');
+  const codexHome = join(dir, 'codex');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const srcSid = '55555555-5555-4555-8555-555555555555';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p11-batch');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    const writeSrc = (answerText: string): void => {
+      writeFileSync(
+        srcFile,
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u1',
+            parentUuid: null,
+            sessionId: srcSid,
+            timestamp: '2026-12-10T00:00:00.000Z',
+            cwd: repoDir,
+            version: '2.1.330',
+            isSidechain: false,
+            userType: 'external',
+            message: { role: 'user', content: 'batch overwrite prompt' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            parentUuid: 'u1',
+            sessionId: srcSid,
+            timestamp: '2026-12-10T00:00:01.000Z',
+            cwd: repoDir,
+            version: '2.1.330',
+            isSidechain: false,
+            userType: 'external',
+            message: {
+              id: 'm1',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-6',
+              content: [{ type: 'text', text: answerText }],
+              stop_reason: 'end_turn',
+              stop_sequence: null,
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+    };
+
+    // 1. 首次导出并批量导入 v1 到 Codex
+    writeSrc('ORIGINAL-V1-CONTENT');
+    const archiveV1 = join(dir, 'v1.sp.zip');
+    await exportSessionsToArchive([{ agent: 'claude-code', nativePath: srcFile, sessionId: srcSid }], archiveV1);
+    const firstImport = await runImportArchive(archiveV1, 'codex', { home: codexHome, stateHome });
+    assert.equal(firstImport.succeeded, 1);
+    const targetFile = firstImport.items[0]!.paths[0]!;
+    const originalTargetContent = readFileSync(targetFile, 'utf8');
+    assert.ok(originalTargetContent.includes('ORIGINAL-V1-CONTENT'));
+
+    // 同时验证 P2-3：runImportArchive 已持久化 targetIrWindowHashes
+    const regAfterV1 = JSON.parse(readFileSync(join(stateHome, 'registry.json'), 'utf8')) as {
+      refs: Array<{ targetIrWindowHashes?: string[] }>;
+    };
+    assert.ok(
+      Array.isArray(regAfterV1.refs[0]?.targetIrWindowHashes) && regAfterV1.refs[0]!.targetIrWindowHashes!.length >= 2,
+      'registry 必须持久化 targetIrWindowHashes',
+    );
+
+    // 2. 更新源会话为 v2 并重新导出归档；在第二次批量导入期间，通过子进程短暂持锁等待新批次目录出现后
+    //    在其内部创建同名 manifest.json 目录阻塞清单写入，再释放锁让登记完成后触发 finalize 失败
+    writeSrc('OVERWRITTEN-V2-CONTENT');
+    const archiveV2 = join(dir, 'v2.sp.zip');
+    await exportSessionsToArchive([{ agent: 'claude-code', nativePath: srcFile, sessionId: srcSid }], archiveV2);
+
+    const historyDir = join(stateHome, 'history');
+    const beforeHistoryDirs = new Set(readdirSync(historyDir));
+    const lockPath = join(stateHome, '.sessionport.lock');
+
+    const blockerScript = `
+      import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      const [historyDir, lockPath, knownJson] = process.argv.slice(1);
+      const known = new Set(JSON.parse(knownJson));
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'blocker-tok', createdAt: Date.now() }) + '\\n', 'utf8');
+      process.stdout.write('LOCK_READY\\n');
+      const buf = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 8000;
+      let createdDir = '';
+      while (Date.now() < deadline) {
+        const entries = readdirSync(historyDir);
+        const found = entries.find((name) => !known.has(name));
+        if (found) {
+          createdDir = join(historyDir, found);
+          mkdirSync(join(createdDir, 'manifest.json'), { recursive: true });
+          break;
+        }
+        Atomics.wait(buf, 0, 0, 15);
+      }
+      rmSync(lockPath, { force: true });
+      process.stdout.write('BLOCKED:' + createdDir + '\\n');
+    `;
+    const blocker = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', blockerScript, historyDir, lockPath, JSON.stringify([...beforeHistoryDirs])],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let blockerOut = '';
+    let blockerErr = '';
+    blocker.stderr.on('data', (chunk: Buffer) => {
+      blockerErr += chunk.toString();
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      blocker.stdout.on('data', (chunk: Buffer) => {
+        blockerOut += chunk.toString();
+        if (blockerOut.includes('LOCK_READY')) resolveReady();
+      });
+      blocker.on('error', rejectReady);
+      blocker.on('close', (code) => {
+        if (!blockerOut.includes('LOCK_READY')) rejectReady(new Error('blocker exited early: ' + String(code) + ' ' + blockerErr));
+      });
+    });
+    const blockerDone = new Promise<number | null>((resolveDone) => {
+      blocker.on('close', (code) => resolveDone(code));
+    });
+
+    await assert.rejects(
+      () => runImportArchive(archiveV2, 'codex', { home: codexHome, stateHome, onDiverged: 'force' }),
+      /备份清单 manifest\.json 写入失败.*已保留原始快照目录/,
+    );
+    const blockerCode = await blockerDone;
+    assert.equal(blockerCode, 0, blockerErr);
+
+    // 确认目标已被 v2 覆盖，但批次的原始快照目录与 files/0.bak 未被 batchHandle.abort() 删掉且完整可读
+    assert.ok(readFileSync(targetFile, 'utf8').includes('OVERWRITTEN-V2-CONTENT'));
+    const afterDirs = readdirSync(historyDir).filter((name) => !beforeHistoryDirs.has(name));
+    assert.equal(afterDirs.length, 1, '已写入目标的批次快照目录必须保留，绝不能被 abort 递归删除');
+    const preservedSnapFile = join(historyDir, afterDirs[0]!, 'files', '0.bak');
+    assert.equal(existsSync(preservedSnapFile), true, '原始快照文件 0.bak 必须存在');
+    assert.equal(readFileSync(preservedSnapFile, 'utf8'), originalTargetContent, '原始快照必须完整可读且等于覆盖前内容');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-4: Devin 共用数据库写入后 registry 锁超时时，错误提示明确告知无法通过撤销自动还原', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sp-desktop-p2-4-devin-msg-'));
+  const claudeHome = join(dir, 'claude');
+  const devinHome = join(dir, 'devin');
+  const stateHome = join(dir, 'state');
+  const repoDir = join(dir, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  const prevLockTimeout = process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
+  try {
+    const srcSid = '66666666-6666-4666-8666-666666666666';
+    const srcDir = join(claudeHome, 'projects', '-tmp-p24');
+    mkdirSync(srcDir, { recursive: true });
+    const srcFile = join(srcDir, srcSid + '.jsonl');
+    writeFileSync(
+      srcFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          sessionId: srcSid,
+          timestamp: '2026-12-10T00:00:00.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: { role: 'user', content: 'devin shared db timeout message test' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          sessionId: srcSid,
+          timestamp: '2026-12-10T00:00:01.000Z',
+          cwd: repoDir,
+          version: '2.1.330',
+          isSidechain: false,
+          userType: 'external',
+          message: {
+            id: 'm1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'devin reply' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    mkdirSync(stateHome, { recursive: true });
+    const lockPath = join(stateHome, '.sessionport.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'external-holder', createdAt: Date.now() }) + '\n', 'utf8');
+    process.env.SESSIONPORT_LOCK_TIMEOUT_MS = '80';
+
+    let caughtErr: Error | undefined;
+    try {
+      await runMigration('claude-code', { nativePath: srcFile, sessionId: srcSid }, 'devin', {
+        home: devinHome,
+        stateHome,
+      });
+    } catch (err) {
+      caughtErr = err as Error;
+    }
+    assert.ok(caughtErr, '必须抛出锁超时错误');
+    assert.match(caughtErr.message, /目标数据库写入已生效.*无法通过撤销自动还原/);
+    assert.doesNotMatch(caughtErr.message, /已保留备份.*供撤销恢复/);
   } finally {
     if (prevLockTimeout === undefined) delete process.env.SESSIONPORT_LOCK_TIMEOUT_MS;
     else process.env.SESSIONPORT_LOCK_TIMEOUT_MS = prevLockTimeout;

@@ -8,6 +8,7 @@ import {
   eventFingerprint,
   extractTargetDelta,
   planMergeBack,
+  tailEventFingerprints,
   validateIrBundle,
 } from '../src/index.ts';
 import type { ExternalRef, IrBundle, IrEvent, IrSession } from '../src/index.ts';
@@ -317,5 +318,95 @@ test('P1-4 merge: 旧版 registry 跨适配器工具归一时固定链尾缩短�
   });
   const ambig = extractTargetDelta({ source: srcAmbig, target: tgtAmbig, ref: ambigRef });
   assert.equal(ambig.ok, false);
+});
+
+test('P2-3: 工具归一化 + 目标端前插事件移位 + 末尾追加时，持久化 targetIrWindowHashes 精确定位同步点并仅回写新增消息', () => {
+  const msg = (id: string, parentId: string | null, role: 'user' | 'assistant', text: string): IrEvent => ({
+    kind: 'message',
+    id,
+    parentId,
+    at: '2026-12-10T00:00:02.000Z',
+    role,
+    parts: [{ type: 'text', text }],
+  });
+  // 源端尾部为 [Bash, tool_result, answer]
+  const s1: IrEvent = {
+    kind: 'tool_call',
+    id: 's1',
+    parentId: null,
+    at: '2026-12-10T00:00:00.000Z',
+    callId: 'call_norm_1',
+    name: 'Bash',
+    input: { command: 'ls -la' },
+  };
+  const s2: IrEvent = {
+    kind: 'tool_result',
+    id: 's2',
+    parentId: 's1',
+    at: '2026-12-10T00:00:01.000Z',
+    callId: 'call_norm_1',
+    content: [{ type: 'text', text: 'README.md' }],
+  };
+  const s3 = msg('s3', 's2', 'assistant', 'done listing');
+  const source = makeSession('claude-code', 'src-p23', [s1, s2, s3]);
+
+  // 同步刚完成回读目标时，Bash 已归一化为 exec_command
+  const tOrig1: IrEvent = {
+    kind: 'tool_call',
+    id: 'pos-0',
+    parentId: null,
+    at: '2026-12-10T00:00:00.000Z',
+    callId: 'call_norm_1',
+    name: 'exec_command',
+    input: { cmd: 'ls -la' },
+  };
+  const tOrig2: IrEvent = {
+    kind: 'tool_result',
+    id: 'pos-1',
+    parentId: 'pos-0',
+    at: '2026-12-10T00:00:01.000Z',
+    callId: 'call_norm_1',
+    content: [{ type: 'text', text: 'README.md' }],
+  };
+  const tOrig3 = msg('pos-2', 'pos-1', 'assistant', 'done listing');
+  const initialTargetEvents: IrEvent[] = [tOrig1, tOrig2, tOrig3];
+
+  const windowHashes = tailEventFingerprints(initialTargetEvents);
+  assert.ok(windowHashes && windowHashes.length === 3);
+
+  const ref = baseRef({
+    sourceEvents: 3,
+    sourceHead: 's3',
+    sourceHeadHash: eventFingerprint(s3),
+    targetIrEvents: 3,
+    targetIrHead: 'pos-2',
+    targetIrHeadHash: eventFingerprint(tOrig3),
+    targetIrWindowHashes: windowHashes,
+  });
+
+  // 目标端前端插入 2 条新事件导致位置 ID 全部重排，且末尾追加 1 轮新对话
+  const prepended1 = msg('pos-0', null, 'user', 'injected context 1');
+  const prepended2 = msg('pos-1', 'pos-0', 'assistant', 'injected ack 2');
+  const shifted1: IrEvent = { ...tOrig1, id: 'pos-2', parentId: 'pos-1' };
+  const shifted2: IrEvent = { ...tOrig2, id: 'pos-3', parentId: 'pos-2' };
+  const shifted3 = msg('pos-4', 'pos-3', 'assistant', 'done listing');
+  const appendedUser = msg('pos-5', 'pos-4', 'user', 'follow-up question');
+  const appendedAssistant = msg('pos-6', 'pos-5', 'assistant', 'follow-up answer');
+  const target = makeSession('codex', 'tgt-p23', [
+    prepended1,
+    prepended2,
+    shifted1,
+    shifted2,
+    shifted3,
+    appendedUser,
+    appendedAssistant,
+  ]);
+
+  const extracted = extractTargetDelta({ source, target, ref });
+  assert.equal(extracted.ok, true, '具备 targetIrWindowHashes 时必须定位到同步点而非 unanchored');
+  assert.equal(extracted.anchorMode, 'ref-head-scan');
+  assert.equal(extracted.deltaEvents.length, 2, '仅应提取末尾新增的两条消息');
+  assert.equal(extracted.deltaEvents[0]!.id, 'pos-5');
+  assert.equal(extracted.deltaEvents[1]!.id, 'pos-6');
 });
 

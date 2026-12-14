@@ -39,6 +39,7 @@ import {
   sessionportHome,
   SESSION_AGENTS,
   sourceKeyOf,
+  tailEventFingerprints,
   validateIrBundle,
   writeFileAtomic,
 } from '@sessionport/core';
@@ -628,17 +629,28 @@ async function writeWithBackup(input: {
               : {}),
           }
         : undefined;
+    const actualPaths =
+      input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
+        ? []
+        : collectOutcomePaths(writtenOutcome);
+    const hasAutoUndoPayload = actualPaths.length > 0 || cursor !== undefined;
     let preserved: HistoryRecord;
     try {
       preserved = handle.finalize({
         targetId: writtenOutcome.targetId,
-        actualPaths:
-          input.target === 'cursor' || input.target === 'opencode' || input.target === 'devin'
-            ? []
-            : collectOutcomePaths(writtenOutcome),
+        actualPaths,
         ...(cursor !== undefined ? { cursor } : {}),
         registryDeltas: [],
-        caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+        caveats: [
+          hasAutoUndoPayload
+            ? '目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg
+            : '目标共用数据库已写入但后续登记失败；' +
+              input.target +
+              ' 无法通过 sessionport undo 自动回滚库内记录，请按需在目标端手动清理会话 ' +
+              writtenOutcome.targetId +
+              ': ' +
+              errMsg,
+        ],
       });
     } catch (finalizeErr) {
       const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
@@ -650,6 +662,19 @@ async function writeWithBackup(input: {
           handle.dir +
           '；清单错误: ' +
           finMsg +
+          '）',
+        { cause: error },
+      );
+    }
+    if (!hasAutoUndoPayload) {
+      throw new Error(
+        errMsg +
+          '（目标数据库写入已生效，但后续登记失败；' +
+          input.target +
+          ' 共用数据库无法通过 undo 自动还原，请按需在目标端手动清理会话 ' +
+          writtenOutcome.targetId +
+          '；审计记录: ' +
+          preserved.id +
           '）',
         { cause: error },
       );
@@ -997,6 +1022,7 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
       let targetIrEvents: number | undefined;
       let targetIrHead: string | null | undefined;
       let targetIrHeadHash: string | null | undefined;
+      let targetIrWindowHashes: string[] | undefined;
       const writtenPath = written.paths[0] ? resolve(written.paths[0]) : '';
       if (to !== 'antigravity' || written.report.delivery === 'api') {
         try {
@@ -1004,6 +1030,7 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
           targetIrEvents = readBack.root.events.length;
           targetIrHead = readBack.root.head;
           targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+          targetIrWindowHashes = tailEventFingerprints(readBack.root.events);
         } catch {
           // 无法回读目标（如 opencode 未安装）时留空，merge-back 自动回退内容指纹定位
         }
@@ -1025,6 +1052,7 @@ async function cmdSync(source: string, values: CliValues): Promise<void> {
         ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
         ...(targetIrHead !== undefined ? { targetIrHead } : {}),
         ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+        ...(targetIrWindowHashes !== undefined ? { targetIrWindowHashes } : {}),
       };
       const mutated = mutateRegistryRef(nextRef, stateHome);
       savedRegistryFile = mutated.path;
@@ -1317,6 +1345,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
       { home: targetHome, targetPath: ref.targetPath },
     );
 
+    const targetWindowHashes = tailEventFingerprints(targetBundle.root.events);
     const nextRef: ExternalRef = {
       ...ref,
       sourceAgent,
@@ -1330,6 +1359,7 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
       targetIrEvents: targetBundle.root.events.length,
       targetIrHead: targetBundle.root.head,
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
+      ...(targetWindowHashes !== undefined ? { targetIrWindowHashes: targetWindowHashes } : {}),
       updatedAt: new Date().toISOString(),
     };
     const mutated = mutateRegistryRef(nextRef, stateHome);
@@ -1405,17 +1435,28 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
               : {}),
           }
         : undefined;
+    const actualPaths =
+      sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
+        ? []
+        : collectOutcomePaths(writtenOutcome);
+    const hasAutoUndoPayload = actualPaths.length > 0 || cursor !== undefined;
     let preserved: HistoryRecord;
     try {
       preserved = handle.finalize({
         targetId: writtenOutcome.targetId,
-        actualPaths:
-          sourceAgent === 'cursor' || sourceAgent === 'opencode' || sourceAgent === 'devin'
-            ? []
-            : collectOutcomePaths(writtenOutcome),
+        actualPaths,
         ...(cursor !== undefined ? { cursor } : {}),
         registryDeltas: [],
-        caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg],
+        caveats: [
+          hasAutoUndoPayload
+            ? '合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供 sessionport undo 恢复: ' + errMsg
+            : '合并已写入源共用数据库但后续登记失败；' +
+              sourceAgent +
+              ' 无法通过 sessionport undo 自动回滚库内记录，请按需在源端手动核查会话 ' +
+              writtenOutcome.targetId +
+              ': ' +
+              errMsg,
+        ],
       });
     } catch (finalizeErr) {
       const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
@@ -1427,6 +1468,19 @@ async function cmdMergeBack(source: string, values: CliValues): Promise<void> {
           handle.dir +
           '；清单错误: ' +
           finMsg +
+          '）',
+        { cause: error },
+      );
+    }
+    if (!hasAutoUndoPayload) {
+      throw new Error(
+        errMsg +
+          '（合并已写入源共用数据库，但后续登记失败；' +
+          sourceAgent +
+          ' 无法通过 undo 自动还原，请按需在源端手动核查会话 ' +
+          writtenOutcome.targetId +
+          '；审计记录: ' +
+          preserved.id +
           '）',
         { cause: error },
       );
@@ -2568,12 +2622,14 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       let targetIrEvents: number | undefined;
       let targetIrHead: string | null | undefined;
       let targetIrHeadHash: string | null | undefined;
+      let targetIrWindowHashes: string[] | undefined;
       if (target !== 'antigravity' || outcome.report.delivery === 'api') {
         try {
           const readBack = await readTargetBundle(target, outcome.targetId, writtenPath, targetHome);
           targetIrEvents = readBack.root.events.length;
           targetIrHead = readBack.root.head;
           targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+          targetIrWindowHashes = tailEventFingerprints(readBack.root.events);
         } catch {
           // ignore
         }
@@ -2610,6 +2666,7 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
             ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
             ...(targetIrHead !== undefined ? { targetIrHead } : {}),
             ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+            ...(targetIrWindowHashes !== undefined ? { targetIrWindowHashes } : {}),
           },
           stateHome,
         );
@@ -2624,7 +2681,9 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
           registryMutationFailed: true,
           caveats: [
             ...buildBackupCaveats(target, lockedOpts),
-            '条目已写入但后续登记失败，已保留备份供 sessionport undo 恢复: ' + (regErr as Error).message,
+            actualPaths.length > 0 || cursorInfo !== undefined
+              ? '条目已写入但后续登记失败，已保留备份供 sessionport undo 恢复: ' + (regErr as Error).message
+              : '条目已写入共用数据库但后续登记失败；' + target + ' 无法通过 undo 自动还原: ' + (regErr as Error).message,
           ],
         });
         throw regErr;
@@ -2679,12 +2738,23 @@ async function cmdBatchImport(source: string, values: CliValues, _commandName: '
       (batchHandle.record.cursorBackups?.length ?? 0) > 0 ||
       batchHandle.record.cursor !== undefined
     ) {
-      backupRecord = batchHandle.finalize({
-        total: loaded.bundles.length,
-        succeeded,
-        skipped,
-        failed,
-      });
+      try {
+        backupRecord = batchHandle.finalize({
+          total: loaded.bundles.length,
+          succeeded,
+          skipped,
+          failed,
+        });
+      } catch (finalizeErr) {
+        const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
+        throw new Error(
+          '批量导入已改写部分或全部目标会话，但备份清单 manifest.json 写入失败（已保留原始快照目录供手动恢复: ' +
+            batchHandle.dir +
+            '）: ' +
+            finMsg,
+          { cause: finalizeErr },
+        );
+      }
     } else {
       batchHandle.abort();
     }

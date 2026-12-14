@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -224,6 +225,60 @@ test('P2-4: 仅存在嵌套 <home>/opencode/opencode.db 时 list、opencodeHomeE
     assert.equal(env.OPENCODE_DB, nestedDb);
     assert.equal(env.OPENCODE_DATA_DIR, nestedDir);
     assert.equal(env.XDG_DATA_HOME, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-5: Windows .cmd 指向无扩展名 Node 入口可解析并用 shell:false 实际启动，无法解析的包装脚本明确报错', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sessionport-oc-p2-5-'));
+  try {
+    // 1. 构造类似 npm 全局安装的 opencode.cmd，指向无扩展名入口 %dp0%\node_modules\opencode-ai\bin\opencode
+    const binDir = join(dir, 'node_modules', 'opencode-ai', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const extensionlessEntry = join(binDir, 'opencode');
+    writeFileSync(
+      extensionlessEntry,
+      '#!/usr/bin/env node\nprocess.stdout.write("OPENCODE_SHIM_OK:" + process.argv.slice(2).join(","));\n',
+      'utf8',
+    );
+    const npmCmd = join(dir, 'opencode.cmd');
+    writeFileSync(
+      npmCmd,
+      [
+        '@ECHO off',
+        'SET dp0=%~dp0',
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ') ELSE (',
+        '  SET "_prog=node"',
+        ')',
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\opencode-ai\\bin\\opencode" %*',
+      ].join('\r\n') + '\r\n',
+      'utf8',
+    );
+
+    const invocation = opencodeSpawnTarget(npmCmd, ['session', 'list', '--format', 'json'], 'win32');
+    assert.equal(invocation.args[0], extensionlessEntry);
+    assert.deepEqual(invocation.args.slice(1), ['session', 'list', '--format', 'json']);
+
+    // 在当前平台直接以 shell:false 实际启动验证可执行（在 Windows CI 上即验证 Node 24 下不会报 EINVAL）
+    const run = spawnSync(invocation.command, invocation.args, {
+      shell: false,
+      encoding: 'utf8',
+      env: { ...process.env, ...invocation.envPatch },
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, 'OPENCODE_SHIM_OK:session,list,--format,json');
+
+    // 2. 无法解析底层入口的 .cmd（即便普通参数不含 shell 元字符）也必须明确抛错，不原样返回 .cmd
+    const opaqueCmd = join(dir, 'unknown.cmd');
+    writeFileSync(opaqueCmd, '@echo off\r\necho plain batch wrapper\r\n', 'utf8');
+    assert.throws(
+      () => opencodeSpawnTarget(opaqueCmd, ['--version'], 'win32'),
+      /无法解析 Windows \.cmd\/\.bat 包装脚本/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

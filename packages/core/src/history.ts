@@ -79,6 +79,12 @@ export interface BatchHistorySummary {
   items: BatchHistoryItem[];
 }
 
+export interface UndoProgress {
+  filesRestored?: boolean;
+  registryRestored?: boolean;
+  cursorBackupsRestored?: string[];
+}
+
 export interface HistoryRecord {
   version: 1;
   id: string;
@@ -94,6 +100,7 @@ export interface HistoryRecord {
   cursorBackups?: CursorUndoInfo[];
   batch?: BatchHistorySummary;
   caveats: string[];
+  undoProgress?: UndoProgress;
   undoneAt?: string;
 }
 
@@ -668,34 +675,55 @@ export async function applyUndo(
     const opDir = join(historyRootDir(opts.stateHome), record.id);
     const filesDir = join(opDir, 'files');
 
-    // 持锁后再次校验磁盘上的 manifest，避免并发重复撤销同一记录
+    // 持锁后再次校验磁盘上的 manifest，避免并发重复撤销同一记录，并继承上次中途失败时已完成的恢复进度
     const persisted = readManifestFromDir(opDir);
     if (persisted?.undoneAt !== undefined) {
       throw new Error('操作 ' + record.id + ' 已经撤销过（' + persisted.undoneAt + '）');
     }
+    const baseRecord = persisted ?? record;
+    const progress: UndoProgress = {
+      filesRestored: baseRecord.undoProgress?.filesRestored === true,
+      registryRestored: baseRecord.undoProgress?.registryRestored === true,
+      cursorBackupsRestored: [...(baseRecord.undoProgress?.cursorBackupsRestored ?? [])],
+    };
+    const completedCursorSet = new Set(progress.cursorBackupsRestored);
+    const persistProgress = (): void => {
+      const partial: HistoryRecord = {
+        ...baseRecord,
+        caveats: dedupeStrings(caveats),
+        undoProgress: {
+          ...(progress.filesRestored ? { filesRestored: true } : {}),
+          ...(progress.registryRestored ? { registryRestored: true } : {}),
+          ...(completedCursorSet.size > 0 ? { cursorBackupsRestored: [...completedCursorSet] } : {}),
+        },
+      };
+      writeJsonAtomic(join(opDir, 'manifest.json'), partial);
+    };
 
     // 恢复前先校验所有备份源都存在，避免半途失败
-    for (const file of record.files) {
-      if (!file.existed) continue;
-      const backupFile = file.backupFile ? join(filesDir, file.backupFile) : undefined;
-      if (!backupFile || !existsSync(backupFile)) {
-        throw new Error('缺少备份文件，无法恢复 ' + file.path + ': ' + (backupFile ?? '(empty)'));
+    if (!progress.filesRestored) {
+      for (const file of record.files) {
+        if (!file.existed) continue;
+        const backupFile = file.backupFile ? join(filesDir, file.backupFile) : undefined;
+        if (!backupFile || !existsSync(backupFile)) {
+          throw new Error('缺少备份文件，无法恢复 ' + file.path + ': ' + (backupFile ?? '(empty)'));
+        }
       }
     }
-    if (record.registry?.deltas === undefined && record.registry?.existed === true) {
+    if (!progress.registryRestored && record.registry?.deltas === undefined && record.registry?.existed === true) {
       const regBackup = record.registry.backupFile ? join(filesDir, record.registry.backupFile) : undefined;
       if (!regBackup || !existsSync(regBackup)) {
         throw new Error('缺少 registry 备份文件: ' + (regBackup ?? '(empty)'));
       }
     }
 
-    // 在同一状态锁保护下统一完成冲突检查、文件恢复、registry 回滚与 undoneAt 写入，
-    // 避免预检释放锁后其他进程修改同键导致文件与 registry 不一致或失去重试能力。
+    // 在同一状态锁保护下统一完成冲突检查、Cursor 回滚、文件恢复、registry 回滚与 undoneAt 写入；
+    // 跳过本次撤销在上次尝试中已完成的阶段（由 undoProgress 显式记录），绝不把自身回滚误判为外部冲突。
     const conflictDetails: string[] = [];
     const cursorConflictKey = (dbPath: string, composerId: string): string => resolve(dbPath) + '\0' + composerId;
 
     const regFile = join(stateHome, 'registry.json');
-    if (record.registry !== undefined && Array.isArray(record.registry.deltas)) {
+    if (!progress.registryRestored && record.registry !== undefined && Array.isArray(record.registry.deltas)) {
       const liveRegistry = existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry();
       for (const delta of record.registry.deltas) {
         const currentEntry = findRef(liveRegistry, delta.sourceKey, delta.target);
@@ -716,28 +744,36 @@ export async function applyUndo(
         : record.cursor?.backupPath !== undefined
           ? [record.cursor]
           : [];
-    const recordCursorKeySet = new Set(recordCursorEntries.map((c) => cursorConflictKey(c.dbPath, c.composerId)));
+    const pendingCursorKeySet = new Set(
+      recordCursorEntries
+        .filter((c) => !(typeof c.backupPath === 'string' && completedCursorSet.has(c.backupPath)))
+        .map((c) => cursorConflictKey(c.dbPath, c.composerId)),
+    );
     for (const other of listHistory(opts.stateHome, 0)) {
       if (other.id === record.id || other.undoneAt !== undefined) continue;
       const isNewer =
         other.createdAt > record.createdAt || (other.createdAt === record.createdAt && other.id > record.id);
       if (!isNewer) continue;
-      for (const f of other.files) {
-        const abs = resolve(f.path);
-        if (recordFileSet.has(abs)) {
-          conflictDetails.push(`文件 ${f.path} 已被较新操作 ${other.id} 修改`);
+      if (!progress.filesRestored) {
+        for (const f of other.files) {
+          const abs = resolve(f.path);
+          if (recordFileSet.has(abs)) {
+            conflictDetails.push(`文件 ${f.path} 已被较新操作 ${other.id} 修改`);
+          }
         }
       }
-      const otherCursors =
-        other.cursorBackups && other.cursorBackups.length > 0
-          ? other.cursorBackups
-          : other.cursor !== undefined
-            ? [other.cursor]
-            : [];
-      for (const c of otherCursors) {
-        const key = cursorConflictKey(c.dbPath, c.composerId);
-        if (recordCursorKeySet.has(key)) {
-          conflictDetails.push(`Cursor 会话 ${c.composerId} 已被较新操作 ${other.id} 修改`);
+      if (pendingCursorKeySet.size > 0) {
+        const otherCursors =
+          other.cursorBackups && other.cursorBackups.length > 0
+            ? other.cursorBackups
+            : other.cursor !== undefined
+              ? [other.cursor]
+              : [];
+        for (const c of otherCursors) {
+          const key = cursorConflictKey(c.dbPath, c.composerId);
+          if (pendingCursorKeySet.has(key)) {
+            conflictDetails.push(`Cursor 会话 ${c.composerId} 已被较新操作 ${other.id} 修改`);
+          }
         }
       }
     }
@@ -751,35 +787,67 @@ export async function applyUndo(
       );
     }
 
-    const restoredFiles: string[] = [];
-    const deletedFiles: string[] = [];
-    const missingFiles: string[] = [];
-
-    for (const file of record.files) {
-      if (!file.existed) continue;
-      const backupFile = join(filesDir, file.backupFile!);
-      copyFileAtomic(backupFile, file.path);
-      restoredFiles.push(file.path);
-    }
-    // 逆序删除新建文件，确保嵌套子文件先删、父空目录可顺利清理
-    for (const file of [...record.files].reverse()) {
-      if (file.existed) continue;
-      if (existsSync(file.path)) {
-        unlinkSync(file.path);
-        deletedFiles.push(file.path);
-        try {
-          rmdirSync(dirname(file.path));
-        } catch {
-          // 目录非空或无权限时保留，绝不递归删除
+    // 1. 先执行易受外部锁超时影响的 Cursor SQLite 回滚，并在每条成功后落盘 undoProgress，
+    //    避免 Cursor 回滚失败前就提前改动 registry 或导致重试时重复执行已成功的条目。
+    let cursorRestored = false;
+    const cursorBackupEntries = recordCursorEntries.filter(
+      (entry): entry is CursorUndoInfo & { backupPath: string } =>
+        typeof entry.backupPath === 'string' && entry.backupPath.length > 0,
+    );
+    if (cursorBackupEntries.length > 0) {
+      if (opts.restoreCursor) {
+        for (const entry of [...cursorBackupEntries].reverse()) {
+          if (completedCursorSet.has(entry.backupPath)) continue;
+          await opts.restoreCursor(entry.backupPath);
+          completedCursorSet.add(entry.backupPath);
+          persistProgress();
         }
+        cursorRestored = true;
       } else {
-        missingFiles.push(file.path);
+        caveats.push(
+          '未提供 Cursor 回滚回调，仅记录 backupPath: ' + cursorBackupEntries.map((e) => e.backupPath).join(', '),
+        );
       }
     }
 
-    let registryRestored = false;
+    // 2. 恢复/删除文件快照
+    const restoredFiles: string[] = [];
+    const deletedFiles: string[] = [];
+    const missingFiles: string[] = [];
+    if (!progress.filesRestored) {
+      for (const file of record.files) {
+        if (!file.existed) continue;
+        const backupFile = join(filesDir, file.backupFile!);
+        copyFileAtomic(backupFile, file.path);
+        restoredFiles.push(file.path);
+      }
+      // 逆序删除新建文件，确保嵌套子文件先删、父空目录可顺利清理
+      for (const file of [...record.files].reverse()) {
+        if (file.existed) continue;
+        if (existsSync(file.path)) {
+          unlinkSync(file.path);
+          deletedFiles.push(file.path);
+          try {
+            rmdirSync(dirname(file.path));
+          } catch {
+            // 目录非空或无权限时保留，绝不递归删除
+          }
+        } else {
+          missingFiles.push(file.path);
+        }
+      }
+      if (record.files.length > 0) {
+        progress.filesRestored = true;
+        if (record.registry !== undefined && !progress.registryRestored) {
+          persistProgress();
+        }
+      }
+    }
+
+    // 3. 回滚 registry 差量
+    let registryRestored = progress.registryRestored === true;
     let registryDeleted = false;
-    if (record.registry !== undefined) {
+    if (record.registry !== undefined && !progress.registryRestored) {
       if (Array.isArray(record.registry.deltas)) {
         const current = existsSync(regFile) ? loadRegistry(stateHome) : emptyRegistry();
         const lateConflicts: string[] = [];
@@ -827,31 +895,15 @@ export async function applyUndo(
         unlinkSync(regFile);
         registryDeleted = true;
       }
-    }
-
-    let cursorRestored = false;
-    const cursorBackupEntries = recordCursorEntries.filter(
-      (entry): entry is CursorUndoInfo & { backupPath: string } =>
-        typeof entry.backupPath === 'string' && entry.backupPath.length > 0,
-    );
-    if (cursorBackupEntries.length > 0) {
-      if (opts.restoreCursor) {
-        for (const entry of [...cursorBackupEntries].reverse()) {
-          await opts.restoreCursor(entry.backupPath);
-        }
-        cursorRestored = true;
-      } else {
-        caveats.push(
-          '未提供 Cursor 回滚回调，仅记录 backupPath: ' + cursorBackupEntries.map((e) => e.backupPath).join(', '),
-        );
-      }
+      progress.registryRestored = true;
     }
 
     const updated: HistoryRecord = {
-      ...record,
+      ...baseRecord,
       caveats: dedupeStrings(caveats),
       undoneAt: new Date().toISOString(),
     };
+    delete updated.undoProgress;
     writeJsonAtomic(join(opDir, 'manifest.json'), updated);
 
     return {

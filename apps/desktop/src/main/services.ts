@@ -37,6 +37,7 @@ import {
   runDoctor,
   sessionportHome,
   sourceKeyOf,
+  tailEventFingerprints,
   validateIrBundle,
   verifyOfficialImport,
 } from '@sessionport/core';
@@ -1026,12 +1027,14 @@ async function executeMigration(
     let targetIrEvents: number | undefined;
     let targetIrHead: string | null | undefined;
     let targetIrHeadHash: string | null | undefined;
+    let targetIrWindowHashes: string[] | undefined;
     if (target !== 'antigravity' || outcome.report.delivery === 'api') {
       try {
         const readBack = await readTargetSessionBundle(target, outcome.targetId, writtenPath, options.home);
         targetIrEvents = readBack.root.events.length;
         targetIrHead = readBack.root.head;
         targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+        targetIrWindowHashes = tailEventFingerprints(readBack.root.events);
       } catch {
         // 个别场景无法回读目标时保留空锚点，后续 merge-back 回退内容指纹匹配
       }
@@ -1055,6 +1058,7 @@ async function executeMigration(
       ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
       ...(targetIrHead !== undefined ? { targetIrHead } : {}),
       ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+      ...(targetIrWindowHashes !== undefined ? { targetIrWindowHashes } : {}),
     };
     const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
@@ -1112,15 +1116,26 @@ async function executeMigration(
               : {}),
           }
         : undefined;
+    const actualPaths =
+      target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(writtenOutcome);
+    const hasAutoUndoPayload = actualPaths.length > 0 || cursor !== undefined;
     let preserved: HistoryRecord;
     try {
       preserved = handle.finalize({
         targetId: writtenOutcome.targetId,
-        actualPaths:
-          target === 'cursor' || target === 'opencode' || target === 'devin' ? [] : collectOutcomePaths(writtenOutcome),
+        actualPaths,
         ...(cursor !== undefined ? { cursor } : {}),
         registryDeltas: [],
-        caveats: ['目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+        caveats: [
+          hasAutoUndoPayload
+            ? '目标已写入但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg
+            : '目标共用数据库已写入但后续登记失败；' +
+              target +
+              ' 无法通过撤销自动回滚库内记录，请按需在目标端手动清理会话 ' +
+              writtenOutcome.targetId +
+              ': ' +
+              errMsg,
+        ],
       });
     } catch (finalizeErr) {
       const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
@@ -1132,6 +1147,19 @@ async function executeMigration(
           handle.dir +
           '；清单错误: ' +
           finMsg +
+          '）',
+        { cause: error },
+      );
+    }
+    if (!hasAutoUndoPayload) {
+      throw new Error(
+        errMsg +
+          '（目标数据库写入已生效，但后续登记失败；' +
+          target +
+          ' 共用数据库无法通过撤销自动还原，请按需在目标端手动清理会话 ' +
+          writtenOutcome.targetId +
+          '；审计记录: ' +
+          preserved.id +
           '）',
         { cause: error },
       );
@@ -1515,12 +1543,14 @@ export async function runImportArchive(
         let targetIrEvents: number | undefined;
         let targetIrHead: string | null | undefined;
         let targetIrHeadHash: string | null | undefined;
+        let targetIrWindowHashes: string[] | undefined;
         if (target !== 'antigravity' || outcome.report.delivery === 'api') {
           try {
             const readBack = await readTargetSessionBundle(target, outcome.targetId, writtenPath, effectiveOpts.home);
             targetIrEvents = readBack.root.events.length;
             targetIrHead = readBack.root.head;
             targetIrHeadHash = eventFingerprint(readBack.root.events.at(-1));
+            targetIrWindowHashes = tailEventFingerprints(readBack.root.events);
           } catch {
             // ignore
           }
@@ -1544,6 +1574,7 @@ export async function runImportArchive(
           ...(targetIrEvents !== undefined ? { targetIrEvents } : {}),
           ...(targetIrHead !== undefined ? { targetIrHead } : {}),
           ...(targetIrHeadHash !== undefined ? { targetIrHeadHash } : {}),
+          ...(targetIrWindowHashes !== undefined ? { targetIrWindowHashes } : {}),
         };
         const mutated = mutateRegistryRef(nextRef, prepared.stateHome);
 
@@ -1644,8 +1675,18 @@ export async function runImportArchive(
       items: results,
     };
   } catch (err) {
-    batchHandle.abort();
-    throw err;
+    if (!anyDiskWritten && succeeded === 0) {
+      batchHandle.abort();
+      throw err;
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      '批量导入已改写部分或全部目标会话，但备份清单 manifest.json 写入失败（已保留原始快照目录供手动恢复: ' +
+        batchHandle.dir +
+        '）: ' +
+        errMsg,
+      { cause: err },
+    );
   }
 }
 
@@ -1955,6 +1996,7 @@ export async function runMergeBack(
       : { exists: true, units: extRef.targetUnits };
 
     const updatedSourceHeadHash = eventFingerprint(updatedSource.root.events.at(-1));
+    const targetWindowHashes = tailEventFingerprints(targetBundle.root.events);
     const nextRef: ExternalRef = {
       ...extRef,
       sourceAgent: prep.sourceAgent,
@@ -1968,6 +2010,7 @@ export async function runMergeBack(
       targetIrEvents: targetBundle.root.events.length,
       targetIrHead: targetBundle.root.head,
       targetIrHeadHash: eventFingerprint(targetBundle.root.events.at(-1)),
+      ...(targetWindowHashes !== undefined ? { targetIrWindowHashes: targetWindowHashes } : {}),
       updatedAt: new Date().toISOString(),
     };
     const mutated = mutateRegistryRef(nextRef, options.stateHome);
@@ -2023,17 +2066,28 @@ export async function runMergeBack(
               : {}),
           }
         : undefined;
+    const actualPaths =
+      prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin'
+        ? []
+        : collectOutcomePaths(writtenOutcome);
+    const hasAutoUndoPayload = actualPaths.length > 0 || cursor !== undefined;
     let preserved: HistoryRecord;
     try {
       preserved = handle.finalize({
         targetId: writtenOutcome.targetId,
-        actualPaths:
-          prep.sourceAgent === 'cursor' || prep.sourceAgent === 'opencode' || prep.sourceAgent === 'devin'
-            ? []
-            : collectOutcomePaths(writtenOutcome),
+        actualPaths,
         ...(cursor !== undefined ? { cursor } : {}),
         registryDeltas: [],
-        caveats: ['合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg],
+        caveats: [
+          hasAutoUndoPayload
+            ? '合并已写入源会话但后续登记失败，已保留备份 ' + handle.id + ' 供撤销恢复: ' + errMsg
+            : '合并已写入源共用数据库但后续登记失败；' +
+              prep.sourceAgent +
+              ' 无法通过撤销自动回滚库内记录，请按需在源端手动核查会话 ' +
+              writtenOutcome.targetId +
+              ': ' +
+              errMsg,
+        ],
       });
     } catch (finalizeErr) {
       const finMsg = finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr);
@@ -2045,6 +2099,19 @@ export async function runMergeBack(
           handle.dir +
           '；清单错误: ' +
           finMsg +
+          '）',
+        { cause: error },
+      );
+    }
+    if (!hasAutoUndoPayload) {
+      throw new Error(
+        errMsg +
+          '（合并已写入源共用数据库，但后续登记失败；' +
+          prep.sourceAgent +
+          ' 无法通过撤销自动还原，请按需在源端手动核查会话 ' +
+          writtenOutcome.targetId +
+          '；审计记录: ' +
+          preserved.id +
           '）',
         { cause: error },
       );

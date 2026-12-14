@@ -822,3 +822,97 @@ test('P2-6: manifest.json 写入失败时 finalize 不标记 closed，重试不�
   }
 });
 
+test('P1-2: Cursor 恢复首次失败后重试撤销不把自身回滚判为冲突，最终恢复数据库与登记并仅在成功后写入 undoneAt', async () => {
+  const dir = makeTempDir('sessionport-hist-p1-2-retry-');
+  const stateHome = join(dir, 'state');
+  const dbPath = join(dir, 'state.vscdb');
+  const backup1 = join(dir, 'cursor-1.bak.json');
+  const backup2 = join(dir, 'cursor-2.bak.json');
+  writeFileSync(backup1, '{"v":1}', 'utf8');
+  writeFileSync(backup2, '{"v":2}', 'utf8');
+  try {
+    // 1. 已有登记 v1
+    const mutV1 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:cur-retry',
+        target: 'cursor',
+        targetId: 'comp-retry',
+        targetPath: dbPath,
+        unit: 'rows',
+        targetUnits: 2,
+        sourceEvents: 2,
+        sourceHead: 'e2',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      },
+      stateHome,
+    );
+
+    // 2. 第二次覆盖写入并更新登记到 v2
+    const h2 = beginBackup({
+      stateHome,
+      action: 'sync',
+      sourceKey: 'claude-code:cur-retry',
+      target: 'cursor',
+      targetId: 'comp-retry',
+      plannedPaths: [],
+      includeRegistry: true,
+    });
+    const mutV2 = mutateRegistryRef(
+      {
+        sourceKey: 'claude-code:cur-retry',
+        target: 'cursor',
+        targetId: 'comp-retry',
+        targetPath: dbPath,
+        unit: 'rows',
+        targetUnits: 6,
+        sourceEvents: 6,
+        sourceHead: 'e6',
+        updatedAt: '2026-12-10T00:05:00.000Z',
+      },
+      stateHome,
+    );
+    const rec2 = h2.finalize({
+      cursor: { dbPath, composerId: 'comp-retry', backupPath: backup2 },
+      registryDeltas: [mutV2.delta],
+    });
+
+    // 首次撤销：模拟 Cursor SQLite 写锁超时抛错
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        applyUndo(rec2, {
+          stateHome,
+          restoreCursor: async () => {
+            calls += 1;
+            throw new Error('SQLITE_BUSY: database is locked');
+          },
+        }),
+      /SQLITE_BUSY/,
+    );
+    assert.equal(calls, 1);
+    assert.equal(loadHistoryRecord(rec2.id, stateHome)?.undoneAt, undefined, '失败后不得写入 undoneAt');
+
+    // 第二次重试撤销：Cursor 回调成功 -> 绝不因上次撤销而报冲突，数据库与 registry 均回退到 v1，且写入 undoneAt
+    const restoredCursors: string[] = [];
+    const retryRes = await applyUndo(loadHistoryRecord(rec2.id, stateHome)!, {
+      stateHome,
+      restoreCursor: async (p) => {
+        restoredCursors.push(p);
+      },
+    });
+    assert.equal(retryRes.cursorRestored, true);
+    assert.equal(retryRes.registryRestored, true);
+    assert.deepEqual(restoredCursors, [backup2]);
+    assert.ok(loadHistoryRecord(rec2.id, stateHome)?.undoneAt, '重试成功后必须写入 undoneAt');
+
+    const regAfter = JSON.parse(readFileSync(mutV1.path, 'utf8')) as {
+      refs: Array<{ sourceKey: string; targetUnits: number; sourceHead: string }>;
+    };
+    assert.equal(regAfter.refs.length, 1);
+    assert.equal(regAfter.refs[0]!.targetUnits, 2, 'registry 必须完整回退到覆盖前的 v1');
+    assert.equal(regAfter.refs[0]!.sourceHead, 'e2');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

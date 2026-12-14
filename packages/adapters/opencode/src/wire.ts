@@ -353,8 +353,9 @@ export function opencodeCliBinary(explicit?: string): string {
 const CMD_SHELL_META_RE = /[&|<>^%!\r\n\x00-\x1f]/;
 
 /**
- * 从 Windows `.cmd` / `.bat` shim 中解析底层 JS 入口或同名 `.exe`，
- * 以便用 `shell: false` 直接启动进程，彻底避免 `cmd.exe /d /c` 命令注入（CVE-2024-27980 / BatBadBut）。
+ * 从 Windows `.cmd` / `.bat` shim 中解析底层 JS/Node 入口或 `.exe`，
+ * 以便用 `shell: false` 直接启动进程，彻底避免 `cmd.exe /d /c` 命令注入（CVE-2024-27980 / BatBadBut）
+ * 以及 Node 24 下直接以 `shell: false` 启动 `.cmd` 触发的 `EINVAL`。
  */
 function resolveWindowsCmdUnderlyingTarget(
   cmdPath: string,
@@ -367,11 +368,48 @@ function resolveWindowsCmdUnderlyingTarget(
   try {
     const raw = readFileSync(cmdPath, 'utf8');
     const dir = dirname(cmdPath);
-    const match = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+\.(?:m?c?js))"/i.exec(raw);
-    if (match !== null && match[1] !== undefined) {
-      const candidate = resolve(dir, match[1].replace(/\\/g, '/'));
+
+    // 1. 优先匹配显式 JS/MJS/CJS 入口（如 "%dp0%\node_modules\...\cli.mjs"）
+    const jsMatch = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+\.(?:m?c?js))"/i.exec(raw);
+    if (jsMatch !== null && jsMatch[1] !== undefined) {
+      const candidate = resolve(dir, jsMatch[1].replace(/\\/g, '/'));
       if (existsSync(candidate)) {
         return resolveNodeForScript(candidate, args, { platform: 'win32' });
+      }
+    }
+
+    // 2. 支持 npm/pnpm/yarn 包装脚本指向的无扩展名 Node 入口（如 "%_prog%" "%dp0%\node_modules\opencode-ai\bin\opencode" %*）
+    const nodeInvokedRe =
+      /(?:^|[\s&|])"?(?:node(?:\.exe)?|%_prog%)"?\s+(?:(?:--?[A-Za-z0-9_-]+(?:=[^\s"]+)?|"[^"\r\n]+")\s+)*"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+)"/gim;
+    let nodeMatch: RegExpExecArray | null;
+    while ((nodeMatch = nodeInvokedRe.exec(raw)) !== null) {
+      const rel = nodeMatch[1];
+      if (!rel) continue;
+      const candidate = resolve(dir, rel.replace(/\\/g, '/'));
+      if (!existsSync(candidate)) continue;
+      if (/\.(?:exe|cmd|bat|com)$/i.test(candidate)) continue;
+      if (statSync(candidate).isFile()) {
+        return resolveNodeForScript(candidate, args, { platform: 'win32' });
+      }
+    }
+
+    // 3. 兜底匹配包装脚本中引用的嵌套 .exe 或带 node shebang 的无扩展名脚本
+    const anyTargetRe = /"%?(?:~dp0|dp0)%?[\\/]?([^"\r\n]+)"/gi;
+    let targetMatch: RegExpExecArray | null;
+    while ((targetMatch = anyTargetRe.exec(raw)) !== null) {
+      const rel = targetMatch[1];
+      if (!rel) continue;
+      const candidate = resolve(dir, rel.replace(/\\/g, '/'));
+      if (!existsSync(candidate)) continue;
+      if (/[/\\]node\.exe$/i.test(candidate)) continue;
+      if (/\.exe$/i.test(candidate) && statSync(candidate).isFile()) {
+        return { command: candidate, args: [...args] };
+      }
+      if (!/\.(?:cmd|bat|com)$/i.test(candidate) && statSync(candidate).isFile()) {
+        const head = readFileSync(candidate, 'utf8').slice(0, 128);
+        if (/^#!.*\bnode\b/i.test(head)) {
+          return resolveNodeForScript(candidate, args, { platform: 'win32' });
+        }
       }
     }
   } catch {
@@ -395,7 +433,11 @@ export function opencodeSpawnTarget(
         '拒绝通过 Windows .cmd/.bat 传递包含 shell 元字符的参数（请改用直接二进制或移除非法字符以防命令注入）',
       );
     }
-    return { command: binary, args };
+    throw new Error(
+      '无法解析 Windows .cmd/.bat 包装脚本的底层可执行入口（Node 24 在 shell:false 下无法直接启动批处理文件）: ' +
+        binary +
+        '（请通过 OPENCODE_BIN 指定 opencode.exe 或 JS 入口路径）',
+    );
   }
   return { command: binary, args };
 }
